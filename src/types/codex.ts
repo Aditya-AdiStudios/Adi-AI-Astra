@@ -329,6 +329,7 @@ export interface CodexProject {
   model?: CodexModelName;
   runtimeStatus?: CodexRuntimeStatus;
   lastBuild?: CodexBuildLog;
+  gameStudio?: import("./gameStudio").GameStudioProjectMeta;
 }
 
 export interface ModelMappingInfo {

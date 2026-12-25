@@ -128,6 +128,8 @@ import {
 import { CodexSettingsModal } from "./CodexSettingsModal";
 import { CodexAuxScreens } from "./CodexAuxScreens";
 import { CodexActionHistory } from "./CodexActionHistory";
+import { GameStudioPanel } from "./GameStudioPanel";
+import { isGameProject } from "../types/gameStudio";
 
 const CODEX_REMARK_PLUGINS = [remarkGfm, remarkMath];
 const CODEX_REHYPE_PLUGINS = [rehypeKatex];
@@ -609,6 +611,9 @@ export default function CodexMode({ onClose, user }: CodexModeProps) {
   const [auxScreenType, setAuxScreenType] = useState<
     "my_apps" | "android_apps" | "dashboard" | "docs" | "search" | "api_key" | null
   >(null);
+  const [isGameStudioOpen, setIsGameStudioOpen] = useState(false);
+  const [gameStudioProjectId, setGameStudioProjectId] = useState<string | null>(null);
+  const [gameStudioInitialPrompt, setGameStudioInitialPrompt] = useState<string>("");
 
   // Inline Modals (replaces window.prompt / alert)
   const [isGithubModalOpen, setIsGithubModalOpen] = useState(false);
@@ -2351,6 +2356,21 @@ export default function CodexMode({ onClose, user }: CodexModeProps) {
 
           {(!activeProject || workspaceTab === "chat") && (
             <>
+              {activeProject && isGameProject(activeProject) && (
+                <button
+                  onClick={() => {
+                    setGameStudioProjectId(activeProject.id);
+                    setGameStudioInitialPrompt("");
+                    setIsGameStudioOpen(true);
+                  }}
+                  className="p-2 rounded-xl transition-colors flex items-center gap-1.5 text-xs font-semibold bg-gradient-to-r from-blue-600 to-purple-600 text-white hover:opacity-90 whitespace-nowrap shrink-0"
+                  title="Open in Adi Codex Game Studio"
+                >
+                  <Gamepad2 className="w-4 h-4" />
+                  <span className="hidden sm:inline">Game Studio</span>
+                </button>
+              )}
+
               {activeProject && (
                 <button
                   onClick={handleDownloadZip}
@@ -2798,12 +2818,11 @@ export default function CodexMode({ onClose, user }: CodexModeProps) {
                 </button>
 
                 <button
-                  onClick={() =>
-                    handleSuggestionClick(
-                      "Design and build an interactive 2D arcade game with canvas physics, score tracking, and controls.",
-                      "HTML"
-                    )
-                  }
+                  onClick={() => {
+                    setGameStudioProjectId(null);
+                    setGameStudioInitialPrompt("");
+                    setIsGameStudioOpen(true);
+                  }}
                   className={`p-3.5 sm:p-4 rounded-2xl border text-left transition-all group flex flex-col justify-between ${
                     isDarkMode
                       ? "bg-purple-950/20 border-purple-900/30 hover:border-purple-700/60 hover:bg-purple-950/30"
@@ -4671,6 +4690,21 @@ export default function CodexMode({ onClose, user }: CodexModeProps) {
                   <button
                     onClick={() => {
                       setIsSidebarOpen(false);
+                      setGameStudioProjectId(activeProject && isGameProject(activeProject) ? activeProject.id : null);
+                      setGameStudioInitialPrompt("");
+                      setIsGameStudioOpen(true);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                      isDarkMode ? "hover:bg-slate-500/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                    }`}
+                  >
+                    <Gamepad2 className="w-4 h-4 text-purple-500" />
+                    <span>Game Studio</span>
+                  </button>
+
+                  <button
+                    onClick={() => {
+                      setIsSidebarOpen(false);
                       setAuxScreenType("my_apps");
                     }}
                     className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
@@ -4859,6 +4893,34 @@ export default function CodexMode({ onClose, user }: CodexModeProps) {
           }}
         />
       )}
+
+      {/* ADI CODEX GAME STUDIO */}
+      <GameStudioPanel
+        isOpen={isGameStudioOpen}
+        onClose={() => setIsGameStudioOpen(false)}
+        projects={projects}
+        initialProjectId={gameStudioProjectId}
+        initialPrompt={gameStudioInitialPrompt}
+        onUpsertProject={(updated) => {
+          setProjects((prev) => {
+            const exists = prev.some((p) => p.id === updated.id);
+            return exists
+              ? prev.map((p) => (p.id === updated.id ? updated : p))
+              : [updated, ...prev];
+          });
+          setActiveId(updated.id);
+        }}
+        onDeleteProject={(id) => {
+          setProjects((prev) => prev.filter((p) => p.id !== id));
+          deleteCloudProject(user?.uid, id);
+          if (activeProjectId === id) setActiveId(null);
+        }}
+        onSaveProjectsNow={() => flushProjectsPersistence()}
+        userId={user?.uid}
+        activeModel={normalizeCodexModelName(settings.model)}
+        isDarkMode={isDarkMode}
+        onToast={showToast}
+      />
     </div>
   );
 }

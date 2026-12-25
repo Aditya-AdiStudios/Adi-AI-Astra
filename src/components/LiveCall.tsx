@@ -62,12 +62,29 @@ function pcmToBase64(pcmData: Float32Array): string {
 
 function base64ToPcm16(base64: string): Int16Array {
   const binaryStr = atob(base64);
-  const buffer = new ArrayBuffer(binaryStr.length);
+  const evenLen = binaryStr.length - (binaryStr.length % 2);
+  const buffer = new ArrayBuffer(evenLen);
   const view = new DataView(buffer);
-  for (let i = 0; i < binaryStr.length; i++) {
+  for (let i = 0; i < evenLen; i++) {
     view.setUint8(i, binaryStr.charCodeAt(i));
   }
   return new Int16Array(buffer);
+}
+
+const LIVE_VOICE_VOLUME_KEY = "adi_live_voice_volume";
+const BASE_OUTPUT_MAKEUP_GAIN = 2.8; // +8.9 dB post-compressor makeup gain for full broadcast loudness
+
+function loadSavedLiveVoiceVolume(): number {
+  try {
+    const raw = localStorage.getItem(LIVE_VOICE_VOLUME_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 2.0) {
+        return parsed;
+      }
+    }
+  } catch {}
+  return 1.0;
 }
 
 // Preserve exact spacing/subword boundaries from Gemini Live transcription chunks
@@ -157,6 +174,10 @@ function LiveCallComponent({
   const [callSoundsEnabled, setCallSoundsEnabled] = useState<boolean>(() =>
     isLiveCallSoundsEnabled()
   );
+  const [voiceVolume, setVoiceVolume] = useState<number>(() =>
+    loadSavedLiveVoiceVolume()
+  );
+  const voiceVolumeRef = useRef<number>(voiceVolume);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isVideoStreamingActive, setIsVideoStreamingActive] = useState(false);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
@@ -311,8 +332,12 @@ function LiveCallComponent({
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
+  const highPassFilterRef = useRef<BiquadFilterNode | null>(null);
+  const warmthFilterRef = useRef<BiquadFilterNode | null>(null);
   const clarityFilterRef = useRef<BiquadFilterNode | null>(null);
   const compressorRef = useRef<DynamicsCompressorNode | null>(null);
+  const makeupGainRef = useRef<GainNode | null>(null);
+  const limiterRef = useRef<DynamicsCompressorNode | null>(null);
   const micCaptureRef = useRef<LiveMicCaptureHandle | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const micSilentGainRef = useRef<GainNode | null>(null);
@@ -545,38 +570,111 @@ function LiveCallComponent({
   }, []);
 
   const ensureOutputMasteringChain = (ctx: AudioContext) => {
-    if (!masterGainRef.current || !clarityFilterRef.current || !compressorRef.current || !aiAnalyserRef.current) {
-      const masterGain = ctx.createGain();
-      masterGain.gain.value = 2.15;
+    const needsRebuild =
+      !masterGainRef.current ||
+      masterGainRef.current.context !== ctx ||
+      !highPassFilterRef.current ||
+      !warmthFilterRef.current ||
+      !clarityFilterRef.current ||
+      !compressorRef.current ||
+      !makeupGainRef.current ||
+      !limiterRef.current ||
+      !aiAnalyserRef.current;
 
+    if (needsRebuild) {
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = 1.0;
+
+      // Strip sub-bass rumble so tiny phone speakers and the leveler keep full headroom
+      const highPassFilter = ctx.createBiquadFilter();
+      highPassFilter.type = "highpass";
+      highPassFilter.frequency.value = 85;
+      highPassFilter.Q.value = 0.7;
+
+      // Subtle low-mid warmth for natural voice body
+      const warmthFilter = ctx.createBiquadFilter();
+      warmthFilter.type = "lowshelf";
+      warmthFilter.frequency.value = 200;
+      warmthFilter.gain.value = 1.6;
+
+      // Speech presence boost for clear intelligibility on mobile speakers
       const clarityFilter = ctx.createBiquadFilter();
       clarityFilter.type = "peaking";
       clarityFilter.frequency.value = 2450;
-      clarityFilter.Q.value = 0.85;
-      clarityFilter.gain.value = 2.4;
+      clarityFilter.Q.value = 0.8;
+      clarityFilter.gain.value = 3.0;
 
+      // Gentle speech leveler (evens out soft vs loud words without crushing loudness)
       const compressor = ctx.createDynamicsCompressor();
-      compressor.threshold.value = -18;
-      compressor.knee.value = 12;
-      compressor.ratio.value = 3.5;
-      compressor.attack.value = 0.003;
-      compressor.release.value = 0.14;
+      compressor.threshold.value = -20;
+      compressor.knee.value = 16;
+      compressor.ratio.value = 3.0;
+      compressor.attack.value = 0.008;
+      compressor.release.value = 0.16;
+
+      // Post-compressor makeup gain restores full loudness lost during compression
+      const makeupGain = ctx.createGain();
+      makeupGain.gain.value = BASE_OUTPUT_MAKEUP_GAIN * voiceVolumeRef.current;
+
+      // Safety brick-wall limiter prevents digital clipping even at 200% speaker boost
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.2;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.001;
+      limiter.release.value = 0.05;
 
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
 
-      masterGain.connect(clarityFilter);
+      masterGain.connect(highPassFilter);
+      highPassFilter.connect(warmthFilter);
+      warmthFilter.connect(clarityFilter);
       clarityFilter.connect(compressor);
-      compressor.connect(analyser);
+      compressor.connect(makeupGain);
+      makeupGain.connect(limiter);
+      limiter.connect(analyser);
       analyser.connect(ctx.destination);
 
       masterGainRef.current = masterGain;
+      highPassFilterRef.current = highPassFilter;
+      warmthFilterRef.current = warmthFilter;
       clarityFilterRef.current = clarityFilter;
       compressorRef.current = compressor;
+      makeupGainRef.current = makeupGain;
+      limiterRef.current = limiter;
       aiAnalyserRef.current = analyser;
+    } else if (makeupGainRef.current) {
+      const targetGain = BASE_OUTPUT_MAKEUP_GAIN * voiceVolumeRef.current;
+      try {
+        makeupGainRef.current.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.02);
+      } catch {
+        makeupGainRef.current.gain.value = targetGain;
+      }
     }
-    return masterGainRef.current;
+    return masterGainRef.current!;
   };
+
+  const handleVoiceVolumeChange = useCallback((nextVolume: number) => {
+    const clamped = Math.max(0.5, Math.min(2.0, Math.round(nextVolume * 20) / 20));
+    voiceVolumeRef.current = clamped;
+    setVoiceVolume(clamped);
+    try {
+      localStorage.setItem(LIVE_VOICE_VOLUME_KEY, String(clamped));
+    } catch {}
+    if (makeupGainRef.current && outputAudioCtxRef.current) {
+      const targetGain = BASE_OUTPUT_MAKEUP_GAIN * clamped;
+      try {
+        makeupGainRef.current.gain.setTargetAtTime(
+          targetGain,
+          outputAudioCtxRef.current.currentTime,
+          0.02
+        );
+      } catch {
+        makeupGainRef.current.gain.value = targetGain;
+      }
+    }
+  }, []);
 
   const playAudioChunk = (base64PCM: string) => {
     if (!outputAudioCtxRef.current) return;
@@ -592,28 +690,33 @@ function LiveCallComponent({
     const audioBuffer = ctx.createBuffer(1, pcm16.length, 24000);
     const channelData = audioBuffer.getChannelData(0);
     let sumSq = 0;
-    let peak = 0;
     for (let i = 0; i < pcm16.length; i++) {
       const sample = pcm16[i] / 32768;
       channelData[i] = sample;
       sumSq += sample * sample;
-      const abs = Math.abs(sample);
-      if (abs > peak) peak = abs;
     }
 
+    // Normalize speech body toward -13.5 dBFS RMS with smooth soft-knee peak guard
+    // so single consonant spikes don't starve the entire chunk of volume.
     const rms = Math.sqrt(sumSq / pcm16.length);
-    let adaptiveChunkGain = 1.0;
-    if (rms > 0.003 && rms < 0.18) {
-      const desiredGain = 0.18 / rms;
-      const maxSafePeakGain = peak > 0.01 ? 0.94 / peak : 2.6;
-      adaptiveChunkGain = Math.min(2.6, desiredGain, maxSafePeakGain);
+    if (rms > 0.002 && rms < 0.21) {
+      const gain = Math.min(3.8, 0.21 / rms);
+      for (let i = 0; i < channelData.length; i++) {
+        const s = channelData[i] * gain;
+        const abs = Math.abs(s);
+        if (abs > 0.8) {
+          channelData[i] = Math.sign(s) * (0.8 + 0.18 * Math.tanh((abs - 0.8) / 0.18));
+        } else {
+          channelData[i] = s;
+        }
+      }
     }
 
     const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
 
     const chunkGain = ctx.createGain();
-    chunkGain.gain.value = adaptiveChunkGain;
+    chunkGain.gain.value = 1.0;
 
     const masterGain = ensureOutputMasteringChain(ctx);
     source.connect(chunkGain);
@@ -1078,17 +1181,48 @@ function LiveCallComponent({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
 
+      // Prefer play-and-record session type on browsers that support it (e.g., iOS Safari 17+)
+      // so simultaneous mic capture doesn't silence or duck speaker playback.
+      try {
+        const navAny = navigator as any;
+        if (navAny?.audioSession && typeof navAny.audioSession === "object") {
+          navAny.audioSession.type = "play-and-record";
+        }
+      } catch {}
+
       // Reuse existing AudioContexts if still alive and open, otherwise create both simultaneously
-      const inputCtx =
-        inputAudioCtxRef.current && inputAudioCtxRef.current.state !== "closed"
-          ? inputAudioCtxRef.current
-          : new AudioCtxCtor({ sampleRate: 16000 });
+      let inputCtx: AudioContext;
+      if (inputAudioCtxRef.current && inputAudioCtxRef.current.state !== "closed") {
+        inputCtx = inputAudioCtxRef.current;
+      } else {
+        try {
+          inputCtx = new AudioCtxCtor({ sampleRate: 16000 });
+        } catch {
+          inputCtx = new AudioCtxCtor();
+        }
+      }
       inputAudioCtxRef.current = inputCtx;
 
-      const outputCtx =
-        outputAudioCtxRef.current && outputAudioCtxRef.current.state !== "closed"
-          ? outputAudioCtxRef.current
-          : new AudioCtxCtor({ sampleRate: 24000 });
+      let outputCtx: AudioContext;
+      if (outputAudioCtxRef.current && outputAudioCtxRef.current.state !== "closed") {
+        outputCtx = outputAudioCtxRef.current;
+      } else {
+        try {
+          outputCtx = new AudioCtxCtor({ sampleRate: 24000, latencyHint: "playback" });
+        } catch {
+          outputCtx = new AudioCtxCtor();
+        }
+      }
+      outputCtx.onstatechange = () => {
+        if (
+          outputAudioCtxRef.current === outputCtx &&
+          outputCtx.state === "suspended" &&
+          !isTerminatedRef.current &&
+          !isHoldRef.current
+        ) {
+          outputCtx.resume().catch(() => {});
+        }
+      };
       outputAudioCtxRef.current = outputCtx;
 
       const [stream] = await Promise.all([
@@ -1160,7 +1294,7 @@ function LiveCallComponent({
         actualBytesSentRef.current += chunkBytes;
 
         const aiCurrentlyPlaying = activeSourcesRef.current.length > 0;
-        const speechThreshold = aiCurrentlyPlaying ? 0.078 : 0.028;
+        const speechThreshold = aiCurrentlyPlaying ? 0.095 : 0.028;
         const bargeInFramesNeeded = channelData.length <= 1024 ? 4 : 3;
 
         const isUserSpeakingNow = rms > speechThreshold;
@@ -1474,6 +1608,14 @@ function LiveCallComponent({
       try { masterGainRef.current.disconnect(); } catch {}
       masterGainRef.current = null;
     }
+    if (highPassFilterRef.current) {
+      try { highPassFilterRef.current.disconnect(); } catch {}
+      highPassFilterRef.current = null;
+    }
+    if (warmthFilterRef.current) {
+      try { warmthFilterRef.current.disconnect(); } catch {}
+      warmthFilterRef.current = null;
+    }
     if (clarityFilterRef.current) {
       try { clarityFilterRef.current.disconnect(); } catch {}
       clarityFilterRef.current = null;
@@ -1481,6 +1623,14 @@ function LiveCallComponent({
     if (compressorRef.current) {
       try { compressorRef.current.disconnect(); } catch {}
       compressorRef.current = null;
+    }
+    if (makeupGainRef.current) {
+      try { makeupGainRef.current.disconnect(); } catch {}
+      makeupGainRef.current = null;
+    }
+    if (limiterRef.current) {
+      try { limiterRef.current.disconnect(); } catch {}
+      limiterRef.current = null;
     }
     if (aiAnalyserRef.current) {
       try { aiAnalyserRef.current.disconnect(); } catch {}
@@ -1491,7 +1641,10 @@ function LiveCallComponent({
       inputAudioCtxRef.current = null;
     }
     if (outputAudioCtxRef.current) {
-      try { outputAudioCtxRef.current.close(); } catch {}
+      try {
+        outputAudioCtxRef.current.onstatechange = null;
+        outputAudioCtxRef.current.close();
+      } catch {}
       outputAudioCtxRef.current = null;
     }
     if (wsRef.current) {
@@ -2190,6 +2343,54 @@ function LiveCallComponent({
                       {callSoundsEnabled ? "On" : "Off"}
                     </span>
                   </button>
+
+                  <div
+                    className={`w-full p-3.5 rounded-2xl border flex flex-col gap-2.5 ${
+                      isDarkMode ? "bg-white/5 border-white/10" : "bg-slate-50 border-slate-200/70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        <div className="w-9 h-9 rounded-xl bg-sky-500/15 flex items-center justify-center text-sky-500">
+                          <Volume2 className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <p className="text-sm font-semibold">6. AI Voice Volume</p>
+                          <p className="text-xs opacity-70">
+                            {voiceVolume > 1.05
+                              ? "Speaker boost enabled"
+                              : voiceVolume < 0.9
+                                ? "Softer headphone level"
+                                : "Full loudness with limiter"}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-xs font-semibold px-2 py-1 rounded-md bg-sky-500/15 text-sky-500 tabular-nums">
+                        {Math.round(voiceVolume * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={2.0}
+                      step={0.05}
+                      value={voiceVolume}
+                      onChange={(e) => handleVoiceVolumeChange(parseFloat(e.target.value))}
+                      aria-label="AI Voice Volume"
+                      className="w-full accent-sky-500 cursor-pointer"
+                    />
+                    <div className="flex items-center justify-between text-[11px] opacity-60 px-0.5">
+                      <span>50%</span>
+                      <button
+                        type="button"
+                        onClick={() => handleVoiceVolumeChange(1.0)}
+                        className="hover:opacity-100 underline underline-offset-2 cursor-pointer"
+                      >
+                        100% Default
+                      </button>
+                      <span>200% Boost</span>
+                    </div>
+                  </div>
                 </div>
               )}
 

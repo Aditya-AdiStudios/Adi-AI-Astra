@@ -177,12 +177,27 @@ function compactProjectForStorage(p: CodexProject): CodexProject {
       ? p.versions.slice(0, MAX_PERSISTED_VERSIONS)
       : p.versions;
   const hasHeavyAttachments = Array.isArray(p.messages) && p.messages.some((m) => m.attachments && m.attachments.length > 0);
-  if (!hasHeavyAttachments && compactedVersions === p.versions) {
+  const hasHeavyGameAssets = Boolean(
+    p.gameStudio?.assets?.some((a) => typeof a.dataUrl === "string" && a.dataUrl.length > 48000)
+  );
+  if (!hasHeavyAttachments && !hasHeavyGameAssets && compactedVersions === p.versions) {
     return p;
   }
   return {
     ...p,
     ...(compactedVersions !== p.versions ? { versions: compactedVersions } : {}),
+    ...(hasHeavyGameAssets && p.gameStudio
+      ? {
+          gameStudio: {
+            ...p.gameStudio,
+            assets: p.gameStudio.assets.map((a) =>
+              typeof a.dataUrl === "string" && a.dataUrl.length > 48000
+                ? { ...a, dataUrl: undefined }
+                : a
+            ),
+          },
+        }
+      : {}),
     ...(hasHeavyAttachments
       ? {
           messages: p.messages.map((m) =>
