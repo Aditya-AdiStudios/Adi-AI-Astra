@@ -1,0 +1,15 @@
+node_modules/
+dist/
+dist-server/
+coverage/
+*.tsbuildinfo
+.DS_Store
+*.log
+.env*
+!.env.example
+api/*.js
+api/*.js.map
+.adi_*
+.adi_*/
+.adi-store/
+adi_3d_store/
