@@ -1,8 +1,10 @@
 import { FileArtifact, FileAgentAction } from "./types/artifact";
 import type { AuteTimelineStateLabel } from "./types/aute";
+import type { SkillExecutionRecord } from "./types/skills";
 
 export * from "./types/artifact";
 export * from "./types/aute";
+export * from "./types/skills";
 
 export type Role = "user" | "assistant";
 
@@ -171,6 +173,7 @@ export interface Message {
   adiEngineUsed?: "adi_ai" | "gemini" | "puter";
   responseModelPublicId?: string;
   creationMode?: "canvas" | "deep-research" | "image" | "video" | "music" | string;
+  skillExecutions?: SkillExecutionRecord[];
 }
 
 export interface AdiPersona {

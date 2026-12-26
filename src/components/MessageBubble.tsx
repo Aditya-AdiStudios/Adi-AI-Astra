@@ -140,6 +140,7 @@ import { CanvasFullScreenModal } from "./CanvasFullScreenModal";
 import { fileEventEmitter, createTextFile } from "../services/fileEngine";
 import { AstraMorphingIntelligence, type AstraMorphingIntelligenceState } from "./AstraMorphingIntelligence";
 import { ToolExecutionTimeline } from "./ToolExecutionTimeline";
+import { SkillActivityIndicator } from "./SkillActivityIndicator";
 
 interface MessageBubbleProps {
   message: Message;
@@ -3124,6 +3125,13 @@ const MessageBubble = ({
                 )
               ) : (
                 <div className="flex flex-col w-full min-w-0 max-w-full">
+                  {message.skillExecutions && message.skillExecutions.length > 0 && (
+                    <SkillActivityIndicator
+                      skills={message.skillExecutions}
+                      isGenerating={Boolean(isLoading && isLatestMessage)}
+                      isDarkMode={Boolean(isDarkMode)}
+                    />
+                  )}
                   {message.agentEvents &&
                     message.agentEvents.length > 0 &&
                     (Boolean(message.content) ||
@@ -4183,6 +4191,7 @@ export default React.memo(MessageBubble, (prevProps, nextProps) => {
     prevProps.message.pluginSources === nextProps.message.pluginSources &&
     prevProps.message.artifacts === nextProps.message.artifacts &&
     prevProps.message.agentEvents === nextProps.message.agentEvents &&
+    prevProps.message.skillExecutions === nextProps.message.skillExecutions &&
     prevProps.message.pendingConfirmations === nextProps.message.pendingConfirmations &&
     prevProps.message.amaiRunStatus === nextProps.message.amaiRunStatus &&
     prevProps.message.actualModelUsed === nextProps.message.actualModelUsed &&

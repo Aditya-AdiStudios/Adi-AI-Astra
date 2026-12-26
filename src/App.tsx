@@ -2084,6 +2084,31 @@ export default function App() {
         );
       };
 
+      let pendingSkillExecutions: import("./types/skills").SkillExecutionRecord[] | null = null;
+      let skillFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const flushPendingSkillExecutions = () => {
+        if (skillFlushTimer) {
+          clearTimeout(skillFlushTimer);
+          skillFlushTimer = null;
+        }
+        const skillsToCommit = pendingSkillExecutions;
+        if (!skillsToCommit || abortSignal.aborted) return;
+        pendingSkillExecutions = null;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === currentSessionId
+              ? {
+                  ...s,
+                  messages: s.messages.map((m) =>
+                    m.id === aiMessageId ? { ...m, skillExecutions: [...skillsToCommit] } : m,
+                  ),
+                }
+              : s,
+          ),
+        );
+      };
+
       let response: any;
       try {
         if (mode === "agent") {
@@ -2179,7 +2204,14 @@ export default function App() {
             requestPluginConfirmation,
             adiEngine,
             isSessionTemp,
-            effectiveTempMode
+            effectiveTempMode,
+            (skills) => {
+              if (abortSignal.aborted) return;
+              pendingSkillExecutions = skills;
+              if (!skillFlushTimer) {
+                skillFlushTimer = setTimeout(flushPendingSkillExecutions, 65);
+              }
+            }
           );
         }
       } finally {
@@ -2191,11 +2223,19 @@ export default function App() {
           clearTimeout(agentEventFlushTimer);
           agentEventFlushTimer = null;
         }
+        if (skillFlushTimer) {
+          clearTimeout(skillFlushTimer);
+          skillFlushTimer = null;
+        }
         pendingStreamPayload = null;
         if (pendingAgentEvents && !abortSignal.aborted) {
           flushPendingAgentEvents();
         }
         pendingAgentEvents = null;
+        if (pendingSkillExecutions && !abortSignal.aborted) {
+          flushPendingSkillExecutions();
+        }
+        pendingSkillExecutions = null;
       }
 
       runSmartTitleIfNeeded();
@@ -2229,6 +2269,7 @@ export default function App() {
                     amaiRunId: response.amaiRunId || m.amaiRunId,
                     amaiIdempotencyKey: response.amaiIdempotencyKey || m.amaiIdempotencyKey,
                     amaiRunStatus: response.amaiRunStatus || m.amaiRunStatus,
+                    skillExecutions: response.skillExecutions || m.skillExecutions,
                   } : m
                 ),
               }

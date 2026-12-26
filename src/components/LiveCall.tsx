@@ -74,12 +74,27 @@ function base64ToPcm16(base64: string): Int16Array {
 const LIVE_VOICE_VOLUME_KEY = "adi_live_voice_volume";
 const BASE_OUTPUT_MAKEUP_GAIN = 2.8; // +8.9 dB post-compressor makeup gain for full broadcast loudness
 
+/**
+ * Perceptual volume curve applied AFTER the brick-wall limiter:
+ * - 0%   (0.0) -> 0.000 (muted)
+ * - 50%  (0.5) -> 0.088 (-21.1 dB, very low)
+ * - 75%  (0.75)-> 0.365 (-8.7 dB, noticeably softer)
+ * - 100% (1.0) -> 1.000 (0 dB, normal full volume)
+ * - >100% (up to 2.0) -> linear boost up to 2.0x
+ */
+function computeLiveVoiceOutputGain(volume: number): number {
+  const clamped = Math.max(0, Math.min(2.0, volume));
+  if (clamped <= 0) return 0;
+  if (clamped <= 1.0) return Math.pow(clamped, 3.5);
+  return clamped;
+}
+
 function loadSavedLiveVoiceVolume(): number {
   try {
     const raw = localStorage.getItem(LIVE_VOICE_VOLUME_KEY);
     if (raw !== null) {
       const parsed = Number(raw);
-      if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 2.0) {
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 2.0) {
         return parsed;
       }
     }
@@ -338,6 +353,7 @@ function LiveCallComponent({
   const compressorRef = useRef<DynamicsCompressorNode | null>(null);
   const makeupGainRef = useRef<GainNode | null>(null);
   const limiterRef = useRef<DynamicsCompressorNode | null>(null);
+  const outputVolumeGainRef = useRef<GainNode | null>(null);
   const micCaptureRef = useRef<LiveMicCaptureHandle | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const micSilentGainRef = useRef<GainNode | null>(null);
@@ -579,6 +595,7 @@ function LiveCallComponent({
       !compressorRef.current ||
       !makeupGainRef.current ||
       !limiterRef.current ||
+      !outputVolumeGainRef.current ||
       !aiAnalyserRef.current;
 
     if (needsRebuild) {
@@ -612,17 +629,21 @@ function LiveCallComponent({
       compressor.attack.value = 0.008;
       compressor.release.value = 0.16;
 
-      // Post-compressor makeup gain restores full loudness lost during compression
+      // Fixed post-compressor makeup gain restores full normal loudness at 100%
       const makeupGain = ctx.createGain();
-      makeupGain.gain.value = BASE_OUTPUT_MAKEUP_GAIN * voiceVolumeRef.current;
+      makeupGain.gain.value = BASE_OUTPUT_MAKEUP_GAIN;
 
-      // Safety brick-wall limiter prevents digital clipping even at 200% speaker boost
+      // Safety brick-wall limiter keeps 100% normal volume clean and unclipped
       const limiter = ctx.createDynamicsCompressor();
       limiter.threshold.value = -1.2;
       limiter.knee.value = 0;
       limiter.ratio.value = 20;
       limiter.attack.value = 0.001;
       limiter.release.value = 0.05;
+
+      // Post-limiter user volume control so the limiter cannot boost quiet levels back up
+      const outputVolumeGain = ctx.createGain();
+      outputVolumeGain.gain.value = computeLiveVoiceOutputGain(voiceVolumeRef.current);
 
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
@@ -633,7 +654,8 @@ function LiveCallComponent({
       clarityFilter.connect(compressor);
       compressor.connect(makeupGain);
       makeupGain.connect(limiter);
-      limiter.connect(analyser);
+      limiter.connect(outputVolumeGain);
+      outputVolumeGain.connect(analyser);
       analyser.connect(ctx.destination);
 
       masterGainRef.current = masterGain;
@@ -643,35 +665,37 @@ function LiveCallComponent({
       compressorRef.current = compressor;
       makeupGainRef.current = makeupGain;
       limiterRef.current = limiter;
+      outputVolumeGainRef.current = outputVolumeGain;
       aiAnalyserRef.current = analyser;
-    } else if (makeupGainRef.current) {
-      const targetGain = BASE_OUTPUT_MAKEUP_GAIN * voiceVolumeRef.current;
+    } else if (outputVolumeGainRef.current) {
+      const targetGain = computeLiveVoiceOutputGain(voiceVolumeRef.current);
       try {
-        makeupGainRef.current.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.02);
+        outputVolumeGainRef.current.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
       } catch {
-        makeupGainRef.current.gain.value = targetGain;
+        outputVolumeGainRef.current.gain.value = targetGain;
       }
     }
     return masterGainRef.current!;
   };
 
   const handleVoiceVolumeChange = useCallback((nextVolume: number) => {
-    const clamped = Math.max(0.5, Math.min(2.0, Math.round(nextVolume * 20) / 20));
+    const clamped = Math.max(0, Math.min(2.0, Math.round(nextVolume * 20) / 20));
     voiceVolumeRef.current = clamped;
     setVoiceVolume(clamped);
     try {
       localStorage.setItem(LIVE_VOICE_VOLUME_KEY, String(clamped));
     } catch {}
-    if (makeupGainRef.current && outputAudioCtxRef.current) {
-      const targetGain = BASE_OUTPUT_MAKEUP_GAIN * clamped;
+    if (outputVolumeGainRef.current && outputAudioCtxRef.current) {
+      const targetGain = computeLiveVoiceOutputGain(clamped);
       try {
-        makeupGainRef.current.gain.setTargetAtTime(
+        outputVolumeGainRef.current.gain.cancelScheduledValues(outputAudioCtxRef.current.currentTime);
+        outputVolumeGainRef.current.gain.setTargetAtTime(
           targetGain,
           outputAudioCtxRef.current.currentTime,
-          0.02
+          0.015
         );
       } catch {
-        makeupGainRef.current.gain.value = targetGain;
+        outputVolumeGainRef.current.gain.value = targetGain;
       }
     }
   }, []);
@@ -1632,6 +1656,10 @@ function LiveCallComponent({
       try { limiterRef.current.disconnect(); } catch {}
       limiterRef.current = null;
     }
+    if (outputVolumeGainRef.current) {
+      try { outputVolumeGainRef.current.disconnect(); } catch {}
+      outputVolumeGainRef.current = null;
+    }
     if (aiAnalyserRef.current) {
       try { aiAnalyserRef.current.disconnect(); } catch {}
       aiAnalyserRef.current = null;
@@ -2357,11 +2385,15 @@ function LiveCallComponent({
                         <div>
                           <p className="text-sm font-semibold">6. AI Voice Volume</p>
                           <p className="text-xs opacity-70">
-                            {voiceVolume > 1.05
-                              ? "Speaker boost enabled"
-                              : voiceVolume < 0.9
-                                ? "Softer headphone level"
-                                : "Full loudness with limiter"}
+                            {voiceVolume <= 0
+                              ? "AI voice muted"
+                              : voiceVolume > 1.05
+                                ? "Speaker boost enabled"
+                                : voiceVolume <= 0.55
+                                  ? "Very low volume"
+                                  : voiceVolume < 0.9
+                                    ? "Quiet volume"
+                                    : "Normal full volume"}
                           </p>
                         </div>
                       </div>
@@ -2371,7 +2403,7 @@ function LiveCallComponent({
                     </div>
                     <input
                       type="range"
-                      min={0.5}
+                      min={0}
                       max={2.0}
                       step={0.05}
                       value={voiceVolume}
@@ -2380,15 +2412,16 @@ function LiveCallComponent({
                       className="w-full accent-sky-500 cursor-pointer"
                     />
                     <div className="flex items-center justify-between text-[11px] opacity-60 px-0.5">
-                      <span>50%</span>
+                      <span>0%</span>
+                      <span>50% Low</span>
                       <button
                         type="button"
                         onClick={() => handleVoiceVolumeChange(1.0)}
                         className="hover:opacity-100 underline underline-offset-2 cursor-pointer"
                       >
-                        100% Default
+                        100% Normal
                       </button>
-                      <span>200% Boost</span>
+                      <span>200%</span>
                     </div>
                   </div>
                 </div>

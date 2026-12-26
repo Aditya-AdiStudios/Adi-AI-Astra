@@ -40,7 +40,7 @@
     const title = String(notif.title || data.title || "Adi AI");
     const body = String(notif.body || data.body || "You have a new update from Adi AI.");
     const icon = String(notif.icon || data.icon || "/astra-icon-192.png");
-    const badge = String(notif.badge || "/astra-icon-192.png");
+    const badge = String(notif.badge || "/badge-96.png");
     const deepLink = sanitizeDeepLink(data.deepLink || fcmOptions.link || "/");
     const tag = String(notif.tag || (data.category ? data.category + ":" + (data.eventId || data.notificationId || "adi") : "adi-ai-push"));
     const silent = notif.silent === true || data.silent === "true";

@@ -83,6 +83,17 @@ import type {
   PublicAuteToolDescriptor,
 } from "../types/aute";
 import { parseSSEStream, mergeContinuationText } from "../utils/sseParser";
+import {
+  buildSkillOrchestrationPrompt,
+  routeSkillsForRequest,
+  SkillExecutionTracker,
+} from "./skillRouter";
+import {
+  loadCustomSkills,
+  loadSkillPreferences,
+  recordSkillExecutionHistory,
+} from "./skillStorage";
+import type { SkillExecutionRecord } from "../types/skills";
 
 function unwrapTargetUrl(rawUrl: string): string {
   try {
@@ -1863,7 +1874,9 @@ export async function chatWithAdi(
   onPluginConfirm?: (req: PluginConfirmationRequest) => Promise<boolean>,
   adiEngineOverride?: 'adi_ai' | 'gemini' | 'puter',
   isTemporaryChat: boolean = false,
-  tempChatMode: 'personalized' | 'unpersonalized' = 'unpersonalized'
+  tempChatMode: 'personalized' | 'unpersonalized' = 'unpersonalized',
+  onSkillEvent?: (skills: SkillExecutionRecord[]) => void,
+  manualSkillIds?: string[]
 ) {
   const requestStartTime = Date.now();
   const isUnpersonalized = isTemporaryChat && tempChatMode === 'unpersonalized';
@@ -2686,6 +2699,67 @@ export async function chatWithAdi(
     } catch {}
   }
 
+  // Adi Astra Skills System 1.0 — Automatic Task Routing & Lifecycle Tracking
+  const activeUserMsgForSkills = normalizedMessages[normalizedMessages.length - 1];
+  let activeSkillsUid: string | null = null;
+  try {
+    const { auth: fbAuth } = await import("./firebase");
+    activeSkillsUid = fbAuth?.currentUser?.uid || null;
+  } catch {
+    activeSkillsUid = null;
+  }
+  const skillPreferences = loadSkillPreferences(activeSkillsUid);
+  const userCustomSkills = isUnpersonalized ? [] : loadCustomSkills(activeSkillsUid);
+  const skillRoutingPlan = routeSkillsForRequest({
+    prompt: lastUserMsg || "",
+    preferences: skillPreferences,
+    customSkills: userCustomSkills,
+    manualSkillIds,
+    hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+    userCreationMode,
+    adiType,
+    toolAvailability: {
+      web_search: true,
+      file_read: true,
+      code_generation: true,
+      image_generation: true,
+      audio_tts: true,
+      three_d: true,
+      plugins: hasConnectedPlugins,
+      none: true,
+    },
+  });
+  const skillTracker = new SkillExecutionTracker(skillRoutingPlan, {
+    onUpdate: onSkillEvent,
+    promptExcerpt: (lastUserMsg || "").replace(/\s+/g, " ").trim().slice(0, 120),
+  });
+  const skillContextPrompt = buildSkillOrchestrationPrompt(skillRoutingPlan);
+  if (skillTracker.hasSkills()) {
+    skillTracker.markSelected();
+    skillTracker.markLoading();
+    if (skillContextPrompt) {
+      dynamicInstruction = `${dynamicInstruction}\n\n${skillContextPrompt}`;
+    }
+    skillTracker.markRunning();
+  }
+  let skillsFinalizedSnapshot: SkillExecutionRecord[] | undefined;
+  const finalizeSkills = (opts: {
+    succeeded: boolean;
+    errorMessage?: string;
+    webSourcesCount?: number;
+    hasGeneratedImages?: boolean;
+    hasAttachments?: boolean;
+  }): SkillExecutionRecord[] | undefined => {
+    if (!skillTracker.hasSkills()) return undefined;
+    if (!skillsFinalizedSnapshot) {
+      skillsFinalizedSnapshot = skillTracker.finalizeAll(opts);
+      if (!isTemporaryChat) {
+        recordSkillExecutionHistory(skillsFinalizedSnapshot, activeSkillsUid);
+      }
+    }
+    return skillsFinalizedSnapshot;
+  };
+
   // Deep Research pipeline via AUTE when user selects Deep Research mode
   let deepResearchPreloadContext = "";
   let deepResearchPreloadedSources: WebSource[] = [];
@@ -2742,6 +2816,11 @@ export async function chatWithAdi(
         activityManager.completeAll();
         activityManager.addEvent("FINALIZING", "Research completed", "completed");
         const drDurationMs = Date.now() - requestStartTime;
+        const drSkillResults = finalizeSkills({
+          succeeded: true,
+          webSourcesCount: deepResearchPreloadedSources.length,
+          hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+        });
         return {
           actualModelUsed: activeEngine === "puter" ? predictedPuterModel : predictedGeminiPrimary,
           actualThinkingUsed: "deep",
@@ -2751,6 +2830,7 @@ export async function chatWithAdi(
           responseModelPublicId: astraPrimarySpec?.publicId,
           text: drResult.reportMarkdown,
           webSources: deepResearchPreloadedSources.length > 0 ? deepResearchPreloadedSources : undefined,
+          skillExecutions: drSkillResults,
         };
       }
 
@@ -3689,6 +3769,12 @@ export async function chatWithAdi(
 
       const resolvedByGeminiFallback = puterRes.actualEngine === "gemini";
       const puterDurationMs = Date.now() - requestStartTime;
+      const puterSkillResults = finalizeSkills({
+        succeeded: true,
+        webSourcesCount: puterCollectedWebSources.length,
+        hasGeneratedImages: generatedImagesArr.length > 0,
+        hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+      });
       activityManager.completeAll();
       activityManager.addEvent('FINALIZING', 'Response ready', 'completed');
       return {
@@ -3708,9 +3794,11 @@ export async function chatWithAdi(
         webSources: puterCollectedWebSources.length > 0 ? puterCollectedWebSources : undefined,
         pluginSources: collectedPuterPluginSources.length > 0 ? collectedPuterPluginSources : undefined,
         artifacts: generatedArtifactsArr.length > 0 ? generatedArtifactsArr : undefined,
+        skillExecutions: puterSkillResults,
       };
     } catch (err: any) {
       if (abortSignal?.aborted) {
+        finalizeSkills({ succeeded: false, errorMessage: "Request was stopped." });
         throw new DOMException('Request was stopped.', 'AbortError');
       }
       console.warn("[Puter Engine Exception, falling back to Gemini Engine]:", err.message);
@@ -3730,6 +3818,9 @@ export async function chatWithAdi(
         hasPlugins: hasConnectedPlugins,
         hasWebSearch: shouldSearchWebIntent,
       });
+      if (skillContextPrompt) {
+        dynamicInstruction = `${dynamicInstruction}\n\n${skillContextPrompt}`;
+      }
     }
   }
 
@@ -6589,6 +6680,12 @@ export async function chatWithAdi(
     activityManager.completeAll();
     activityManager.addEvent('FINALIZING', 'Response ready', 'completed');
     const finalDurationMs = Date.now() - requestStartTime;
+    const finalSkillResults = finalizeSkills({
+      succeeded: true,
+      webSourcesCount: finalWebSources.length,
+      hasGeneratedImages: generatedImagesArr.length > 0,
+      hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+    });
     return {
       actualModelUsed,
       actualThinkingUsed,
@@ -6605,6 +6702,7 @@ export async function chatWithAdi(
       webSources: finalWebSources.length > 0 ? finalWebSources : undefined,
       pluginSources: collectedPluginSources.length > 0 ? collectedPluginSources : undefined,
       artifacts: generatedArtifactsArr.length > 0 ? generatedArtifactsArr : undefined,
+      skillExecutions: finalSkillResults,
     };
   } catch (error: any) {
     activityManager.addEvent('FINALIZING', 'Encountered an error', 'failed', error.message);
@@ -6799,12 +6897,17 @@ export async function chatWithAdi(
         finalizeInlineAttachments("failed", errMsg || "Rate limit reached");
         activityManager.completeAll();
         activityManager.addEvent('FINALIZING', 'Rate limit reached', 'completed');
+        const quotaSkillResults = finalizeSkills({
+          succeeded: false,
+          errorMessage: errMsg || "Rate limit reached",
+        });
         return {
           actualModelUsed: actualModelUsed || "gemini-3.1-flash-lite",
           actualThinkingUsed: "standard",
           fallbackTriggered: true,
           text: quotaMsg,
           isError: true,
+          skillExecutions: quotaSkillResults,
         };
     }
     if (error?.message && (error.message.includes("SAFETY") || error.message.includes("safety") || error.message.includes("blocked") || error.message.includes("FinishReason") || error.message.includes("permission") || error.message.includes("403") || error.message.includes("404") || error.message.toLowerCase().includes("key") || error.message.toLowerCase().includes("api") || error.message.toLowerCase().includes("invalid") || error.message.toLowerCase().includes("fetch")) && isImageRequest) {
@@ -6845,6 +6948,10 @@ export async function chatWithAdi(
     }
 
     finalizeInlineAttachments("failed", errMsg || "Request failed");
+    finalizeSkills({
+      succeeded: false,
+      errorMessage: errMsg || "Request failed",
+    });
     throw error;
   }
 }
