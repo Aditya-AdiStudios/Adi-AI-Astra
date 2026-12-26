@@ -32,7 +32,7 @@ function dataUrlToBytes(dataUrl: string): Uint8Array | null {
 }
 
 export function exportSingleHtmlGame(project: CodexProject): GameExportRecord {
-  const quality = project.gameStudio?.graphicsQuality || "medium";
+  const quality = project.gameStudio?.graphicsQuality || "balanced";
   const bundled = buildGameSandboxHtml({
     files: project.files || {},
     quality,

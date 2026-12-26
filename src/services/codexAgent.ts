@@ -46,6 +46,16 @@ export async function getCodexAuthHeaders(
 
 export type { CodexAgentStatusText };
 
+export interface CodexWorkerInfo {
+  workerMode?: "remote_worker" | "embedded_node" | "serverless_unbacked";
+  workerHealthy?: boolean;
+  heartbeatAgeMs?: number;
+  stage?: string;
+  stageIndex?: number;
+  progressPct?: number;
+  warning?: string | null;
+}
+
 export interface AgentProgressCallback {
   onStatusChange?: (status: CodexAgentStatusText) => void;
   onAction?: (action: CodexAgentAction) => void;
@@ -62,7 +72,8 @@ export interface AgentProgressCallback {
   onBuildUpdate?: (build: CodexBuildLog) => void;
   onError?: (error: string) => void;
   onSummary?: (summary: string) => void;
-  onFallback?: (primary: string, fallback: string) => void;
+  onFallback?: (primary: string, fallback: string, reason?: string) => void;
+  onWorkerInfo?: (info: CodexWorkerInfo) => void;
 }
 
 export function formatSmartTitle(str: string): string {
@@ -170,6 +181,8 @@ export async function runCodexAgent({
   approvedPlan,
   ownerId,
   attachments = [],
+  useAsyncJob = false,
+  isGameStudio = false,
   callbacks,
   signal,
 }: {
@@ -181,6 +194,8 @@ export async function runCodexAgent({
   approvedPlan?: CodexExecutionPlan;
   ownerId?: string;
   attachments?: CodexAttachment[];
+  useAsyncJob?: boolean;
+  isGameStudio?: boolean;
   callbacks: AgentProgressCallback;
   signal?: AbortSignal;
 }): Promise<CodexAgentRunResult> {
@@ -197,7 +212,7 @@ export async function runCodexAgent({
     }));
 
   const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  callbacks.onStatusChange?.("Analysing...");
+  callbacks.onStatusChange?.(isGameStudio ? "Analyzing request..." : "Analysing...");
 
   const onAbort = () => {
     getCodexAuthHeaders(effectiveUid, true)
@@ -217,12 +232,28 @@ export async function runCodexAgent({
 
   let finalResult: CodexAgentRunResult | null = null;
   let lastError: string | null = null;
-  let receivedEvents = 0;
+  let nextSeqCursor = 0;
+  const seenSeqs = new Set<number>();
 
-  const dispatchChunk = (chunk: CodexStreamChunk, countEvent = true) => {
-    if (countEvent) {
-      receivedEvents += 1;
+  const dispatchChunk = (chunk: CodexStreamChunk, updateCursor = true) => {
+    if (typeof chunk.seq === "number") {
+      if (seenSeqs.has(chunk.seq)) return;
+      seenSeqs.add(chunk.seq);
+      if (updateCursor && chunk.seq + 1 > nextSeqCursor) {
+        nextSeqCursor = chunk.seq + 1;
+      }
+    } else if (updateCursor) {
+      nextSeqCursor += 1;
     }
+
+    if (chunk.stage || typeof chunk.progressPct === "number") {
+      callbacks.onWorkerInfo?.({
+        stage: chunk.stage,
+        stageIndex: chunk.stageIndex,
+        progressPct: chunk.progressPct,
+      });
+    }
+
     callbacks.onStreamChunk?.(chunk);
 
     switch (chunk.type) {
@@ -255,6 +286,9 @@ export async function runCodexAgent({
       case "build":
         callbacks.onBuildUpdate?.(chunk.build);
         break;
+      case "fallback":
+        callbacks.onFallback?.(chunk.fromModel, chunk.toModel, chunk.reason);
+        break;
       case "error":
         lastError = chunk.error;
         callbacks.onError?.(chunk.error);
@@ -269,38 +303,70 @@ export async function runCodexAgent({
   };
 
   const pollRunUntilDone = async (): Promise<void> => {
-    for (let attempt = 0; attempt < 260; attempt++) {
+    let consecutiveFailures = 0;
+    let pollDelayMs = 1500;
+
+    for (let attempt = 0; attempt < 300; attempt++) {
       if (signal?.aborted) {
         throw new Error("Agent cancelled by user");
       }
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, pollDelayMs));
       if (signal?.aborted) {
         throw new Error("Agent cancelled by user");
       }
       try {
         const pollHeaders = await getCodexAuthHeaders(effectiveUid, false);
         const pollRes = await apiFetch(
-          `/api/codex/agent/runs/${encodeURIComponent(runId)}?after=${receivedEvents}`,
+          `/api/codex/agent/runs/${encodeURIComponent(runId)}?after=${nextSeqCursor}`,
           {
             headers: pollHeaders,
             signal,
           }
         );
         if (!pollRes.ok) {
-          if (pollRes.status === 404) return;
+          if (pollRes.status === 404 || pollRes.status === 403) {
+            lastError =
+              pollRes.status === 403
+                ? "You do not have permission to view this generation job."
+                : "Generation job expired or could not be found on the server.";
+            callbacks.onError?.(lastError);
+            return;
+          }
+          consecutiveFailures++;
+          pollDelayMs = Math.min(6000, Math.round(pollDelayMs * 1.4));
+          if (consecutiveFailures >= 8) {
+            lastError = `Lost connection to generation job after ${consecutiveFailures} retries (HTTP ${pollRes.status}).`;
+            callbacks.onError?.(lastError);
+            return;
+          }
           continue;
         }
+
+        consecutiveFailures = 0;
+        pollDelayMs = 1500;
         const pollData = await pollRes.json();
+
+        callbacks.onWorkerInfo?.({
+          workerMode: pollData.workerMode,
+          workerHealthy: pollData.workerHealthy,
+          heartbeatAgeMs: pollData.heartbeatAgeMs,
+          stage: pollData.stage,
+          stageIndex: pollData.stageIndex,
+          progressPct: pollData.progressPct,
+          warning: pollData.warning,
+        });
+
         if (Array.isArray(pollData.events) && pollData.events.length > 0) {
           for (const ev of pollData.events) {
-            dispatchChunk(ev, false);
-          }
-          if (typeof pollData.nextIndex === "number") {
-            receivedEvents = pollData.nextIndex;
-          } else {
-            receivedEvents += pollData.events.length;
+            dispatchChunk(ev, true);
           }
         }
+        if (typeof pollData.nextIndex === "number" && pollData.nextIndex > nextSeqCursor) {
+          nextSeqCursor = pollData.nextIndex;
+        } else if (typeof pollData.baseEventSeq === "number" && pollData.baseEventSeq > nextSeqCursor) {
+          nextSeqCursor = pollData.baseEventSeq;
+        }
+
         if (pollData.status === "completed") {
           if (!finalResult && pollData.result) {
             finalResult = pollData.result;
@@ -319,35 +385,107 @@ export async function runCodexAgent({
           throw new Error("Agent cancelled by user");
         }
       } catch (pollErr: any) {
-        if (pollErr?.name === "AbortError" || signal?.aborted) {
+        if (pollErr?.name === "AbortError" || signal?.aborted || pollErr?.message === "Agent cancelled by user") {
           throw new Error("Agent cancelled by user");
+        }
+        consecutiveFailures++;
+        pollDelayMs = Math.min(6000, Math.round(pollDelayMs * 1.4));
+        if (consecutiveFailures >= 8) {
+          lastError = pollErr?.message || "Lost connection while polling generation job.";
+          callbacks.onError?.(lastError);
+          return;
         }
       }
     }
+    lastError = "Generation job timed out while waiting for completion.";
+    callbacks.onError?.(lastError);
+  };
+
+  const requestBody = {
+    runId,
+    projectId,
+    ownerId: effectiveUid,
+    projectName,
+    prompt,
+    framework,
+    files: project?.files || {},
+    history,
+    attachments,
+    modelName: safeModel,
+    mode,
+    approvedPlan,
+    secrets: project?.secrets || {},
+    isPublic: Boolean(project?.isPublic),
+    isGameStudio,
+    maxRepairRetries: mode === "max" ? 4 : 2,
   };
 
   try {
     const runHeaders = await getCodexAuthHeaders(effectiveUid, true);
+
+    // Durable async job path (used by Game Studio and resilient long generations)
+    if (useAsyncJob) {
+      const jobRes = await apiFetch("/api/codex/agent/jobs", {
+        method: "POST",
+        headers: runHeaders,
+        body: JSON.stringify(requestBody),
+        signal,
+      });
+
+      if (!jobRes.ok) {
+        const errText = await jobRes.text().catch(() => "");
+        let parsedMsg = `Codex job HTTP ${jobRes.status}`;
+        try {
+          const j = JSON.parse(errText);
+          if (j.error) parsedMsg = j.error;
+        } catch {
+          if (errText) parsedMsg = errText;
+        }
+        callbacks.onStatusChange?.(null);
+        callbacks.onError?.(parsedMsg);
+        throw new Error(parsedMsg);
+      }
+
+      const jobData = await jobRes.json();
+      callbacks.onWorkerInfo?.({
+        workerMode: jobData.workerMode,
+        workerHealthy: jobData.workerHealthy ?? true,
+        heartbeatAgeMs: jobData.heartbeatAgeMs ?? 0,
+        stage: jobData.stage || "Queued...",
+        stageIndex: jobData.stageIndex ?? 0,
+        progressPct: jobData.progressPct ?? 5,
+        warning: jobData.warning || null,
+      });
+
+      if (Array.isArray(jobData.events) && jobData.events.length > 0) {
+        for (const ev of jobData.events) {
+          dispatchChunk(ev, true);
+        }
+      }
+
+      if (jobData.status === "completed" && jobData.result) {
+        finalResult = jobData.result;
+      } else if (jobData.status === "failed") {
+        lastError = jobData.error || "Codex job failed";
+        callbacks.onError?.(lastError);
+      } else if (jobData.status === "cancelled") {
+        throw new Error("Agent cancelled by user");
+      } else {
+        await pollRunUntilDone();
+      }
+
+      callbacks.onStatusChange?.(null);
+      if (!finalResult) {
+        throw new Error(lastError || "Codex job ended without producing files.");
+      }
+      return finalResult;
+    }
+
+    // Streaming SSE path with seamless polling fallback
     const response = await apiFetch("/api/codex/agent/run", {
       method: "POST",
       headers: runHeaders,
-      body: JSON.stringify({
-        runId,
-        projectId,
-        ownerId: effectiveUid,
-        projectName,
-        prompt,
-        framework,
-        files: project?.files || {},
-        history,
-        attachments,
-        modelName: safeModel,
-        mode,
-        approvedPlan,
-        secrets: project?.secrets || {},
-        isPublic: Boolean(project?.isPublic),
-        maxRepairRetries: mode === "max" ? 4 : 2,
-      }),
+      body: JSON.stringify(requestBody),
       signal,
     });
 
@@ -422,8 +560,7 @@ export async function runCodexAgent({
       // Transient SSE read interruption — fall through to pollRunUntilDone below
     }
 
-    // If SSE closed prematurely (e.g. mobile Chrome backgrounding / proxy hiccup) without terminal done/error,
-    // transparently resume polling the server run session until completion.
+    // If SSE closed prematurely without terminal done/error, seamlessly poll durable job status.
     if (!finalResult && !lastError && !signal?.aborted) {
       await pollRunUntilDone();
     }

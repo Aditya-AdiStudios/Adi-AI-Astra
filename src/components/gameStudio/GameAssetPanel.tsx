@@ -14,6 +14,7 @@ import {
 import {
   CURATED_OPEN_ASSET_LIBRARIES,
   type GameAssetItem,
+  type GameAssetManifestEntry,
   type GameEngineId,
 } from "../../types/gameStudio";
 import {
@@ -25,6 +26,7 @@ import {
 interface GameAssetPanelProps {
   engine: GameEngineId;
   assets: GameAssetItem[];
+  manifest?: GameAssetManifestEntry[];
   onAddAsset: (asset: GameAssetItem) => void;
   onRemoveAsset: (assetId: string) => void;
   onInjectFile: (path: string, content: string, summary: string) => void;
@@ -40,6 +42,7 @@ function formatBytes(bytes: number): string {
 export const GameAssetPanel: React.FC<GameAssetPanelProps> = ({
   engine,
   assets,
+  manifest = [],
   onAddAsset,
   onRemoveAsset,
   onInjectFile,
@@ -141,6 +144,58 @@ export const GameAssetPanel: React.FC<GameAssetPanelProps> = ({
           <Check className="w-4 h-4 shrink-0" />
           <span>{notice}</span>
         </div>
+      )}
+
+      {manifest.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h4 className="text-sm font-semibold">Live Asset Manifest ({manifest.length})</h4>
+            <span className={`text-[11px] tabular-nums ${mutedCls}`}>
+              {manifest.filter((m) => m.status === "loaded").length} loaded ·{" "}
+              {manifest.filter((m) => m.status === "fallback").length} fallback ·{" "}
+              {manifest.filter((m) => m.status === "failed").length} failed
+            </span>
+          </div>
+          <div className={`overflow-x-auto rounded-xl border ${borderCls}`}>
+            <table className="w-full text-left text-xs">
+              <thead className={isDarkMode ? "bg-slate-900/90 text-slate-300" : "bg-slate-100 text-slate-700"}>
+                <tr>
+                  <th className="py-2 px-3 font-semibold">Asset</th>
+                  <th className="py-2 px-3 font-semibold">Type</th>
+                  <th className="py-2 px-3 font-semibold">License</th>
+                  <th className="py-2 px-3 font-semibold">Size</th>
+                  <th className="py-2 px-3 font-semibold">Status</th>
+                </tr>
+              </thead>
+              <tbody className={`divide-y ${isDarkMode ? "divide-slate-800" : "divide-slate-200"}`}>
+                {manifest.map((item) => {
+                  const statusColor =
+                    item.status === "loaded"
+                      ? "text-emerald-500"
+                      : item.status === "fallback"
+                        ? "text-amber-500"
+                        : item.status === "failed"
+                          ? "text-red-500"
+                          : mutedCls;
+                  return (
+                    <tr key={item.id} className={surfaceCls}>
+                      <td className="py-2 px-3">
+                        <div className="font-semibold">{item.name}</div>
+                        <div className={`text-[10px] font-mono truncate max-w-[220px] ${mutedCls}`}>{item.path}</div>
+                      </td>
+                      <td className="py-2 px-3 capitalize">{item.type}</td>
+                      <td className={`py-2 px-3 ${mutedCls}`}>{item.license}</td>
+                      <td className={`py-2 px-3 tabular-nums ${mutedCls}`}>
+                        {item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : "Procedural"}
+                      </td>
+                      <td className={`py-2 px-3 font-semibold capitalize ${statusColor}`}>{item.status}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
 
       <section className="space-y-3">

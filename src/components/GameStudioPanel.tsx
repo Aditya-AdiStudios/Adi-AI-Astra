@@ -31,6 +31,10 @@ import {
   Save,
   ChevronRight,
   Cpu,
+  ShieldCheck,
+  CheckCircle2,
+  RefreshCw,
+  AlertTriangle,
 } from "lucide-react";
 import type {
   CodexFramework,
@@ -43,22 +47,35 @@ import type {
 import {
   GAME_ENGINES,
   GAME_ENGINE_ORDER,
+  GRAPHICS_TIER_ORDER,
+  detectDeviceCapabilities,
+  getGraphicsTierConfig,
   inferGameEngineFromPrompt,
   inferGameGenreFromPrompt,
+  inferGraphicsProfile,
   isGameProject,
+  normalizeGraphicsQuality,
   type GameAssetItem,
+  type GameAssetManifestEntry,
   type GameEngineId,
   type GameExportRecord,
   type GamePreviewOrientation,
   type GameProjectCategory,
+  type GameQualityTestReport,
   type GameRuntimeMessage,
   type GameTemplateSpec,
+  type GraphicsProfileId,
   type GraphicsQuality,
 } from "../types/gameStudio";
 import { GAME_TEMPLATES } from "../services/gameStudioTemplates";
 import { buildGameSandboxHtml } from "../services/gameStudioSandbox";
+import { buildBaselineAssetManifest } from "../services/gameStudioAssets";
 import { importGameProjectFile } from "../services/gameStudioExport";
-import { extractProjectNameFromPrompt, runCodexAgent } from "../services/codexAgent";
+import {
+  extractProjectNameFromPrompt,
+  runCodexAgent,
+  type CodexWorkerInfo,
+} from "../services/codexAgent";
 import { GameCodeEditor } from "./gameStudio/GameCodeEditor";
 import { GameAssetPanel } from "./gameStudio/GameAssetPanel";
 import { GameExportModal } from "./gameStudio/GameExportModal";
@@ -89,13 +106,45 @@ const QUICK_ITERATION_PROMPTS = [
   "Add a mission / high-score progression system",
 ];
 
+const GAME_STUDIO_STAGES = [
+  "Analyzing request",
+  "Planning architecture",
+  "Selecting engine & assets",
+  "Generating world & geometry",
+  "Implementing physics & controls",
+  "Applying materials & lighting",
+  "Optimizing performance",
+  "Checking errors & repairing",
+  "Launching preview",
+] as const;
+
+function resolveStageIndex(
+  status: string | null,
+  workerInfo: CodexWorkerInfo | null
+): number {
+  if (typeof workerInfo?.stageIndex === "number" && workerInfo.stageIndex >= 0) {
+    return Math.min(workerInfo.stageIndex, GAME_STUDIO_STAGES.length - 1);
+  }
+  const s = `${workerInfo?.stage || ""} ${status || ""}`.toLowerCase();
+  if (/launch|ready|preview|finaliz/.test(s)) return 8;
+  if (/repair|fix|verif|test|check/.test(s)) return 7;
+  if (/optim|instan|perf/.test(s)) return 6;
+  if (/material|light|pbr|shader|sky|bloom/.test(s)) return 5;
+  if (/physic|control|car|vehicle|character|camera/.test(s)) return 4;
+  if (/generat|world|geom|build|writ|creat/.test(s)) return 3;
+  if (/engine|asset|manifest|select/.test(s)) return 2;
+  if (/plan|arch/.test(s)) return 1;
+  return 0;
+}
+
 function createGameProjectFromTemplate(
   template: GameTemplateSpec,
   ownerId: string | undefined,
   model: CodexModelName,
-  quality?: GraphicsQuality
+  quality?: GraphicsQuality,
+  graphicsProfile?: GraphicsProfileId
 ): CodexProject {
-  const effectiveQuality = quality || template.recommendedQuality;
+  const effectiveQuality = normalizeGraphicsQuality(quality || template.recommendedQuality);
   const now = Date.now();
   const files = template.createFiles(template.title, effectiveQuality);
   const framework: CodexFramework =
@@ -136,10 +185,16 @@ function createGameProjectFromTemplate(
       engine: template.engine,
       genre: template.genre,
       graphicsQuality: effectiveQuality,
+      graphicsProfile:
+        graphicsProfile ||
+        (template.engine === "threejs" || template.engine === "babylonjs"
+          ? "adi_ultra_3d"
+          : "standard"),
       targetDevice: "both",
       origin: "template",
       coverImage: template.coverImage,
       assets: [],
+      assetManifest: buildBaselineAssetManifest(template.engine, template.genre),
       saved: false,
       exports: [],
       lastPlayedAt: now,
@@ -163,14 +218,27 @@ function resolveProjectEngine(project: CodexProject): GameEngineId {
 }
 
 function ensureGameMeta(project: CodexProject): CodexProject {
-  if (project.gameStudio?.isGame) return project;
+  if (project.gameStudio?.isGame) {
+    const normalizedQuality = normalizeGraphicsQuality(project.gameStudio.graphicsQuality);
+    if (normalizedQuality === project.gameStudio.graphicsQuality) return project;
+    return {
+      ...project,
+      gameStudio: {
+        ...project.gameStudio,
+        graphicsQuality: normalizedQuality,
+      },
+    };
+  }
+  const engine = resolveProjectEngine(project);
   return {
     ...project,
     gameStudio: {
       isGame: true,
-      engine: resolveProjectEngine(project),
+      engine,
       genre: inferGameGenreFromPrompt(`${project.name} ${project.description || ""}`),
-      graphicsQuality: "medium",
+      graphicsQuality: "balanced",
+      graphicsProfile:
+        engine === "threejs" || engine === "babylonjs" ? "adi_ultra_3d" : "standard",
       targetDevice: "both",
       origin: "ai",
       assets: [],
@@ -209,9 +277,13 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
   const [activeProjectId, setActiveProjectId] = useState<string | null>(initialProjectId || null);
   const [activeFile, setActiveFile] = useState<string>("index.html");
 
+  const deviceCaps = useMemo(() => detectDeviceCapabilities(), []);
   const [promptDraft, setPromptDraft] = useState(initialPrompt || "");
   const [engineChoice, setEngineChoice] = useState<GameEngineId | "auto">("auto");
-  const [qualityChoice, setQualityChoice] = useState<GraphicsQuality>("medium");
+  const [qualityChoice, setQualityChoice] = useState<GraphicsQuality>(deviceCaps.recommendedTier);
+  const [graphicsProfileChoice, setGraphicsProfileChoice] = useState<GraphicsProfileId>(
+    deviceCaps.recommendedProfile
+  );
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
@@ -224,6 +296,13 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
   const [runtimeError, setRuntimeError] = useState<GameRuntimeMessage | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
 
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewLoadPct, setPreviewLoadPct] = useState(0);
+  const [previewLoadLabel, setPreviewLoadLabel] = useState("Initializing WebGL renderer...");
+  const [previewRendererInfo, setPreviewRendererInfo] = useState("");
+  const [liveManifest, setLiveManifest] = useState<GameAssetManifestEntry[]>([]);
+  const [qualityReport, setQualityReport] = useState<GameQualityTestReport | null>(null);
+
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isAiDrawerOpen, setIsAiDrawerOpen] = useState(false);
   const [aiInput, setAiInput] = useState("");
@@ -232,6 +311,10 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
   const [agentActions, setAgentActions] = useState<CodexAgentAction[]>([]);
   const [agentStreamText, setAgentStreamText] = useState("");
   const [agentError, setAgentError] = useState<string | null>(null);
+  const [workerInfo, setWorkerInfo] = useState<CodexWorkerInfo | null>(null);
+  const [failovers, setFailovers] = useState<Array<{ from: string; to: string; reason?: string }>>([]);
+  const [genStartedAt, setGenStartedAt] = useState<number | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -270,6 +353,23 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!isGenerating || !genStartedAt) return;
+    setElapsedSec(Math.floor((Date.now() - genStartedAt) / 1000));
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - genStartedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isGenerating, genStartedAt]);
+
+  useEffect(() => {
+    if (!previewLoading) return;
+    const guard = window.setTimeout(() => {
+      setPreviewLoading(false);
+    }, 12_000);
+    return () => window.clearTimeout(guard);
+  }, [previewLoading, iframeKey]);
+
+  useEffect(() => {
     if (!isOpen) return;
     const onMessage = (ev: MessageEvent) => {
       const data = ev.data as GameRuntimeMessage | undefined;
@@ -282,13 +382,46 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
         setIsPaused(data.paused);
         return;
       }
+      if (data.type === "loading") {
+        setPreviewLoading(true);
+        if (typeof data.pct === "number") {
+          setPreviewLoadPct(Math.max(0, Math.min(100, Math.round(data.pct))));
+        }
+        if (data.label || data.message) {
+          setPreviewLoadLabel(data.label || data.message || "Initializing...");
+        }
+        return;
+      }
       if (data.type === "ready") {
         setRuntimeError(null);
+        setPreviewLoading(false);
+        setPreviewLoadPct(100);
+        if (data.rendererInfo) setPreviewRendererInfo(data.rendererInfo);
+        return;
+      }
+      if (data.type === "asset-status" && data.asset) {
+        const incoming = data.asset;
+        setLiveManifest((prev) => {
+          const idx = prev.findIndex(
+            (e) => e.id === incoming.id || (incoming.path && e.path === incoming.path)
+          );
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = { ...copy[idx], ...incoming };
+            return copy;
+          }
+          return [...prev, incoming];
+        });
+        return;
+      }
+      if (data.type === "quality-test" && data.report) {
+        setQualityReport(data.report);
         return;
       }
       setConsoleEntries((prev) => [...prev.slice(-119), data]);
       if (data.type === "error") {
         setRuntimeError(data);
+        setPreviewLoading(false);
       }
     };
     window.addEventListener("message", onMessage);
@@ -327,7 +460,9 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
     [activeProject]
   );
   const activeEngineSpec = GAME_ENGINES[activeEngine];
-  const activeQuality: GraphicsQuality = activeProject?.gameStudio?.graphicsQuality || "medium";
+  const activeQuality: GraphicsQuality = normalizeGraphicsQuality(
+    activeProject?.gameStudio?.graphicsQuality
+  );
 
   const sandboxResult = useMemo(() => {
     if (!activeProject || !activeEngineSpec.browserPlayable) return null;
@@ -387,15 +522,28 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
       setRuntimeError(null);
       setFps(null);
       setIsPaused(false);
+      setQualityReport(null);
+      setPreviewRendererInfo("");
+      setLiveManifest(stamped.gameStudio?.assetManifest || []);
+      const playable = GAME_ENGINES[eng].browserPlayable;
+      setPreviewLoading(playable);
+      setPreviewLoadPct(12);
+      setPreviewLoadLabel("Initializing game sandbox...");
       setIframeKey((k) => k + 1);
-      setActiveTab(preferredTab || (GAME_ENGINES[eng].browserPlayable ? "preview" : "code"));
+      setActiveTab(preferredTab || (playable ? "preview" : "code"));
     },
     [onUpsertProject]
   );
 
   const handleLaunchTemplate = useCallback(
     (template: GameTemplateSpec) => {
-      const created = createGameProjectFromTemplate(template, userId, activeModel, qualityChoice);
+      const created = createGameProjectFromTemplate(
+        template,
+        userId,
+        activeModel,
+        qualityChoice,
+        graphicsProfileChoice
+      );
       onUpsertProject(created);
       onSaveProjectsNow();
       setActiveProjectId(created.id);
@@ -404,11 +552,26 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
       setRuntimeError(null);
       setFps(null);
       setIsPaused(false);
+      setQualityReport(null);
+      setPreviewRendererInfo("");
+      setLiveManifest(created.gameStudio?.assetManifest || []);
+      const playable = GAME_ENGINES[template.engine].browserPlayable;
+      setPreviewLoading(playable);
+      setPreviewLoadPct(15);
+      setPreviewLoadLabel(`Loading ${template.title}...`);
       setIframeKey((k) => k + 1);
-      setActiveTab(GAME_ENGINES[template.engine].browserPlayable ? "preview" : "code");
+      setActiveTab(playable ? "preview" : "code");
       notify(`Created "${template.title}" from template.`, "success");
     },
-    [userId, activeModel, qualityChoice, onUpsertProject, onSaveProjectsNow, notify]
+    [
+      userId,
+      activeModel,
+      qualityChoice,
+      graphicsProfileChoice,
+      onUpsertProject,
+      onSaveProjectsNow,
+      notify,
+    ]
   );
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -454,10 +617,18 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
           isGame: true,
           engine: imported.engine,
           genre: inferGameGenreFromPrompt(imported.name),
-          graphicsQuality: "medium",
+          graphicsQuality: normalizeGraphicsQuality("balanced"),
+          graphicsProfile:
+            imported.engine === "threejs" || imported.engine === "babylonjs"
+              ? "adi_ultra_3d"
+              : "standard",
           targetDevice: "both",
           origin: "imported",
           assets: [],
+          assetManifest: buildBaselineAssetManifest(
+            imported.engine,
+            inferGameGenreFromPrompt(imported.name)
+          ),
           saved: false,
           exports: [],
           lastPlayedAt: now,
@@ -495,21 +666,26 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
     setFps(null);
     setConsoleEntries([]);
     setRuntimeError(null);
+    setQualityReport(null);
+    setPreviewLoading(true);
+    setPreviewLoadPct(12);
+    setPreviewLoadLabel("Restarting game scene...");
     setIframeKey((k) => k + 1);
   };
 
   const handleQualityChange = (next: GraphicsQuality) => {
-    setQualityChoice(next);
+    const normalized = normalizeGraphicsQuality(next);
+    setQualityChoice(normalized);
     if (!activeProject) return;
     onUpsertProject({
       ...activeProject,
       updatedAt: Date.now(),
       gameStudio: {
         ...activeProject.gameStudio!,
-        graphicsQuality: next,
+        graphicsQuality: normalized,
       },
     });
-    sendToPreview({ type: "quality", quality: next });
+    sendToPreview({ type: "quality", quality: normalized });
   };
 
   const handleToggleFullscreen = async () => {
@@ -558,8 +734,14 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
             : inferGameEngineFromPrompt(cleaned);
       const engineSpec = GAME_ENGINES[targetEngine];
       const now = Date.now();
-      const targetQuality: GraphicsQuality =
-        baseProject?.gameStudio?.graphicsQuality || qualityChoice;
+      const targetQuality: GraphicsQuality = normalizeGraphicsQuality(
+        baseProject?.gameStudio?.graphicsQuality || qualityChoice
+      );
+      const targetGenre =
+        baseProject?.gameStudio?.genre || inferGameGenreFromPrompt(cleaned);
+      const targetProfile: GraphicsProfileId =
+        baseProject?.gameStudio?.graphicsProfile ||
+        (isNewProject ? graphicsProfileChoice : inferGraphicsProfile(cleaned, targetEngine));
 
       let workingProject: CodexProject;
       if (isNewProject) {
@@ -585,11 +767,13 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
           gameStudio: {
             isGame: true,
             engine: targetEngine,
-            genre: inferGameGenreFromPrompt(cleaned),
+            genre: targetGenre,
             graphicsQuality: targetQuality,
+            graphicsProfile: targetProfile,
             targetDevice: "both",
             origin: "ai",
             assets: [],
+            assetManifest: buildBaselineAssetManifest(targetEngine, targetGenre),
             saved: false,
             exports: [],
             lastPlayedAt: now,
@@ -628,9 +812,13 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
       setIsAiDrawerOpen(true);
       setIsGenerating(true);
       setAgentError(null);
-      setAgentStatus("Analyzing Request...");
+      setAgentStatus("Analyzing request...");
       setAgentActions([]);
       setAgentStreamText("");
+      setWorkerInfo(null);
+      setFailovers([]);
+      setGenStartedAt(Date.now());
+      setElapsedSec(0);
 
       const controller = new AbortController();
       abortRef.current = controller;
@@ -638,9 +826,10 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
       const gameDirective = [
         `[ADI CODEX GAME STUDIO]`,
         `Engine: ${engineSpec.name} (${targetEngine})`,
+        `Graphics profile: ${targetProfile}`,
         `Graphics quality target: ${targetQuality}`,
         engineSpec.browserPlayable
-          ? `Output a complete, immediately playable game starting at index.html with responsive keyboard AND mobile touch controls. Expose window.__GAME_SET_PAUSED__(bool) and window.__GAME_SET_QUALITY__('low'|'medium'|'high').`
+          ? `Output a complete, immediately playable game starting at index.html with responsive keyboard AND mobile touch controls. For 3D games, use WebGL2 with RoomEnvironment IBL, ACESFilmicToneMapping, SRGBColorSpace, procedural PBR Canvas textures, InstancedMesh props, multi-part composite vehicles/characters (never bare primitive boxes), chunk-based streaming for open worlds, and zero-GC loops. Never invent fake external .glb URLs. Expose window.__GAME_SET_PAUSED__(bool), window.__GAME_SET_QUALITY__('performance'|'balanced'|'high'|'ultra'), and call window.__GAME_LOADING__(pct, label) / window.__GAME_MARK_READY__().`
           : `Output a valid, structured ${engineSpec.name} project scaffold with real ${engineSpec.languages.join("/")} scripts and build instructions. Do not fake an HTML iframe engine.`,
         `User request: ${cleaned}`,
       ].join("\n");
@@ -655,9 +844,18 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
           modelName: activeModel,
           mode: "default",
           ownerId: userId,
+          useAsyncJob: true,
+          isGameStudio: true,
           signal: controller.signal,
           callbacks: {
             onStatusChange: (status) => setAgentStatus(status),
+            onWorkerInfo: (info) =>
+              setWorkerInfo((prev) => ({ ...(prev || {}), ...info })),
+            onFallback: (from, to, reason) =>
+              setFailovers((prev) => [
+                ...prev.filter((f) => !(f.from === from && f.to === to)),
+                { from, to, reason },
+              ]),
             onAction: (action) => {
               setAgentActions((prev) => {
                 const idx = prev.findIndex((a) => a.id === action.id);
@@ -706,6 +904,10 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
           updatedAt: doneAt,
           gameStudio: {
             ...workingProject.gameStudio!,
+            assetManifest:
+              workingProject.gameStudio?.assetManifest && workingProject.gameStudio.assetManifest.length > 0
+                ? workingProject.gameStudio.assetManifest
+                : buildBaselineAssetManifest(targetEngine, targetGenre),
             lastPlayedAt: doneAt,
           },
         };
@@ -714,6 +916,11 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
         setActiveFile(finished.activeFilePath);
         setConsoleEntries([]);
         setRuntimeError(null);
+        setQualityReport(null);
+        setLiveManifest(finished.gameStudio?.assetManifest || []);
+        setPreviewLoading(engineSpec.browserPlayable);
+        setPreviewLoadPct(15);
+        setPreviewLoadLabel("Booting updated game build...");
         setIframeKey((k) => k + 1);
         setActiveTab(engineSpec.browserPlayable ? "preview" : "code");
         notify(`Game ready: ${finished.name}`, "success");
@@ -728,10 +935,20 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
         setIsGenerating(false);
         setAgentStatus(null);
         setAgentStreamText("");
+        setGenStartedAt(null);
         abortRef.current = null;
       }
     },
-    [isGenerating, qualityChoice, userId, activeModel, onUpsertProject, onSaveProjectsNow, notify]
+    [
+      isGenerating,
+      qualityChoice,
+      graphicsProfileChoice,
+      userId,
+      activeModel,
+      onUpsertProject,
+      onSaveProjectsNow,
+      notify,
+    ]
   );
 
   const handleDashboardGenerate = (e: React.FormEvent) => {
@@ -757,6 +974,29 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
       `Fix this runtime error in the game${loc}: ${runtimeError.message || "Unknown error"}${
         runtimeError.stack ? `\nStack trace:\n${runtimeError.stack.slice(0, 600)}` : ""
       }. Preserve all existing gameplay features.`,
+      activeProject
+    );
+  };
+
+  const handleAutoFixQualityReport = () => {
+    if (!activeProject || !qualityReport) return;
+    const issues: string[] = [];
+    if (!qualityReport.canvasPresent) issues.push("No active <canvas> element found");
+    if (!qualityReport.webglActive && (activeEngine === "threejs" || activeEngine === "babylonjs")) {
+      issues.push("WebGL context is not active");
+    }
+    if (!qualityReport.nonBlankCanvas) issues.push("Rendered canvas appears blank/empty");
+    if (qualityReport.rafTicks <= 0) issues.push("Animation loop is not ticking");
+    if (qualityReport.errorCount > 0) {
+      issues.push(`Runtime errors: ${qualityReport.fatalErrors.slice(0, 4).join(" | ")}`);
+    }
+    if (qualityReport.assetFailedCount > 0) {
+      issues.push(`${qualityReport.assetFailedCount} asset(s) failed to load`);
+    }
+    runGameAi(
+      `Auto-fix these automated game quality self-test failures while preserving all existing gameplay features:\n- ${
+        issues.join("\n- ") || "General rendering or stability issue"
+      }`,
       activeProject
     );
   };
@@ -1075,14 +1315,29 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
                         </select>
                       </label>
                       <select
+                        value={graphicsProfileChoice}
+                        onChange={(e) => setGraphicsProfileChoice(e.target.value as GraphicsProfileId)}
+                        className={`rounded-lg border ${borderCls} ${bgCls} px-2.5 py-1.5 text-xs font-medium outline-none cursor-pointer`}
+                        aria-label="Graphics preset"
+                      >
+                        <option value="adi_ultra_3d">ADI ULTRA 3D Preset</option>
+                        <option value="standard">Standard Preset</option>
+                      </select>
+                      <select
                         value={qualityChoice}
-                        onChange={(e) => setQualityChoice(e.target.value as GraphicsQuality)}
+                        onChange={(e) => setQualityChoice(normalizeGraphicsQuality(e.target.value))}
                         className={`rounded-lg border ${borderCls} ${bgCls} px-2.5 py-1.5 text-xs font-medium outline-none cursor-pointer`}
                         aria-label="Graphics quality"
                       >
-                        <option value="low">Low Quality (Fast)</option>
-                        <option value="medium">Medium Quality</option>
-                        <option value="high">High Quality (PBR)</option>
+                        {GRAPHICS_TIER_ORDER.map((tier) => {
+                          const cfg = getGraphicsTierConfig(tier);
+                          return (
+                            <option key={tier} value={tier}>
+                              {cfg.label}
+                              {tier === deviceCaps.recommendedTier ? " (Recommended)" : ""}
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
                     <button
@@ -1097,6 +1352,14 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
                       )}
                       <span>{isGenerating ? "Generating..." : "Generate Game"}</span>
                     </button>
+                  </div>
+                  <div className={`text-[11px] flex flex-wrap items-center gap-x-2 gap-y-0.5 ${mutedCls}`}>
+                    <span>
+                      Detected: {deviceCaps.isMobile ? "Mobile" : "Desktop"} ·{" "}
+                      {deviceCaps.webgl2 ? "WebGL2" : "WebGL1"}
+                      {deviceCaps.isSoftwareGl ? " (Software GPU · bloom disabled)" : ""}
+                    </span>
+                    <span>· Recommended tier: {getGraphicsTierConfig(deviceCaps.recommendedTier).label}</span>
                   </div>
                 </form>
 
@@ -1352,15 +1615,26 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
 
                 {activeEngineSpec.browserPlayable && (
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => sendToPreview({ type: "run-tests" })}
+                      className={`px-2 py-1 rounded-lg border ${borderCls} text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap hover:bg-slate-500/10`}
+                      title="Run quality self-tests"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                      <span className="hidden sm:inline">Test</span>
+                    </button>
                     <select
                       value={activeQuality}
-                      onChange={(e) => handleQualityChange(e.target.value as GraphicsQuality)}
+                      onChange={(e) => handleQualityChange(normalizeGraphicsQuality(e.target.value))}
                       className={`rounded-lg border ${borderCls} ${bgCls} px-2 py-1 text-[11px] font-medium outline-none cursor-pointer`}
                       aria-label="Preview graphics quality"
                     >
-                      <option value="low">Low</option>
-                      <option value="medium">Medium</option>
-                      <option value="high">High</option>
+                      {GRAPHICS_TIER_ORDER.map((tier) => (
+                        <option key={tier} value={tier}>
+                          {getGraphicsTierConfig(tier).label}
+                        </option>
+                      ))}
                     </select>
                     <div className={`hidden sm:flex items-center p-0.5 rounded-lg border ${borderCls}`}>
                       {(
@@ -1431,9 +1705,68 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
                 </div>
               )}
 
+              {qualityReport && activeEngineSpec.browserPlayable && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-[11px] shrink-0 ${
+                    qualityReport.passed
+                      ? `border-emerald-500/25 bg-emerald-500/10 ${isDarkMode ? "text-emerald-300" : "text-emerald-800"}`
+                      : `border-amber-500/30 bg-amber-500/10 ${isDarkMode ? "text-amber-300" : "text-amber-900"}`
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums">
+                    <span className="font-semibold flex items-center gap-1">
+                      {qualityReport.passed ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                      )}
+                      {qualityReport.passed ? "Quality Check Passed" : "Quality Check Needs Fixes"}
+                    </span>
+                    <span>Canvas: {qualityReport.canvasPresent ? "OK" : "Missing"}</span>
+                    <span>WebGL: {qualityReport.webglActive ? "OK" : "Off"}</span>
+                    <span>Errors: {qualityReport.errorCount}</span>
+                    <span>
+                      Assets: {qualityReport.assetLoadedCount} ok
+                      {qualityReport.assetFallbackCount > 0 ? ` / ${qualityReport.assetFallbackCount} fallback` : ""}
+                      {qualityReport.assetFailedCount > 0 ? ` / ${qualityReport.assetFailedCount} fail` : ""}
+                    </span>
+                    <span>Touch: {qualityReport.hasTouchControls ? "Ready" : "Desktop only"}</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!qualityReport.passed && (
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={handleAutoFixQualityReport}
+                        className="px-2 py-0.5 rounded bg-amber-600 text-white font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Auto-Fix with Adi AI</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => sendToPreview({ type: "run-tests" })}
+                      className="p-0.5 hover:opacity-80 cursor-pointer"
+                      title="Re-run quality tests"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQualityReport(null)}
+                      className="p-0.5 hover:opacity-80 cursor-pointer"
+                      title="Dismiss report"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {activeEngineSpec.browserPlayable ? (
                 sandboxResult ? (
-                  <div className="flex-1 min-h-0 flex items-center justify-center bg-[#060910] p-0 sm:p-2 overflow-hidden">
+                  <div className="flex-1 min-h-0 flex items-center justify-center bg-[#060910] p-0 sm:p-2 overflow-hidden relative">
                     <iframe
                       key={`${activeProject.id}_${iframeKey}`}
                       ref={iframeRef}
@@ -1444,6 +1777,26 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
                       allow="fullscreen; pointer-lock"
                       className={`border-0 bg-black ${previewFrameClass}`}
                     />
+                    {previewLoading && (
+                      <div className="absolute inset-0 bg-[#070b14] flex flex-col items-center justify-center gap-3 px-6 text-center z-10">
+                        <Loader2 className="w-7 h-7 animate-spin text-blue-400" />
+                        <div className="space-y-1 max-w-xs w-full">
+                          <div className="text-xs font-semibold text-slate-100">
+                            {previewLoadLabel}
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-blue-500 to-purple-500 transition-all duration-200"
+                              style={{ width: `${Math.max(8, previewLoadPct)}%` }}
+                            />
+                          </div>
+                          <div className="text-[11px] text-slate-400 tabular-nums">
+                            {previewLoadPct}% · {getGraphicsTierConfig(activeQuality).label} tier
+                            {previewRendererInfo ? ` · ${previewRendererInfo.slice(0, 42)}` : ""}
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className={`flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3 ${mutedCls}`}>
@@ -1563,6 +1916,11 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
             <GameAssetPanel
               engine={activeEngine}
               assets={activeProject.gameStudio?.assets || []}
+              manifest={
+                liveManifest.length > 0
+                  ? liveManifest
+                  : activeProject.gameStudio?.assetManifest || []
+              }
               onAddAsset={handleAddAsset}
               onRemoveAsset={handleRemoveAsset}
               onInjectFile={handleInjectAssetFile}
@@ -1613,34 +1971,117 @@ export const GameStudioPanel: React.FC<GameStudioPanelProps> = ({
                 </div>
               ))}
 
-              {isGenerating && (
-                <div className={`p-3 rounded-xl border ${borderCls} ${bgCls} space-y-2`}>
-                  <div className="flex items-center justify-between">
-                    <span className="flex items-center gap-2 font-semibold text-purple-500">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>{agentStatus || "Building game..."}</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => abortRef.current?.abort()}
-                      className="text-[11px] font-semibold text-red-500 flex items-center gap-1 cursor-pointer"
-                    >
-                      <Square className="w-3 h-3 fill-current" />
-                      <span>Stop</span>
-                    </button>
+              {isGenerating && (() => {
+                const activeStageIdx = resolveStageIndex(agentStatus, workerInfo);
+                const computedPct =
+                  typeof workerInfo?.progressPct === "number"
+                    ? Math.max(5, Math.min(99, Math.round(workerInfo.progressPct)))
+                    : Math.round(((activeStageIdx + 1) / GAME_STUDIO_STAGES.length) * 100);
+                return (
+                  <div className={`p-3 rounded-xl border ${borderCls} ${bgCls} space-y-2.5`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-2 font-semibold text-purple-500 min-w-0">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span className="truncate">{agentStatus || "Building game..."}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => abortRef.current?.abort()}
+                        className="text-[11px] font-semibold text-red-500 flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        <span>Cancel</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="h-1.5 w-full rounded-full bg-slate-500/20 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-blue-500 to-purple-500 transition-all duration-300"
+                          style={{ width: `${computedPct}%` }}
+                        />
+                      </div>
+                      <div className={`flex items-center justify-between text-[10px] tabular-nums ${mutedCls}`}>
+                        <span>
+                          Stage {activeStageIdx + 1}/{GAME_STUDIO_STAGES.length} · {computedPct}%
+                        </span>
+                        <span>{elapsedSec}s elapsed</span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      {GAME_STUDIO_STAGES.map((label, idx) => {
+                        const isDone = idx < activeStageIdx;
+                        const isCurrent = idx === activeStageIdx;
+                        return (
+                          <div
+                            key={label}
+                            className={`flex items-center gap-1.5 text-[11px] ${
+                              isCurrent
+                                ? "font-semibold text-purple-500"
+                                : isDone
+                                  ? mutedCls
+                                  : "opacity-45"
+                            }`}
+                          >
+                            {isDone ? (
+                              <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
+                            ) : isCurrent ? (
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                            ) : (
+                              <span className="w-3 h-3 rounded-full border border-current opacity-50 shrink-0" />
+                            )}
+                            <span className="truncate">{label}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {workerInfo?.workerMode && (
+                      <div className={`text-[10px] pt-1 border-t border-slate-500/15 ${mutedCls}`}>
+                        Worker:{" "}
+                        {workerInfo.workerMode === "remote_worker"
+                          ? "Remote Node worker"
+                          : workerInfo.workerMode === "embedded_node"
+                            ? "Background Node worker"
+                            : "Serverless (60s limit)"}
+                        {workerInfo.workerHealthy === false ? " · Unhealthy" : ""}
+                      </div>
+                    )}
+
+                    {workerInfo?.warning && (
+                      <div className="p-2 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-500 text-[10px] leading-relaxed">
+                        {workerInfo.warning}
+                      </div>
+                    )}
+
+                    {failovers.length > 0 && (
+                      <div className="space-y-1">
+                        {failovers.map((f, i) => (
+                          <div
+                            key={`${f.from}_${f.to}_${i}`}
+                            className="p-2 rounded-lg border border-blue-500/25 bg-blue-500/10 text-[10px] text-blue-400"
+                          >
+                            Model failover: {f.from} → {f.to}
+                            {f.reason ? ` (${f.reason})` : ""}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {agentActions.slice(-4).map((act) => (
+                      <div key={act.id} className={`text-[11px] font-mono truncate ${mutedCls}`}>
+                        · {act.label} {act.affectedFile || ""}
+                      </div>
+                    ))}
+                    {agentStreamText && (
+                      <div className={`text-[11px] leading-relaxed max-h-24 overflow-y-auto ${mutedCls}`}>
+                        {agentStreamText.slice(-380)}
+                      </div>
+                    )}
                   </div>
-                  {agentActions.slice(-4).map((act) => (
-                    <div key={act.id} className={`text-[11px] font-mono truncate ${mutedCls}`}>
-                      · {act.label} {act.affectedFile || ""}
-                    </div>
-                  ))}
-                  {agentStreamText && (
-                    <div className={`text-[11px] leading-relaxed max-h-28 overflow-y-auto ${mutedCls}`}>
-                      {agentStreamText.slice(-380)}
-                    </div>
-                  )}
-                </div>
-              )}
+                );
+              })()}
 
               {agentError && (
                 <div className="p-3 rounded-xl border border-red-500/30 bg-red-500/10 text-red-500 text-[11px] flex items-start gap-2">

@@ -228,10 +228,15 @@ export interface CodexTerminalEntry {
 export type CodexAgentStatusText =
   | "Analysing..."
   | "Analyzing..."
+  | "Analyzing request..."
   | "Thinking..."
   | "Planning..."
+  | "Planning game architecture..."
   | "Reading Files..."
   | "Creating Files..."
+  | "Creating game files..."
+  | "Creating or importing 3D assets..."
+  | "Implementing gameplay..."
   | "Editing Files..."
   | "Renaming Files..."
   | "Deleting Files..."
@@ -239,17 +244,29 @@ export type CodexAgentStatusText =
   | "Linting..."
   | "Typechecking..."
   | "Testing..."
+  | "Testing game..."
   | "Running Build..."
+  | "Building preview..."
   | "Starting Dev Server..."
   | "Stopping Dev Server..."
   | "Updating Preview..."
   | "Running Command..."
+  | "Fixing errors..."
   | "Repairing..."
   | "Working..."
   | "Building..."
+  | "Completed"
   | null;
 
-export type CodexStreamChunk =
+export interface CodexStreamEventMeta {
+  seq?: number;
+  ts?: number;
+  stage?: string;
+  stageIndex?: number;
+  progressPct?: number;
+}
+
+export type CodexStreamChunk = (
   | { type: "action"; action: CodexAgentAction }
   | { type: "text"; text: string; fullText?: string }
   | { type: "status"; status: CodexAgentStatusText }
@@ -258,8 +275,11 @@ export type CodexStreamChunk =
   | { type: "runtime"; runtime: CodexRuntimeStatus }
   | { type: "build"; build: CodexBuildLog }
   | { type: "plan"; plan: CodexExecutionPlan }
+  | { type: "fallback"; fromModel: string; toModel: string; reason: string }
   | { type: "error"; error: string }
-  | { type: "done"; result: CodexAgentRunResult };
+  | { type: "done"; result: CodexAgentRunResult }
+) &
+  CodexStreamEventMeta;
 
 export interface CodexAgentRunResult {
   files: Record<string, string>;

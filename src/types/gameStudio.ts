@@ -5,7 +5,200 @@ export type GameEngineId =
   | "godot"
   | "html5-canvas";
 
-export type GraphicsQuality = "low" | "medium" | "high";
+export type GraphicsQuality = "performance" | "balanced" | "high" | "ultra";
+export type LegacyGraphicsQuality = "low" | "medium";
+
+export const GRAPHICS_TIER_ORDER: GraphicsQuality[] = [
+  "performance",
+  "balanced",
+  "high",
+  "ultra",
+];
+
+export type GraphicsProfileId = "standard" | "adi_ultra_3d";
+
+export function normalizeGraphicsQuality(
+  raw?: string | null
+): GraphicsQuality {
+  switch (String(raw || "").toLowerCase().trim()) {
+    case "performance":
+    case "low":
+      return "performance";
+    case "balanced":
+    case "medium":
+      return "balanced";
+    case "high":
+      return "high";
+    case "ultra":
+      return "ultra";
+    default:
+      return "balanced";
+  }
+}
+
+export interface GraphicsTierConfig {
+  id: GraphicsQuality;
+  label: string;
+  description: string;
+  maxPixelRatio: number;
+  shadows: boolean;
+  shadowMapSize: number;
+  bloom: boolean;
+  antialias: boolean;
+  maxAnisotropy: number;
+  drawDistance: number;
+  chunkRadius: number;
+  propDensity: number;
+}
+
+export function getGraphicsTierConfig(quality: string | null | undefined): GraphicsTierConfig {
+  const tier = normalizeGraphicsQuality(quality);
+  switch (tier) {
+    case "performance":
+      return {
+        id: "performance",
+        label: "Performance",
+        description: "Lightweight shading, no shadows/bloom, best battery life on low-end Android.",
+        maxPixelRatio: 1.0,
+        shadows: false,
+        shadowMapSize: 0,
+        bloom: false,
+        antialias: false,
+        maxAnisotropy: 1,
+        drawDistance: 170,
+        chunkRadius: 1,
+        propDensity: 0.45,
+      };
+    case "balanced":
+      return {
+        id: "balanced",
+        label: "Balanced",
+        description: "Crisp textures, soft directional shadows, steady frame rate on mobile & laptops.",
+        maxPixelRatio: 1.5,
+        shadows: true,
+        shadowMapSize: 1024,
+        bloom: false,
+        antialias: true,
+        maxAnisotropy: 4,
+        drawDistance: 240,
+        chunkRadius: 2,
+        propDensity: 0.72,
+      };
+    case "high":
+      return {
+        id: "high",
+        label: "High",
+        description: "2K shadow maps, high anisotropy, dense city blocks & reflections.",
+        maxPixelRatio: 2.0,
+        shadows: true,
+        shadowMapSize: 2048,
+        bloom: false,
+        antialias: true,
+        maxAnisotropy: 8,
+        drawDistance: 320,
+        chunkRadius: 2,
+        propDensity: 0.9,
+      };
+    case "ultra":
+      return {
+        id: "ultra",
+        label: "Ultra",
+        description: "Full ADI ULTRA 3D stack with IBL, optional bloom (hardware GPU), extended draw distance.",
+        maxPixelRatio: 2.0,
+        shadows: true,
+        shadowMapSize: 2048,
+        bloom: true,
+        antialias: true,
+        maxAnisotropy: 16,
+        drawDistance: 420,
+        chunkRadius: 3,
+        propDensity: 1.0,
+      };
+  }
+}
+
+export interface DeviceCapabilityReport {
+  isMobile: boolean;
+  webgl2: boolean;
+  isSoftwareGl: boolean;
+  rendererName: string;
+  deviceMemoryGb: number | null;
+  hardwareConcurrency: number;
+  recommendedTier: GraphicsQuality;
+  recommendedProfile: GraphicsProfileId;
+}
+
+export function detectDeviceCapabilities(): DeviceCapabilityReport {
+  if (typeof window === "undefined" || typeof navigator === "undefined") {
+    return {
+      isMobile: false,
+      webgl2: true,
+      isSoftwareGl: false,
+      rendererName: "Unknown",
+      deviceMemoryGb: null,
+      hardwareConcurrency: 4,
+      recommendedTier: "balanced",
+      recommendedProfile: "adi_ultra_3d",
+    };
+  }
+
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+  const hardwareConcurrency = navigator.hardwareConcurrency || 4;
+  const deviceMemoryGb =
+    typeof (navigator as any).deviceMemory === "number" ? (navigator as any).deviceMemory : null;
+
+  let webgl2 = false;
+  let rendererName = "Unknown GPU";
+  let isSoftwareGl = false;
+
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+    if (gl) {
+      webgl2 = Boolean(window.WebGL2RenderingContext && gl instanceof WebGL2RenderingContext);
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        rendererName = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || rendererName);
+      } else {
+        rendererName = String(gl.getParameter(gl.RENDERER) || rendererName);
+      }
+      isSoftwareGl = /swiftshader|llvmpipe|software|subzero/i.test(rendererName);
+    }
+  } catch {
+    webgl2 = false;
+  }
+
+  let recommendedTier: GraphicsQuality = "balanced";
+  if (isSoftwareGl || !webgl2 || (deviceMemoryGb !== null && deviceMemoryGb <= 2)) {
+    recommendedTier = "performance";
+  } else if (isMobile && (hardwareConcurrency <= 4 || (deviceMemoryGb !== null && deviceMemoryGb <= 4))) {
+    recommendedTier = "balanced";
+  } else if (isMobile) {
+    recommendedTier = "balanced";
+  } else if (hardwareConcurrency >= 8 && (deviceMemoryGb === null || deviceMemoryGb >= 8)) {
+    recommendedTier = "high";
+  }
+
+  return {
+    isMobile,
+    webgl2,
+    isSoftwareGl,
+    rendererName,
+    deviceMemoryGb,
+    hardwareConcurrency,
+    recommendedTier,
+    recommendedProfile: isSoftwareGl ? "standard" : "adi_ultra_3d",
+  };
+}
+
+export function inferGraphicsProfile(prompt: string, engine: GameEngineId): GraphicsProfileId {
+  if (engine !== "threejs" && engine !== "babylonjs") return "standard";
+  const p = prompt.toLowerCase();
+  if (/\b(ultra|realistic|gta|open[- ]world|city|racing|next[- ]gen|pbr|adi ultra)\b/.test(p)) {
+    return "adi_ultra_3d";
+  }
+  return "adi_ultra_3d";
+}
 
 export type GamePreviewOrientation = "landscape" | "portrait" | "desktop";
 
@@ -25,6 +218,20 @@ export type GameAssetKind =
   | "environment"
   | "vehicle"
   | "particle";
+
+export type GameAssetStatus = "pending" | "loaded" | "fallback" | "failed";
+
+export interface GameAssetManifestEntry {
+  id: string;
+  name: string;
+  path: string;
+  type: GameAssetKind;
+  source: "procedural" | "uploaded" | "library";
+  license: string;
+  sizeBytes: number;
+  status: GameAssetStatus;
+  notes?: string;
+}
 
 export interface GameAssetItem {
   id: string;
@@ -49,15 +256,36 @@ export interface GameExportRecord {
   createdAt: number;
 }
 
+export interface GameQualityTestReport {
+  timestamp: number;
+  passed: boolean;
+  canvasPresent: boolean;
+  webglActive: boolean;
+  nonBlankCanvas: boolean;
+  rafTicks: number;
+  errorCount: number;
+  fatalErrors: string[];
+  hasControls: boolean;
+  hasCameraHook: boolean;
+  hasTouchControls: boolean;
+  responsiveOk: boolean;
+  assetLoadedCount: number;
+  assetFallbackCount: number;
+  assetFailedCount: number;
+  rendererInfo?: string;
+}
+
 export interface GameStudioProjectMeta {
   isGame: boolean;
   engine: GameEngineId;
   genre: string;
-  graphicsQuality: GraphicsQuality;
+  graphicsQuality: GraphicsQuality | LegacyGraphicsQuality;
+  graphicsProfile?: GraphicsProfileId;
   targetDevice: "mobile" | "desktop" | "both";
   origin: "ai" | "template" | "imported";
   coverImage?: string;
   assets: GameAssetItem[];
+  assetManifest?: GameAssetManifestEntry[];
   saved?: boolean;
   exports?: GameExportRecord[];
   lastPlayedAt?: number;
@@ -82,18 +310,18 @@ export const GAME_ENGINES: Record<GameEngineId, GameEngineSpec> = {
     id: "threejs",
     name: "Three.js",
     shortName: "Three.js",
-    tagline: "WebGL 3D worlds, vehicles, characters & PBR lighting",
+    tagline: "WebGL2 3D worlds, IBL lighting, articulated characters & PBR vehicles",
     languages: ["JavaScript", "TypeScript", "GLSL"],
     browserPlayable: true,
     previewMode: "live_iframe",
     exportFormats: ["single_html", "zip_project"],
     bestFor: "Open-world 3D, voxel builders, sports & third-person games",
     capabilities: [
-      "Live isolated WebGL preview",
-      "Dynamic lighting, shadows & fog",
-      "Composite 3D models & instancing",
+      "WebGL2 with IBL RoomEnvironment & ACES tone mapping",
+      "Chunk-based streaming & InstancedMesh optimization",
+      "GLTFLoader / DRACO / KTX2 / Meshopt pipeline",
       "Mobile touch & keyboard controls",
-      "Low / Medium / High quality scaling",
+      "Performance / Balanced / High / Ultra quality scaling",
     ],
     limitations: [
       "Android APK requires wrapping via Capacitor/TWA outside browser",
@@ -195,6 +423,7 @@ export interface GameTemplateSpec {
   title: string;
   genre: string;
   engine: GameEngineId;
+  graphicsProfile?: GraphicsProfileId;
   description: string;
   coverImage?: string;
   accentFrom: string;
@@ -252,22 +481,36 @@ export const CURATED_OPEN_ASSET_LIBRARIES: Array<{
     description: "Seamless asphalt, grass, concrete, wood, and brick PBR albedo, normal, and roughness maps.",
   },
   {
-    name: "OpenGameArt",
-    kind: "Audio, Music & 2D Art",
-    license: "CC0 / CC-BY",
-    url: "https://opengameart.org",
-    description: "Community library of game music loops, Foley sound effects, and hand-painted textures.",
+    name: "Poly Haven",
+    kind: "HDRIs, PBR Textures & 3D Models",
+    license: "CC0 (Public Domain)",
+    url: "https://polyhaven.com",
+    description: "Studio-grade free HDRI environments, high-resolution PBR textures, and open-license 3D assets.",
   },
 ];
 
 export interface GameRuntimeMessage {
   source: "adi-game-studio";
-  type: "ready" | "fps" | "error" | "warn" | "log" | "state";
+  type:
+    | "ready"
+    | "loading"
+    | "asset-status"
+    | "quality-test"
+    | "fps"
+    | "error"
+    | "warn"
+    | "log"
+    | "state";
   message?: string;
   stack?: string;
   fps?: number;
+  pct?: number;
+  label?: string;
   paused?: boolean;
   line?: number;
+  rendererInfo?: string;
+  asset?: GameAssetManifestEntry;
+  report?: GameQualityTestReport;
 }
 
 export function inferGameEngineFromPrompt(prompt: string): GameEngineId {

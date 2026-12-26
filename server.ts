@@ -214,6 +214,9 @@ async function startServer() {
   // Codex 2.0 Autonomous Coding Agent & Multi-Framework Sandbox Routes
   // =========================================================================
   app.use(createCodexRouter({ authAdmin: resolvedAuthAdmin }));
+  void import("./src/server/codexWorker.js")
+    .then(({ startEmbeddedCodexWorker }) => startEmbeddedCodexWorker())
+    .catch((err) => console.warn("[CodexWorker] Failed to start embedded worker:", err?.message || err));
 
   const distPath = path.join(process.cwd(), "dist");
   const distIndexPath = path.join(distPath, "index.html");

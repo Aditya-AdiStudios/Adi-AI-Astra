@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import http from "http";
@@ -25,6 +26,29 @@ import {
   CODEX_SSE_KEEPALIVE_INTERVAL_MS,
 } from "./config/limits.js";
 import { emitBackendNotificationSafe } from "./notifications/notificationService.js";
+import {
+  buildCodexJobView,
+  cancelCodexJob,
+  createCodexJob,
+  dispatchJobToRemoteWorker,
+  getCodexJob,
+  getHealthSnapshot,
+  hydrateJobPayloadForRemote,
+  subscribeToJobEvents,
+} from "./codexJobQueue.js";
+import { runQueuedCodexJob } from "./codexWorker.js";
+
+function verifyWorkerBearerSecret(req: express.Request): boolean {
+  const expected = String(process.env.CODEX_WORKER_SECRET || "").trim();
+  if (!expected) return false;
+  const auth = String(req.headers.authorization || "");
+  if (!auth.startsWith("Bearer ")) return false;
+  const provided = auth.slice(7).trim();
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 const PREVIEW_ERROR_BRIDGE_SCRIPT = `
 <script data-adi-codex-bridge="true">
@@ -484,14 +508,117 @@ export function createCodexRouter(options: { authAdmin?: any } = {}): express.Ro
   const router = express.Router();
   const authAdmin = options.authAdmin;
 
-  // 1. Real Autonomous Server-Side AI Coding Agent SSE Endpoint (with Run-Store Resumption)
+  // 0a. Codex Durable Worker Health & Runtime Capability Snapshot
+  router.get("/api/codex/agent/health", (_req, res) => {
+    return res.json(getHealthSnapshot());
+  });
+
+  // 0b. Internal Remote Worker Execution Endpoint (protected by timing-safe CODEX_WORKER_SECRET)
+  router.post("/internal/codex/jobs/execute", async (req, res) => {
+    if (!process.env.CODEX_WORKER_SECRET) {
+      return res.status(403).json({ error: "Remote worker execution is disabled (CODEX_WORKER_SECRET unset)." });
+    }
+    if (!verifyWorkerBearerSecret(req)) {
+      return res.status(401).json({ error: "Unauthorized worker token." });
+    }
+    const { runId, payload } = req.body || {};
+    if (!runId || !payload) {
+      return res.status(400).json({ error: "Missing runId or payload." });
+    }
+    await hydrateJobPayloadForRemote(String(runId), payload);
+    setImmediate(() => {
+      void runQueuedCodexJob(String(runId), payload);
+    });
+    return res.status(202).json({ accepted: true, runId: String(runId) });
+  });
+
+  // 0c. Durable Asynchronous Job Submission Endpoint (preferred for Game Studio & long builds)
+  router.post("/api/codex/agent/jobs", async (req, res) => {
+    pruneExpiredCodexRuns();
+    const body = req.body || {};
+    const projectId = String(body.projectId || `proj_${Date.now()}`);
+    const requester = await getVerifiedRequester(req, authAdmin);
+    const ownerId = requester.uid;
+    const prompt = String(body.prompt || "").trim();
+    if (!prompt) {
+      return res.status(400).json({ error: "Missing agent prompt" });
+    }
+
+    if (codexSandboxManager.getOwnerForProject(projectId)) {
+      if (!codexSandboxManager.verifyOwnership(projectId, ownerId, false)) {
+        return res.status(403).json({ error: "Forbidden: project workspace belongs to another user." });
+      }
+    }
+
+    const userGeminiKeys = extractUserGeminiApiKeysFromRequest(req);
+    const runId = String(body.runId || `run_${Date.now()}_${crypto.randomBytes(5).toString("hex")}`);
+    const isGameStudio = Boolean(body.isGameStudio || /\[ADI CODEX GAME STUDIO\]/i.test(prompt));
+
+    const job = await createCodexJob({
+      runId,
+      payload: {
+        projectId,
+        userId: ownerId,
+        prompt,
+        model: body.modelName || "Adi Codex 2.0",
+        mode: body.mode || "default",
+        framework: body.framework || "Auto",
+        files: body.files || {},
+        history: Array.isArray(body.history) ? body.history : [],
+        attachments: Array.isArray(body.attachments) ? body.attachments : [],
+        secrets: body.secrets || {},
+        userGeminiKeys,
+        projectName: String(body.projectName || "Adi Codex App"),
+        approvedPlan: body.approvedPlan,
+        isGameStudio,
+      },
+    });
+
+    if (job.workerMode === "remote_worker") {
+      const dispatch = await dispatchJobToRemoteWorker(job.runId);
+      if (!dispatch.ok) {
+        return res.status(502).json({
+          error: dispatch.error || "Failed to dispatch job to remote Codex worker.",
+          runId: job.runId,
+          workerMode: job.workerMode,
+        });
+      }
+      return res.status(202).json({
+        runId: job.runId,
+        status: "queued",
+        workerMode: job.workerMode,
+        warning: job.warning,
+      });
+    }
+
+    if (job.workerMode === "embedded_node") {
+      setImmediate(() => {
+        void runQueuedCodexJob(job.runId);
+      });
+      return res.status(202).json({
+        runId: job.runId,
+        status: "queued",
+        workerMode: job.workerMode,
+        warning: job.warning,
+      });
+    }
+
+    // Serverless unbacked (e.g. Vercel Hobby 60s limit without remote worker)
+    // Run within the bounded invocation and honestly return the warning.
+    await runQueuedCodexJob(job.runId);
+    const updated = await getCodexJob(job.runId);
+    const view = updated ? buildCodexJobView(updated, 0) : buildCodexJobView(job, 0);
+    return res.status(200).json(view);
+  });
+
+  // 1. Real Autonomous Server-Side AI Coding Agent SSE Endpoint (backed by durable codexJobQueue)
   router.post("/api/codex/agent/run", async (req, res) => {
     pruneExpiredCodexRuns();
     const body = req.body || {};
     const projectId = String(body.projectId || `proj_${Date.now()}`);
     const requester = await getVerifiedRequester(req, authAdmin);
     const ownerId = requester.uid;
-    const runId = String(body.runId || `run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+    const runId = String(body.runId || `run_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`);
     const prompt = String(body.prompt || "").trim();
     if (!prompt) {
       return res.status(400).json({ error: "Missing agent prompt" });
@@ -514,25 +641,76 @@ export function createCodexRouter(options: { authAdmin?: any } = {}): express.Ro
       (res as any).flushHeaders();
     }
 
-    const abortController = new AbortController();
-    const session: CodexRunSession = {
+    const userGeminiKeys = extractUserGeminiApiKeysFromRequest(req);
+    const isGameStudio = Boolean(body.isGameStudio || /\[ADI CODEX GAME STUDIO\]/i.test(prompt));
+    const job = await createCodexJob({
       runId,
-      projectId,
-      ownerId,
-      status: "running",
-      events: [],
-      abortController,
-      updatedAt: Date.now(),
-    };
-    codexAgentRunStore.set(runId, session);
-    void persistCodexRunSession(session, true);
+      payload: {
+        projectId,
+        userId: ownerId,
+        prompt,
+        model: body.modelName || "Adi Codex 2.0",
+        mode: body.mode || "default",
+        framework: body.framework || "Auto",
+        files: body.files || {},
+        history: Array.isArray(body.history) ? body.history : [],
+        attachments: Array.isArray(body.attachments) ? body.attachments : [],
+        secrets: body.secrets || {},
+        userGeminiKeys,
+        projectName: String(body.projectName || "Adi Codex App"),
+        approvedPlan: body.approvedPlan,
+        isGameStudio,
+      },
+    });
 
     let sseClosed = false;
+    let streamFinished = false;
+
+    const writeSse = (payload: CodexStreamChunk) => {
+      if (sseClosed || res.writableEnded) return;
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        sseClosed = true;
+      }
+    };
+
+    const unsubscribe = subscribeToJobEvents(runId, (chunk) => {
+      writeSse(chunk);
+      if (chunk.type === "done" || chunk.type === "error") {
+        streamFinished = true;
+        if (chunk.type === "done" && ownerId && ownerId !== "anonymous") {
+          const projLabel = String(body.projectName || "Adi Codex App").slice(0, 60);
+          emitBackendNotificationSafe({
+            userId: ownerId,
+            eventId: `codex_done_${runId}`,
+            category: "codex",
+            eventType: "task_completed",
+            title: "Codex task completed",
+            body: `${projLabel} finished running successfully.`,
+            deepLink: "/?mode=codex",
+            metadata: { projectId, runId },
+          });
+        } else if (chunk.type === "error" && ownerId && ownerId !== "anonymous" && !/cancel/i.test(chunk.error)) {
+          const projLabel = String(body.projectName || "Adi Codex App").slice(0, 60);
+          emitBackendNotificationSafe({
+            userId: ownerId,
+            eventId: `codex_fail_${runId}`,
+            category: "codex",
+            eventType: "operation_failed",
+            title: "Codex task failed",
+            body: `${projLabel}: ${chunk.error.slice(0, 120)}`,
+            deepLink: "/?mode=codex",
+            metadata: { projectId, runId },
+          });
+        }
+      }
+    });
+
     res.on("close", () => {
-      // Do NOT abort the autonomous agent if the HTTP socket drops temporarily
-      // (e.g. mobile browser backgrounding or proxy timeout); client will resume via GET /runs/:runId.
-      // Explicit user stop calls POST /api/codex/agent/runs/:runId/cancel.
+      // Do NOT abort the durable job on client disconnect; client resumes via GET /runs/:runId.
       sseClosed = true;
+      unsubscribe();
     });
 
     try {
@@ -542,7 +720,7 @@ export function createCodexRouter(options: { authAdmin?: any } = {}): express.Ro
     }
 
     const keepaliveTimer = setInterval(() => {
-      if (!sseClosed && !res.writableEnded && !abortController.signal.aborted) {
+      if (!sseClosed && !res.writableEnded && !streamFinished) {
         try {
           res.write(": keepalive\n\n");
         } catch {
@@ -551,92 +729,21 @@ export function createCodexRouter(options: { authAdmin?: any } = {}): express.Ro
       }
     }, CODEX_SSE_KEEPALIVE_INTERVAL_MS);
 
-    const recordAndWriteEvent = (payload: CodexStreamChunk) => {
-      session.updatedAt = Date.now();
-      session.events.push(payload);
-      // Cap retained events safely while preserving latest state
-      if (session.events.length > CODEX_RUN_EVENT_BUFFER_CAP) {
-        session.events.splice(0, session.events.length - CODEX_RUN_EVENT_BUFFER_CAP);
-      }
-      const isMilestone = payload.type === "done" || payload.type === "error" || payload.type === "status";
-      void persistCodexRunSession(session, isMilestone);
-      if (!sseClosed && !res.writableEnded) {
-        try {
-          res.write(`data: ${JSON.stringify(payload)}\n\n`);
-        } catch {
+    try {
+      if (job.workerMode === "remote_worker") {
+        const dispatch = await dispatchJobToRemoteWorker(runId);
+        if (!dispatch.ok) {
+          writeSse({ type: "error", error: dispatch.error || "Failed to dispatch to remote worker." });
+        } else {
+          // End SSE cleanly so client polls durable remote worker progress
           sseClosed = true;
         }
-      }
-    };
-
-    try {
-      const userGeminiKeys = extractUserGeminiApiKeysFromRequest(req);
-      const result = await runCodexAgentEngine({
-        projectId,
-        ownerId,
-        prompt,
-        projectName: String(body.projectName || "Adi Codex App"),
-        frameworkHint: body.framework,
-        existingFiles: body.files || {},
-        history: Array.isArray(body.history) ? body.history : [],
-        attachments: Array.isArray(body.attachments) ? body.attachments : [],
-        modelName: body.modelName,
-        mode: body.mode || "default",
-        approvedPlan: body.approvedPlan,
-        secrets: body.secrets || {},
-        userGeminiKeys,
-        isPublic: Boolean(body.isPublic),
-        maxRepairRetries: typeof body.maxRepairRetries === "number" ? body.maxRepairRetries : undefined,
-        signal: abortController.signal,
-        onEvent: (chunk: CodexStreamChunk) => recordAndWriteEvent(chunk),
-      });
-
-      session.status = "completed";
-      session.result = result;
-      session.updatedAt = Date.now();
-      recordAndWriteEvent({ type: "done", result });
-      await persistCodexRunSession(session, true);
-      if (ownerId && ownerId !== "anonymous") {
-        const projLabel = String(body.projectName || "Adi Codex App").slice(0, 60);
-        emitBackendNotificationSafe({
-          userId: ownerId,
-          eventId: `codex_done_${runId}`,
-          category: "codex",
-          eventType: "task_completed",
-          title: "Codex task completed",
-          body: `${projLabel} finished running successfully.`,
-          deepLink: "/?mode=codex",
-          metadata: { projectId, runId },
-        });
-      }
-    } catch (err: any) {
-      const msg = formatCodexError(err, "Agent execution failed");
-      if (err?.message === "Agent cancelled by user" || abortController.signal.aborted) {
-        session.status = "cancelled";
-        session.error = "Agent cancelled by user";
       } else {
-        console.error(`[CodexRoutes] /api/codex/agent/run failed (${runId}):`, msg);
-        session.status = "failed";
-        session.error = msg;
-        recordAndWriteEvent({ type: "error", error: msg });
-        if (ownerId && ownerId !== "anonymous") {
-          const projLabel = String(body.projectName || "Adi Codex App").slice(0, 60);
-          emitBackendNotificationSafe({
-            userId: ownerId,
-            eventId: `codex_fail_${runId}`,
-            category: "codex",
-            eventType: "operation_failed",
-            title: "Codex task failed",
-            body: `${projLabel}: ${msg.slice(0, 120)}`,
-            deepLink: "/?mode=codex",
-            metadata: { projectId, runId },
-          });
-        }
+        await runQueuedCodexJob(runId);
       }
-      session.updatedAt = Date.now();
-      await persistCodexRunSession(session, true);
     } finally {
       clearInterval(keepaliveTimer);
+      unsubscribe();
       if (!sseClosed && !res.writableEnded) {
         try {
           res.write("data: [DONE]\n\n");
@@ -646,25 +753,35 @@ export function createCodexRouter(options: { authAdmin?: any } = {}): express.Ro
     }
   });
 
-  // 1b. Poll/Resume Codex Agent Run Events if SSE stream dropped before completion
+  // 1b. Poll/Resume Codex Agent Run Events (durable codexJobQueue + legacy fallback)
   router.get("/api/codex/agent/runs/:runId", async (req, res) => {
     pruneExpiredCodexRuns();
     const { runId } = req.params;
+    const requester = await getVerifiedRequester(req, authAdmin);
+    const rawAfter = Number(req.query.after ?? 0);
+    const after = Number.isFinite(rawAfter) && rawAfter >= 0 ? Math.floor(rawAfter) : 0;
+
+    const job = await getCodexJob(runId);
+    if (job) {
+      if (job.userId && job.userId !== "anonymous" && requester.uid !== job.userId) {
+        return res.status(403).json({ error: "Forbidden: run belongs to another user" });
+      }
+      return res.json(buildCodexJobView(job, after));
+    }
+
     const session = await getCodexRunSession(runId);
     if (!session) {
       return res.status(404).json({ error: "Codex run session not found or expired" });
     }
-    const requester = await getVerifiedRequester(req, authAdmin);
     if (session.ownerId && session.ownerId !== "anonymous" && requester.uid !== session.ownerId) {
       return res.status(403).json({ error: "Forbidden: run belongs to another user" });
     }
-    const rawAfter = Number(req.query.after ?? 0);
-    const after = Number.isFinite(rawAfter) && rawAfter >= 0 ? Math.floor(rawAfter) : 0;
     const missedEvents = session.events.slice(after);
     return res.json({
       runId: session.runId,
       status: session.status,
       nextIndex: session.events.length,
+      baseEventSeq: 0,
       events: missedEvents,
       result: session.result,
       error: session.error,
@@ -674,11 +791,21 @@ export function createCodexRouter(options: { authAdmin?: any } = {}): express.Ro
   // 1c. Explicitly Cancel a Running Codex Agent Session
   router.post("/api/codex/agent/runs/:runId/cancel", async (req, res) => {
     const { runId } = req.params;
+    const requester = await getVerifiedRequester(req, authAdmin);
+
+    const jobResult = await cancelCodexJob(runId, requester.uid);
+    if (jobResult.status === 403) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    if (jobResult.status === 200 && jobResult.job) {
+      codexSandboxManager.cancelActiveCommand(jobResult.job.projectId);
+      return res.json({ success: true, found: true, status: jobResult.job.status });
+    }
+
     const session = await getCodexRunSession(runId);
     if (!session) {
       return res.json({ success: true, found: false });
     }
-    const requester = await getVerifiedRequester(req, authAdmin);
     if (session.ownerId && session.ownerId !== "anonymous" && requester.uid !== session.ownerId) {
       return res.status(403).json({ error: "Forbidden" });
     }

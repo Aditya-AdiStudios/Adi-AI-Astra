@@ -18,6 +18,14 @@ export const CODEX_RUN_BUDGET_MAX_MS = 600_000;
 export const CODEX_RUN_EVENT_BUFFER_CAP = 2_500;
 export const CODEX_RUN_STORE_TTL_MS = 20 * 60 * 1000;
 
+// Codex durable background job queue & worker heartbeat limits
+export const CODEX_JOB_HEARTBEAT_INTERVAL_MS = 5_000;
+export const CODEX_JOB_STALE_MS = 45_000;
+export const CODEX_JOB_QUEUE_STALE_MS = 90_000;
+export const CODEX_SERVERLESS_TURN_TIMEOUT_MS = 42_000;
+export const CODEX_STAGE_TIMEOUT_MS = 90_000;
+export const CODEX_JOB_POLL_INTERVAL_MS = 1_500;
+
 // Codex preview cache TTL & runtime idle TTL
 export const CODEX_PREVIEW_CACHE_TTL_MS = 20 * 60 * 1000;
 export const CODEX_RUNTIME_DEFAULT_TTL_MS = 15 * 60 * 1000;

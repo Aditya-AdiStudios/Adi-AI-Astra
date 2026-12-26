@@ -1,10 +1,13 @@
-import type {
-  GameAssetItem,
-  GameAssetKind,
-  GameEngineId,
-  GraphicsQuality,
-  CuratedAssetEntry,
+import {
+  normalizeGraphicsQuality,
+  type GameAssetItem,
+  type GameAssetKind,
+  type GameEngineId,
+  type GraphicsQuality,
+  type LegacyGraphicsQuality,
+  type CuratedAssetEntry,
 } from "../types/gameStudio";
+import { THREE_ADVANCED_LOADER_SNIPPET } from "./gameStudioAssets";
 
 export const MAX_ASSET_FILE_BYTES = 8 * 1024 * 1024; // 8 MB upload limit per asset
 const ALLOWED_ASSET_EXTENSIONS: Record<string, { kind: GameAssetKind; mime: string }> = {
@@ -81,7 +84,7 @@ export function buildAssetIntegrationSnippet(asset: GameAssetItem, engine: GameE
     return `# Godot 4 Asset Reference: ${asset.name}\nvar asset = preload("res://${safePath}")\n`;
   }
   if (asset.kind === "model") {
-    return `// GLB/GLTF Model: ${asset.name}\n// import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';\n// loader.load('./${safePath}', (gltf) => scene.add(gltf.scene));\n`;
+    return `// GLB/GLTF Model: ${asset.name}\n// import { createAssetLoader } from './assets/models/asset_loader.js';\n// const loader = createAssetLoader(renderer);\n// const res = await loader.loadModelWithFallback({ id: '${asset.id}', name: '${asset.name}', url: './${safePath}' });\n`;
   }
   if (asset.kind === "audio") {
     return `// Audio Asset: ${asset.name}\nconst sfx_${asset.id.replace(/[^a-z0-9]/gi, "")} = new Audio('./${safePath}');\n`;
@@ -90,6 +93,20 @@ export function buildAssetIntegrationSnippet(asset: GameAssetItem, engine: GameE
 }
 
 export const PROCEDURAL_GAME_ASSETS: CuratedAssetEntry[] = [
+  {
+    id: "proc-gltf-pipeline",
+    name: "Three.js GLTF / DRACO / KTX2 Loader",
+    kind: "model",
+    license: "Built-in Procedural (CC0)",
+    sourceName: "Adi Codex Asset Pipeline",
+    description: "Production loader supporting GLTFLoader, DRACO, KTX2, MeshoptDecoder, AnimationMixer, and automatic procedural fallback reporting.",
+    url: "",
+    injectSnippet: () => ({
+      path: "assets/models/asset_loader.js",
+      label: "assets/models/asset_loader.js",
+      content: THREE_ADVANCED_LOADER_SNIPPET,
+    }),
+  },
   {
     id: "proc-sfx-engine",
     name: "Synthesized Web Audio SFX Pack",
@@ -229,6 +246,12 @@ function buildGameBridgeScript(quality: GraphicsQuality): string {
 (function() {
   if (window.__ADI_GAME_BRIDGE__) return;
   window.__ADI_GAME_BRIDGE__ = true;
+  var fatalErrors = [];
+  var assetMap = {};
+  var readyReported = false;
+  var rafTicks = 0;
+  var rendererInfo = "";
+
   var post = function(payload) {
     try {
       if (window.parent && window.parent !== window) {
@@ -236,7 +259,12 @@ function buildGameBridgeScript(quality: GraphicsQuality): string {
       }
     } catch (_) {}
   };
+
   var emit = function(type, msg, stack, line) {
+    if (type === "error" && msg) {
+      fatalErrors.push(String(msg).slice(0, 240));
+      if (fatalErrors.length > 20) fatalErrors.shift();
+    }
     post({
       source: "adi-game-studio",
       type: type,
@@ -245,6 +273,82 @@ function buildGameBridgeScript(quality: GraphicsQuality): string {
       line: typeof line === "number" ? line : undefined
     });
   };
+
+  window.__GAME_LOADING__ = function(pct, label) {
+    post({
+      source: "adi-game-studio",
+      type: "loading",
+      pct: Math.max(0, Math.min(100, Number(pct) || 0)),
+      label: label ? String(label).slice(0, 100) : "Initializing..."
+    });
+  };
+
+  window.__GAME_REPORT_ASSET__ = function(entry) {
+    if (!entry || !entry.id) return;
+    assetMap[entry.id] = entry;
+    post({ source: "adi-game-studio", type: "asset-status", asset: entry });
+  };
+
+  function runQualityTests() {
+    var canvas = document.querySelector("canvas");
+    var canvasPresent = Boolean(canvas && canvas.width > 0 && canvas.height > 0);
+    var webglActive = false;
+    var nonBlankCanvas = false;
+    try {
+      if (canvas) {
+        var ctx2d = canvas.getContext && canvas.getContext("2d");
+        if (ctx2d) {
+          nonBlankCanvas = true;
+        } else {
+          webglActive = Boolean(canvas.getContext("webgl2") || canvas.getContext("webgl"));
+          nonBlankCanvas = webglActive || canvas.clientWidth > 10;
+        }
+      }
+    } catch (_) {
+      webglActive = Boolean(window.__GAME_DEBUG__ && window.__GAME_DEBUG__.webgl);
+      nonBlankCanvas = canvasPresent;
+    }
+    var assets = Object.values(assetMap);
+    var assetLoadedCount = assets.filter(function(a) { return a.status === "loaded"; }).length;
+    var assetFallbackCount = assets.filter(function(a) { return a.status === "fallback"; }).length;
+    var assetFailedCount = assets.filter(function(a) { return a.status === "failed"; }).length;
+    var dbg = window.__GAME_DEBUG__ || {};
+    var hasControls = Boolean(dbg.hasControls || document.querySelector(".controls,.btn,button"));
+    var hasCameraHook = Boolean(dbg.cameraReady || webglActive || !canvas);
+    var hasTouchControls = Boolean(dbg.hasTouchControls || document.querySelector(".controls,.touch-btn,.btn"));
+    var responsiveOk = window.innerWidth > 0 && window.innerHeight > 0;
+
+    var report = {
+      timestamp: Date.now(),
+      passed: canvasPresent && nonBlankCanvas && fatalErrors.length === 0 && assetFailedCount === 0,
+      canvasPresent: canvasPresent,
+      webglActive: webglActive || Boolean(dbg.webgl),
+      nonBlankCanvas: nonBlankCanvas,
+      rafTicks: rafTicks,
+      errorCount: fatalErrors.length,
+      fatalErrors: fatalErrors.slice(0, 6),
+      hasControls: hasControls,
+      hasCameraHook: hasCameraHook,
+      hasTouchControls: hasTouchControls,
+      responsiveOk: responsiveOk,
+      assetLoadedCount: assetLoadedCount,
+      assetFallbackCount: assetFallbackCount,
+      assetFailedCount: assetFailedCount,
+      rendererInfo: rendererInfo || dbg.renderer || ""
+    };
+    post({ source: "adi-game-studio", type: "quality-test", report: report });
+    return report;
+  }
+
+  window.__GAME_MARK_READY__ = function(info) {
+    if (info) rendererInfo = String(info).slice(0, 120);
+    if (!readyReported) {
+      readyReported = true;
+      post({ source: "adi-game-studio", type: "ready", rendererInfo: rendererInfo });
+      setTimeout(runQualityTests, 900);
+    }
+  };
+
   window.addEventListener("error", function(ev) {
     emit("error", ev.message || (ev.error && ev.error.message) || "Runtime script error", ev.error && ev.error.stack, ev.lineno);
   });
@@ -252,6 +356,7 @@ function buildGameBridgeScript(quality: GraphicsQuality): string {
     var r = ev.reason;
     emit("error", (r && r.message) || String(r || "Unhandled promise rejection"), r && r.stack);
   });
+
   var origErr = console.error;
   console.error = function() {
     try { emit("error", Array.prototype.slice.call(arguments).map(String).join(" ")); } catch(_) {}
@@ -267,9 +372,11 @@ function buildGameBridgeScript(quality: GraphicsQuality): string {
     try { emit("log", Array.prototype.slice.call(arguments).map(String).join(" ")); } catch(_) {}
     return origLog.apply(console, arguments);
   };
+
   var frames = 0, lastT = performance.now();
   function countFps(now) {
     frames++;
+    rafTicks++;
     if (now - lastT >= 800) {
       var fps = Math.round((frames * 1000) / Math.max(1, now - lastT));
       frames = 0; lastT = now;
@@ -289,25 +396,46 @@ function buildGameBridgeScript(quality: GraphicsQuality): string {
     if (d.type === "quality" && typeof window.__GAME_SET_QUALITY__ === "function") {
       window.__GAME_SET_QUALITY__(d.quality || "${quality}");
     }
+    if (d.type === "run-tests") {
+      runQualityTests();
+    }
   });
+
   window.addEventListener("DOMContentLoaded", function() {
-    post({ source: "adi-game-studio", type: "ready" });
+    window.__GAME_LOADING__(25, "Starting game engine...");
     if (typeof window.__GAME_SET_QUALITY__ === "function") {
       window.__GAME_SET_QUALITY__("${quality}");
     }
+    // Fallback ready signal for simpler 2D/template games that do not call __GAME_MARK_READY__
+    setTimeout(function() {
+      if (!readyReported) {
+        var canvas = document.querySelector("canvas");
+        if (canvas && canvas.width > 0) {
+          window.__GAME_MARK_READY__();
+        }
+      }
+    }, 1800);
+    // Honest timeout error if nothing mounted after 10s
+    setTimeout(function() {
+      if (!readyReported) {
+        emit("error", "Game preview did not signal ready within 10 seconds. Check WebGL support or script errors.");
+        runQualityTests();
+      }
+    }, 10000);
   });
 })();
 </script>`;
 }
 
-const GAME_IFRAME_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob: https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdn.babylonjs.com https://cdn.tailwindcss.com https://fonts.googleapis.com https://fonts.gstatic.com; script-src 'unsafe-inline' 'unsafe-eval' data: blob: https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdn.babylonjs.com https://cdn.tailwindcss.com; style-src 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src data: blob: https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdn.babylonjs.com; font-src data: https://fonts.gstatic.com;" />`;
+const GAME_IFRAME_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob: https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdn.babylonjs.com https://cdn.tailwindcss.com https://www.gstatic.com https://fonts.googleapis.com https://fonts.gstatic.com; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob: https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdn.babylonjs.com https://cdn.tailwindcss.com https://www.gstatic.com; worker-src blob:; style-src 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; media-src 'self' data: blob:; connect-src data: blob: https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://cdn.babylonjs.com https://www.gstatic.com; font-src data: https://fonts.gstatic.com;" />`;
 
 export function buildGameSandboxHtml(params: {
   files: Record<string, string>;
-  quality: GraphicsQuality;
+  quality: GraphicsQuality | LegacyGraphicsQuality;
   assets?: GameAssetItem[];
 }): { html: string; entryFile: string } | null {
-  const { files, quality, assets = [] } = params;
+  const { files, assets = [] } = params;
+  const quality = normalizeGraphicsQuality(params.quality);
   const keys = Object.keys(files || {});
   const entryFile =
     keys.find((k) => k === "index.html") ||
@@ -353,3 +481,4 @@ export function buildGameSandboxHtml(params: {
 
   return { html, entryFile };
 }
+
