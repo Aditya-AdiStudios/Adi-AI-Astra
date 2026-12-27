@@ -22,6 +22,7 @@ export interface UploadMediaOptions {
   fileName?: string;
   width?: number;
   height?: number;
+  model?: string;
   onProgress?: (progressPercent: number) => void;
 }
 
@@ -109,6 +110,7 @@ async function uploadViaBackendProxy(
   fileName: string,
   userId: string,
   kind?: "image" | "video" | "audio" | "file",
+  model?: string,
   onProgress?: (pct: number) => void
 ): Promise<{ downloadURL: string; storagePath: string; mediaId?: string }> {
   const token = await getSignedInIdToken();
@@ -165,6 +167,7 @@ async function uploadViaBackendProxy(
       fileName,
       mimeType: blob.type || "application/octet-stream",
       kind,
+      ...(model ? { model } : {}),
     }));
   });
 }
@@ -296,7 +299,7 @@ export async function uploadMediaFile(
     // Persist images, videos, audio, and files (up to 55 MB) to the server media vault so Gallery survives reloads even without Supabase
     if (!remoteUploaded && activeBlob.size <= 55 * 1024 * 1024) {
       try {
-        const serverRes = await uploadViaBackendProxy(activeBlob, fileName, uid, type);
+        const serverRes = await uploadViaBackendProxy(activeBlob, fileName, uid, type, options.model);
         if (serverRes?.downloadURL) {
           downloadURL = serverRes.downloadURL;
           storagePath = serverRes.storagePath || storagePath;
@@ -562,6 +565,24 @@ export async function migrateSessionMedia(
     let newAttachments = msg.attachments ? [...msg.attachments] : undefined;
     let newOriginal = msg.originalImageForEdit;
     const mediaItems: MediaMetadata[] = msg.mediaItems ? [...msg.mediaItems] : [];
+    const seenMediaHashes = new Set<string>(
+      mediaItems
+        .map((m) => (m.mediaId ? m.mediaId : ""))
+        .filter(Boolean)
+    );
+    const { resolveMediaIdentity } = await import("./mediaIdentity");
+    for (const m of mediaItems) {
+      if (m.downloadURL) {
+        const id = await resolveMediaIdentity(m.downloadURL).catch(() => "");
+        if (id) seenMediaHashes.add(id);
+      }
+    }
+    const pushUniqueMediaItem = async (uploaded: MediaMetadata) => {
+      const idKey = uploaded.mediaId || (uploaded.downloadURL ? await resolveMediaIdentity(uploaded.downloadURL).catch(() => "") : "");
+      if (idKey && seenMediaHashes.has(idKey)) return;
+      if (idKey) seenMediaHashes.add(idKey);
+      mediaItems.push(uploaded);
+    };
 
     // Migrate generatedImages
     if (newGenImages && newGenImages.length > 0) {
@@ -572,10 +593,11 @@ export async function migrateSessionMedia(
             const uploaded = await uploadBase64Media(item, {
               userId: uid,
               conversationId: session.id,
-              type: "image"
+              type: "image",
+              model: msg.actualModelUsed || "astra-image",
             });
             newGenImages[i] = uploaded.downloadURL;
-            mediaItems.push(uploaded);
+            await pushUniqueMediaItem(uploaded);
             msgUpdated = true;
             wasUpdated = true;
           } catch (e) {
@@ -591,10 +613,10 @@ export async function migrateSessionMedia(
         const uploaded = await uploadBase64Media(newOriginal, {
           userId: uid,
           conversationId: session.id,
-          type: "image"
+          type: "image",
         });
         newOriginal = uploaded.downloadURL;
-        mediaItems.push(uploaded);
+        await pushUniqueMediaItem(uploaded);
         msgUpdated = true;
         wasUpdated = true;
       } catch (e) {
@@ -611,10 +633,11 @@ export async function migrateSessionMedia(
             const uploaded = await uploadBase64Media(item, {
               userId: uid,
               conversationId: session.id,
-              type: "video"
+              type: "video",
+              model: msg.actualModelUsed || "astra-video",
             });
             newGenVideos[i] = uploaded.downloadURL;
-            mediaItems.push(uploaded);
+            await pushUniqueMediaItem(uploaded);
             msgUpdated = true;
             wasUpdated = true;
           } catch (e) {
@@ -633,10 +656,11 @@ export async function migrateSessionMedia(
             const uploaded = await uploadBase64Media(item, {
               userId: uid,
               conversationId: session.id,
-              type: "audio"
+              type: "audio",
+              model: msg.actualModelUsed || "astra-audio",
             });
             newGenAudios[i] = uploaded.downloadURL;
-            mediaItems.push(uploaded);
+            await pushUniqueMediaItem(uploaded);
             msgUpdated = true;
             wasUpdated = true;
           } catch (e) {
@@ -658,7 +682,7 @@ export async function migrateSessionMedia(
               type: getMediaTypeFromMime(att.slice(5, 25))
             });
             newAttachments[i] = uploaded.downloadURL;
-            mediaItems.push(uploaded);
+            await pushUniqueMediaItem(uploaded);
             msgUpdated = true;
             wasUpdated = true;
           } catch (e) {

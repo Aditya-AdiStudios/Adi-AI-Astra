@@ -190,6 +190,7 @@ export interface PersistentMediaMeta {
   sizeBytes: number;
   prompt?: string;
   model?: string;
+  contentHash?: string;
   url: string;
   createdAt: number;
 }
@@ -382,6 +383,18 @@ export function savePersistentMedia(
   if (buf.length === 0) throw new Error("Empty media payload.");
   if (buf.length > 60 * 1024 * 1024) throw new Error("Media asset exceeds 60 MB limit.");
 
+  const contentHash = `sha256:${crypto.createHash("sha256").update(buf).digest("hex")}`;
+  const manifest = readMediaManifest(userId);
+  const existing = manifest.find((m) => m.contentHash === contentHash);
+  if (existing) {
+    // Re-use existing file & record instead of writing a duplicate copy
+    if (input.model && !existing.model) {
+      existing.model = String(input.model).slice(0, 120);
+      writeMediaManifest(userId, manifest);
+    }
+    return existing;
+  }
+
   const ext = extFromMime(mimeType, input.fileName);
   const mediaId = `med_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${ext}`;
   const dir = getUserMediaDir(userId);
@@ -413,16 +426,41 @@ export function savePersistentMedia(
     sizeBytes: buf.length,
     prompt: input.prompt ? String(input.prompt).slice(0, 500) : undefined,
     model: input.model ? String(input.model).slice(0, 120) : undefined,
+    contentHash,
     url,
     createdAt: Date.now(),
   };
 
-  const manifest = readMediaManifest(userId);
   manifest.unshift(meta);
   if (manifest.length > 250) manifest.length = 250;
   writeMediaManifest(userId, manifest);
 
   return meta;
+}
+
+export function deletePersistentMedia(userId: string, mediaId: string): boolean {
+  if (!userId || userId === "anonymous" || userId === "guest" || userId === "guest_user") {
+    return false;
+  }
+  const cleanUid = safeUid(userId);
+  const cleanId = safeMediaId(mediaId);
+  const manifest = readMediaManifest(cleanUid);
+  const idx = manifest.findIndex((m) => m.mediaId === cleanId);
+  const userDir = path.resolve(MEDIA_VAULT_DIR, cleanUid);
+  const filePath = path.resolve(userDir, cleanId);
+  let removed = false;
+  if (filePath.startsWith(userDir + path.sep) && fs.existsSync(filePath)) {
+    try {
+      fs.unlinkSync(filePath);
+      removed = true;
+    } catch {}
+  }
+  if (idx !== -1) {
+    manifest.splice(idx, 1);
+    writeMediaManifest(cleanUid, manifest);
+    removed = true;
+  }
+  return removed;
 }
 
 export function listPersistentMedia(userId: string): PersistentMediaMeta[] {

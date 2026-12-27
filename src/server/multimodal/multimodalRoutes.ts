@@ -4,6 +4,7 @@ import {
   analyzeAudioWithGemini,
   analyzeImageWithGemini,
   analyzeVideoWithGemini,
+  deletePersistentMedia,
   extractVideoFramesFfmpeg,
   getMultimodalCapabilities,
   listPersistentMedia,
@@ -165,6 +166,21 @@ export function createMultimodalRoutes(deps: { authAdmin: any }): express.Router
     }
     res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
     return res.sendFile(found.filePath);
+  });
+
+  router.delete("/api/media/:mediaId", async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, deps.authAdmin);
+    if (!caller) return;
+    if (caller.authType !== "firebase") {
+      return res.status(401).json({ ok: false, error: "Sign in required to delete saved media." });
+    }
+    try {
+      const deleted = deletePersistentMedia(caller.userId, req.params.mediaId);
+      if (!deleted) return res.status(404).json({ ok: false, error: "Media asset not found" });
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(400).json({ ok: false, error: err?.message || "Failed to delete media" });
+    }
   });
 
   return router;

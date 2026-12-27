@@ -140,6 +140,13 @@ import { CanvasFullScreenModal } from "./CanvasFullScreenModal";
 import { fileEventEmitter, createTextFile } from "../services/fileEngine";
 import { AstraMorphingIntelligence, type AstraMorphingIntelligenceState } from "./AstraMorphingIntelligence";
 import { ToolExecutionTimeline } from "./ToolExecutionTimeline";
+import { type WritingDocumentKind } from "../utils/writingIntent";
+import { RichDocumentCard } from "./RichDocumentCard";
+import {
+  detectContentType,
+  formatCodeLanguageLabel,
+  type RichContentType,
+} from "../utils/contentTypeDetector";
 
 interface MessageBubbleProps {
   message: Message;
@@ -165,6 +172,20 @@ interface MessageBubbleProps {
     messageId: string,
     confirmations: NonNullable<Message["pendingConfirmations"]>,
     approved: boolean
+  ) => void;
+  onOpenWritingCanvas?: (
+    message: Message,
+    userQuery: string,
+    block?: {
+      content: string;
+      kind: WritingDocumentKind;
+      title: string;
+      fenceLanguage: string;
+    }
+  ) => void;
+  onSaveDocumentMeta?: (
+    messageId: string,
+    meta: { documentKind: WritingDocumentKind; documentTitle: string }
   ) => void;
 }
 
@@ -1029,6 +1050,7 @@ interface SvgPreviewBlockProps {
   isDarkMode: boolean;
   copiedCode: string | null;
   onCopy: (code: string) => void;
+  onShare?: (code: string) => void;
   onDownload: (code: string, language: string) => void;
   downloadingCode: string | null;
   onOpenCanvasModal?: (name: string, code: string) => void;
@@ -1041,6 +1063,7 @@ const SvgPreviewBlock: React.FC<SvgPreviewBlockProps> = ({
   isDarkMode,
   copiedCode,
   onCopy,
+  onShare,
   onDownload,
   downloadingCode,
   onOpenCanvasModal,
@@ -1203,31 +1226,44 @@ const SvgPreviewBlock: React.FC<SvgPreviewBlockProps> = ({
           )}
 
           <button
+            type="button"
             onClick={() => onCopy(codeString)}
-            className="flex items-center gap-1 text-xs text-premium-text-dim hover:text-premium-text transition-colors min-w-[55px]"
-            title="Copy SVG Code"
+            className="inline-flex items-center justify-center p-1.5 rounded-lg text-premium-text-dim hover:text-premium-text hover:bg-white/5 transition-colors cursor-pointer"
+            title={copiedCode === codeString ? "Copied" : "Copy"}
+            aria-label={copiedCode === codeString ? "Copied" : "Copy"}
           >
             {copiedCode === codeString ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-green-400" />
-                <span className="text-green-400">Copied</span>
-              </>
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
             ) : (
-              <>
-                <Copy className="w-3.5 h-3.5" />
-                <span>Copy</span>
-              </>
+              <Copy className="w-3.5 h-3.5" />
             )}
           </button>
 
+          {onShare && (
+            <button
+              type="button"
+              onClick={() => onShare(codeString)}
+              className="inline-flex items-center justify-center p-1.5 rounded-lg text-premium-text-dim hover:text-premium-text hover:bg-white/5 transition-colors cursor-pointer"
+              title="Share"
+              aria-label="Share"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           <button
+            type="button"
             onClick={() => onDownload(codeString, "svg")}
             disabled={downloadingCode === codeString}
-            className="flex items-center gap-1 text-xs text-premium-text-dim hover:text-premium-text transition-colors disabled:opacity-60"
-            title="Download .svg File"
+            className="inline-flex items-center justify-center p-1.5 rounded-lg text-premium-text-dim hover:text-premium-text hover:bg-white/5 transition-colors disabled:opacity-60 cursor-pointer"
+            title="Download"
+            aria-label="Download"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{downloadingCode === codeString ? "..." : "SVG"}</span>
+            {downloadingCode === codeString ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
           </button>
         </div>
       </div>
@@ -1456,6 +1492,8 @@ const MessageBubble = ({
   adiEngine = "adi_ai",
   sessionId,
   onApproveConfirmation,
+  onOpenWritingCanvas,
+  onSaveDocumentMeta,
 }: MessageBubbleProps) => {
   const isUser = message.role === "user";
   const fullContent = message.content || "";
@@ -1651,6 +1689,11 @@ const MessageBubble = ({
   }, [message.artifacts]);
 
   const [activeCanvasModal, setActiveCanvasModal] = useState<{ appName: string; code: string; language?: string } | null>(null);
+
+  const latestMessageRef = useRef(message);
+  latestMessageRef.current = message;
+  const latestUserQueryRef = useRef(userQuery || "");
+  latestUserQueryRef.current = userQuery || "";
 
   const canvasAppInfo = React.useMemo(() => {
     if (!displayText || isUser) return null;
@@ -2281,15 +2324,15 @@ const MessageBubble = ({
         return child;
       });
       let tagClass = props.className || "";
-      if (tagType === "h1") tagClass += " text-3xl font-bold mt-8 mb-4";
-      else if (tagType === "h2") tagClass += " text-2xl font-bold mt-6 mb-3";
-      else if (tagType === "h3") tagClass += " text-xl font-bold mt-4 mb-2";
-      else if (tagType === "h4" || tagType === "h5" || tagType === "h6") tagClass += " text-lg font-bold mt-3 mb-2";
-      else if (isParagraph || tagType === "p") tagClass += " mb-4 last:mb-0 leading-[1.7]";
-      else if (tagType === "strong") tagClass += " font-bold";
-      else if (tagType === "a") tagClass += " text-premium-blue hover:underline";
-      else if (tagType === "ul") tagClass += " list-disc ml-6 mb-4 leading-[1.7]";
-      else if (tagType === "ol") tagClass += " list-decimal ml-6 mb-4 leading-[1.7]";
+      if (tagType === "h1") tagClass += " text-[22px] sm:text-[26px] font-bold tracking-[-0.02em] leading-[1.28] mt-6 mb-3";
+      else if (tagType === "h2") tagClass += " text-[18px] sm:text-[21px] font-semibold tracking-[-0.015em] leading-[1.32] mt-5 mb-2.5";
+      else if (tagType === "h3") tagClass += " text-[16px] sm:text-[18px] font-semibold leading-[1.36] mt-4 mb-2";
+      else if (tagType === "h4" || tagType === "h5" || tagType === "h6") tagClass += " text-[15px] sm:text-[16px] font-semibold leading-[1.4] mt-3 mb-1.5";
+      else if (isParagraph || tagType === "p") tagClass += " mb-3.5 last:mb-0 leading-[1.7] text-[15px] sm:text-[16px]";
+      else if (tagType === "strong") tagClass += " font-semibold";
+      else if (tagType === "a") tagClass += " text-premium-blue hover:underline underline-offset-2";
+      else if (tagType === "ul") tagClass += " list-disc pl-5 sm:pl-6 mb-3.5 space-y-1.5 leading-[1.68] [&_ul]:mt-1.5 [&_ul]:mb-1.5 [&_ol]:mt-1.5 [&_ol]:mb-1.5";
+      else if (tagType === "ol") tagClass += " list-decimal pl-5 sm:pl-6 mb-3.5 space-y-1.5 leading-[1.68] [&_ul]:mt-1.5 [&_ul]:mb-1.5 [&_ol]:mt-1.5 [&_ol]:mb-1.5";
 
       const Tag = tagType;
       if (tagType === "a") {
@@ -2307,7 +2350,50 @@ const MessageBubble = ({
       h4: renderWithCursor("h4"),
       h5: renderWithCursor("h5"),
       h6: renderWithCursor("h6"),
-      li: renderWithCursor("li"),
+      ul: ({ node, className, children, ...props }: any) => {
+        const isTask = typeof className === "string" && className.includes("contains-task-list");
+        return (
+          <ul
+            className={`${
+              isTask
+                ? "list-none pl-1"
+                : "list-disc pl-5 sm:pl-6"
+            } mb-3.5 last:mb-0 space-y-1.5 text-[15px] sm:text-[16px] leading-[1.68] [&_ul]:mt-1.5 [&_ul]:mb-1.5 [&_ol]:mt-1.5 [&_ol]:mb-1.5`}
+            {...props}
+          >
+            {children}
+          </ul>
+        );
+      },
+      ol: ({ node, children, ...props }: any) => (
+        <ol
+          className="list-decimal pl-5 sm:pl-6 mb-3.5 last:mb-0 space-y-1.5 text-[15px] sm:text-[16px] leading-[1.68] [&_ul]:mt-1.5 [&_ul]:mb-1.5 [&_ol]:mt-1.5 [&_ol]:mb-1.5"
+          {...props}
+        >
+          {children}
+        </ol>
+      ),
+      li: ({ node, className, children, ...props }: any) => {
+        const isTaskItem = typeof className === "string" && className.includes("task-list-item");
+        const rendered = renderWithCursor("li")({ node, children, className: isTaskItem ? "flex items-start gap-2.5 pl-0 leading-[1.68]" : "pl-0.5 leading-[1.68]", ...props });
+        return rendered;
+      },
+      input: ({ type, checked }: any) =>
+        type === "checkbox" ? (
+          <input
+            type="checkbox"
+            checked={Boolean(checked)}
+            readOnly
+            aria-label={checked ? "Completed item" : "Incomplete item"}
+            className="mt-[0.32em] h-4 w-4 shrink-0 rounded accent-blue-600 pointer-events-none"
+          />
+        ) : null,
+      blockquote: ({ children }: any) => (
+        <blockquote className="my-4 pl-4 py-1 border-l-[3px] border-premium-blue/50 opacity-90 italic">
+          {children}
+        </blockquote>
+      ),
+      hr: () => <hr className="my-5 border-premium-border/60" />,
       span: renderWithCursor("span"),
       a: renderWithCursor("a"),
       table: ({ node, children, ...props }: any) => (
@@ -2571,110 +2657,118 @@ const MessageBubble = ({
           );
         }
 
-        if (language === "document") {
+        const normalizedLang = (language || "text").toLowerCase();
+        const isWritingHint = [
+          "document",
+          "writing",
+          "prompt",
+          "email",
+          "mail",
+          "passage",
+          "article",
+          "blog",
+          "essay",
+          "letter",
+          "plan",
+          "notes",
+          "note",
+          "study",
+          "report",
+          "documentation",
+          "docs",
+          "doc",
+          "readme",
+          "message",
+          "post",
+          "social_post",
+          "text",
+          "txt",
+          "plain",
+          "plaintext",
+          "markdown",
+          "md",
+          "json",
+          "",
+        ].includes(normalizedLang);
+
+        const detectedBlock = isWritingHint
+          ? detectContentType(codeString, {
+              hintLang: normalizedLang,
+              userQuery: latestUserQueryRef.current,
+            })
+          : null;
+
+        const mapRichTypeToWritingKind = (t: RichContentType): WritingDocumentKind => {
+          switch (t) {
+            case "email":
+              return "email";
+            case "prompt":
+              return "prompt";
+            case "article":
+            case "essay":
+              return "article";
+            case "report":
+            case "documentation":
+              return "plan";
+            case "professional_message":
+              return "letter";
+            case "notes":
+              return "passage";
+            case "code":
+              return "code";
+            default:
+              return "none";
+          }
+        };
+
+        // Render structured envelopes (even from ```json), all explicit writing fences,
+        // and any ```text / ```plain / ```markdown / unlabeled prose block via RichDocumentCard!
+        if (
+          detectedBlock &&
+          detectedBlock.format !== "code" &&
+          detectedBlock.format !== "diagram" &&
+          (normalizedLang !== "json" || detectedBlock.isStructuredEnvelope)
+        ) {
+          const derivedTitle =
+            detectedBlock.title ||
+            detectedBlock.content
+              .split(/\r?\n/)
+              .map((line) => line.replace(/^#+\s*/, "").trim())
+              .find(Boolean)
+              ?.replace(/\*\*/g, "")
+              .slice(0, 90) ||
+            detectedBlock.label;
+
           return (
-            <div className="my-6 rounded-sm bg-[#fcfaf7] shadow-[0_4px_12px_rgba(0,0,0,0.1)] border border-gray-200/60 w-full text-gray-800 flex flex-col font-serif relative overflow-hidden">
-              {/* Paper top edge noise/texture effect */}
-              <div className="absolute top-0 left-0 w-full h-1.5 bg-gradient-to-b from-gray-200/40 to-transparent"></div>
-              
-              <div className="flex items-center justify-end px-4 py-2 bg-gray-50/80 border-b border-gray-200/60 transition-colors font-sans relative z-10">
-                <div className="flex items-center gap-4">
-                  <button
-                    onClick={() => handleShareCode(codeString)}
-                    className="flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-gray-800 transition-colors"
-                  >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>Share</span>
-                  </button>
-                  <button
-                    onClick={() => handleCopyCode(codeString)}
-                    className="flex items-center gap-1.5 text-xs font-medium text-gray-500 hover:text-gray-800 transition-colors w-[70px] justify-start"
-                  >
-                    {copiedCode === codeString ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-green-600" />
-                        <span className="text-green-600">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-              
-              <div id={`pdf-content-${message.id}`} className="p-8 sm:p-10 pb-12 text-[15.5px] leading-relaxed whitespace-pre-wrap">
-                <ReactMarkdown 
-                  urlTransform={(value) => value}
-                  remarkPlugins={[remarkGfm, remarkMath]}
-                  rehypePlugins={[rehypeRaw, rehypeKatex]}
-                  components={{
-                    p: ({children}) => <div className="text-gray-800 mb-4 last:mb-0 leading-[1.7]">{React.Children.map(children, (child, cIdx) => {
-                      if (typeof child === "string" && child.includes("⚆_⚆")) {
-                        const parts = child.split("⚆_⚆");
-                        return <React.Fragment key={`cb-p-${cIdx}`}>{parts[0]}<SparkCursor />{parts[1]}</React.Fragment>;
-                      }
-                      return child;
-                    })}</div>,
-                    h1: ({children}) => <h1 className="text-gray-900 font-bold text-2xl mb-4 mt-6">{React.Children.map(children, (child, cIdx) => {
-                      if (typeof child === "string" && child.includes("⚆_⚆")) {
-                        const parts = child.split("⚆_⚆");
-                        return <React.Fragment key={`cb-h1-${cIdx}`}>{parts[0]}<SparkCursor />{parts[1]}</React.Fragment>;
-                      }
-                      return child;
-                    })}</h1>,
-                    h2: ({children}) => <h2 className="text-gray-900 font-bold text-xl mb-3 mt-5">{React.Children.map(children, (child, cIdx) => {
-                      if (typeof child === "string" && child.includes("⚆_⚆")) {
-                        const parts = child.split("⚆_⚆");
-                        return <React.Fragment key={`cb-h2-${cIdx}`}>{parts[0]}<SparkCursor />{parts[1]}</React.Fragment>;
-                      }
-                      return child;
-                    })}</h2>,
-                    h3: ({children}) => <h3 className="text-gray-900 font-bold text-lg mb-2 mt-4">{React.Children.map(children, (child, cIdx) => {
-                      if (typeof child === "string" && child.includes("⚆_⚆")) {
-                        const parts = child.split("⚆_⚆");
-                        return <React.Fragment key={`cb-h3-${cIdx}`}>{parts[0]}<SparkCursor />{parts[1]}</React.Fragment>;
-                      }
-                      return child;
-                    })}</h3>,
-                    li: ({children}) => <li className="text-gray-800 list-disc ml-6 mb-1">{React.Children.map(children, (child, cIdx) => {
-                      if (typeof child === "string" && child.includes("⚆_⚆")) {
-                        const parts = child.split("⚆_⚆");
-                        return <React.Fragment key={`cb-li-${cIdx}`}>{parts[0]}<SparkCursor />{parts[1]}</React.Fragment>;
-                      }
-                      return child;
-                    })}</li>,
-                    ul: ({children}) => <ul className="mb-4">{children}</ul>,
-                    ol: ({children}) => <ol className="mb-4 list-decimal ml-6">{children}</ol>,
-                    strong: ({children}) => <strong className="font-bold text-gray-900">{React.Children.map(children, (child, cIdx) => {
-                      if (typeof child === "string" && child.includes("⚆_⚆")) {
-                        const parts = child.split("⚆_⚆");
-                        return <React.Fragment key={`cb-strong-${cIdx}`}>{parts[0]}<SparkCursor />{parts[1]}</React.Fragment>;
-                      }
-                      return child;
-                    })}</strong>,
-                    em: ({children}) => <em className="italic text-gray-700">{React.Children.map(children, (child, cIdx) => {
-                      if (typeof child === "string" && child.includes("⚆_⚆")) {
-                        const parts = child.split("⚆_⚆");
-                        return <React.Fragment key={`cb-em-${cIdx}`}>{parts[0]}<SparkCursor />{parts[1]}</React.Fragment>;
-                      }
-                      return child;
-                    })}</em>,
-                    a: ({children, href}) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:text-blue-600 hover:underline">{children}</a>
-                  }}
-                >
-                  {sanitizeMath(codeString)}
-                </ReactMarkdown>
-              </div>
-            </div>
+            <RichDocumentCard
+              detected={detectedBlock}
+              rawText={codeString}
+              isDarkMode={Boolean(isDarkMode)}
+              isStreaming={hasCursor}
+              messageId={message.id}
+              cursorNode={<SparkCursor />}
+              onCopy={handleCopyCode}
+              onShare={handleShareCode}
+              copiedValue={copiedCode}
+              sanitizeMathFn={sanitizeMath}
+              onExpand={
+                onOpenWritingCanvas && !hasCursor
+                  ? () =>
+                      onOpenWritingCanvas(latestMessageRef.current, latestUserQueryRef.current, {
+                        content: detectedBlock.content,
+                        kind: mapRichTypeToWritingKind(detectedBlock.contentType),
+                        title: derivedTitle,
+                        fenceLanguage: normalizedLang || "document",
+                      })
+                  : undefined
+              }
+            />
           );
         }
 
         const isSvgCode = (
-          language === 'svg' ||
-          (language !== 'html' &&
+          normalizedLang === 'svg' ||
+          (normalizedLang !== 'html' &&
            !codeString.includes('<!DOCTYPE html') &&
            !codeString.includes('<html') &&
            !codeString.includes('<body') &&
@@ -2690,6 +2784,7 @@ const MessageBubble = ({
               isDarkMode={isDarkMode}
               copiedCode={copiedCode}
               onCopy={handleCopyCode}
+              onShare={handleShareCode}
               onDownload={handleDownloadCode}
               downloadingCode={downloadingCode}
               onOpenCanvasModal={(appName, code) => setActiveCanvasModal({ appName, code })}
@@ -2698,66 +2793,92 @@ const MessageBubble = ({
           );
         }
 
+        const isDiagramBlock =
+          detectedBlock?.format === "diagram" ||
+          ["diagram", "mermaid", "ascii", "art", "flowchart", "chart", "tree"].includes(normalizedLang) ||
+          /[┌─│└├┤┼┬┴═║╔╗╚╝▼▲►◄→←↑↓╭╮╯╰╋━┃]/.test(codeString);
+        const isCodeLanguage = !isDiagramBlock;
+        const canPreviewCode = [
+          "html",
+          "jsx",
+          "tsx",
+          "css",
+          "js",
+          "javascript",
+          "ts",
+          "typescript",
+          "py",
+          "python",
+        ].includes(normalizedLang);
+
         return (
           <div className="my-4 rounded-xl overflow-hidden border border-premium-border bg-premium-dark shadow-md w-full max-w-full min-w-0">
-            <div className="flex items-center justify-between px-4 py-2 bg-premium-surface border-b border-premium-border gap-2 flex-wrap">
-              <span className="text-xs font-mono text-premium-text-dim capitalize">
-                {language}
+            <div className="flex items-center justify-between px-4 py-2 bg-premium-surface border-b border-premium-border gap-2">
+              <span className="text-xs font-medium text-premium-text-dim truncate">
+                {isDiagramBlock
+                  ? normalizedLang === "mermaid"
+                    ? "Mermaid"
+                    : "Diagram"
+                  : formatCodeLanguageLabel(language, codeString)}
               </span>
-              <div className="flex items-center gap-3">
-                {['html', 'jsx', 'tsx', 'css', 'js', 'javascript', 'ts', 'typescript', 'py', 'python', 'md', 'markdown'].includes((language || '').toLowerCase()) ? (
-                  <button
-                    onClick={() => setActiveCanvasModal({
-                      appName: `Canvas ${(language || 'html').toUpperCase()}`,
-                      code: codeString,
-                      language: (language || 'html').toLowerCase()
-                    })}
-                    className="flex items-center gap-1.5 text-xs text-blue-400 hover:text-blue-300 font-semibold transition-colors bg-blue-500/10 hover:bg-blue-500/20 px-2.5 py-1 rounded-lg"
-                    title="Run & Preview in Canvas"
-                  >
-                    <Eye className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Preview</span>
-                  </button>
-                ) : (
-                  <button
-                    onClick={() => handleShareCode(codeString)}
-                    className="flex items-center gap-1 text-xs text-premium-text-dim hover:text-premium-text transition-colors"
-                  >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>Share</span>
-                  </button>
-                )}
+              <div className="flex items-center gap-0.5 shrink-0">
                 <button
+                  type="button"
                   onClick={() => handleCopyCode(codeString)}
-                  className="flex items-center gap-1 text-xs text-premium-text-dim hover:text-premium-text transition-colors w-[70px] justify-start"
+                  title={copiedCode === codeString ? "Copied" : "Copy"}
+                  aria-label={copiedCode === codeString ? "Copied" : "Copy"}
+                  className="inline-flex items-center justify-center p-1.5 rounded-lg text-premium-text-dim hover:text-premium-text hover:bg-white/5 transition-colors cursor-pointer"
                 >
                   {copiedCode === codeString ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-green-400" />
-                      <span className="text-green-400">
-                        Copied
-                      </span>
-                    </>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
                   ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Copy</span>
-                    </>
+                    <Copy className="w-3.5 h-3.5" />
                   )}
                 </button>
                 <button
-                  onClick={() => handleDownloadCode(codeString, language)}
-                  disabled={downloadingCode === codeString}
-                  className="flex items-center gap-1 text-xs text-premium-text-dim hover:text-premium-text transition-colors disabled:opacity-60"
-                  title="Download Code File"
+                  type="button"
+                  onClick={() => handleShareCode(codeString)}
+                  title="Share"
+                  aria-label="Share"
+                  className="inline-flex items-center justify-center p-1.5 rounded-lg text-premium-text-dim hover:text-premium-text hover:bg-white/5 transition-colors cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{downloadingCode === codeString ? "Working..." : "Download"}</span>
+                  <Share2 className="w-3.5 h-3.5" />
                 </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadCode(codeString, isDiagramBlock ? "txt" : language)}
+                  disabled={downloadingCode === codeString}
+                  title="Download"
+                  aria-label="Download"
+                  className="inline-flex items-center justify-center p-1.5 rounded-lg text-premium-text-dim hover:text-premium-text hover:bg-white/5 transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {downloadingCode === codeString ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                {canPreviewCode && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveCanvasModal({
+                        appName: `Canvas ${(language || "html").toUpperCase()}`,
+                        code: codeString,
+                        language: normalizedLang,
+                      })
+                    }
+                    className="inline-flex items-center justify-center p-1.5 rounded-lg text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 transition-colors cursor-pointer"
+                    title="Preview in Canvas"
+                    aria-label="Preview in Canvas"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
             <div className="text-[13.5px] font-mono leading-relaxed overflow-x-auto custom-scrollbar w-full max-w-full min-w-0">
-              {isActivelyStreamingRef.current ? (
+              {!isCodeLanguage || isActivelyStreamingRef.current ? (
                 <pre
                   style={{
                     margin: 0,
@@ -2765,9 +2886,11 @@ const MessageBubble = ({
                     background: isDarkMode ? '#0d0d1f' : '#f8fafc',
                     color: isDarkMode ? '#e2e8f0' : '#0f172a',
                     borderRadius: '0 0 12px 12px',
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
+                    whiteSpace: 'pre',
+                    wordBreak: 'normal',
                     fontFamily: 'var(--font-mono)',
+                    fontSize: '13.5px',
+                    lineHeight: 1.55,
                   }}
                 >
                   <code>{codeString}</code>
@@ -2830,7 +2953,7 @@ const MessageBubble = ({
         );
       },
     };
-  }, [copiedCode, downloadingCode, isDarkMode, message.id, Boolean(canvasAppInfo), onRegenerate]);
+  }, [copiedCode, downloadingCode, isDarkMode, message.id, Boolean(canvasAppInfo), onRegenerate, onOpenWritingCanvas]);
 
   const preparedMarkdownText = React.useMemo(() => {
     if (isUser || !displayText) return "";
@@ -4195,6 +4318,10 @@ export default React.memo(MessageBubble, (prevProps, nextProps) => {
     prevProps.message.modelRequested === nextProps.message.modelRequested &&
     prevProps.message.switchNotice === nextProps.message.switchNotice &&
     prevProps.message.responseModelPublicId === nextProps.message.responseModelPublicId &&
+    prevProps.message.documentKind === nextProps.message.documentKind &&
+    prevProps.message.documentTitle === nextProps.message.documentTitle &&
+    prevProps.message.documentEdit === nextProps.message.documentEdit &&
+    prevProps.onOpenWritingCanvas === nextProps.onOpenWritingCanvas &&
     prevProps.modelType === nextProps.modelType &&
     prevProps.adiEngine === nextProps.adiEngine &&
     prevProps.userCreationMode === nextProps.userCreationMode

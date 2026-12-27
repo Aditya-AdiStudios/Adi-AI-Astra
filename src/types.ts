@@ -174,6 +174,9 @@ export interface Message {
   responseModelPublicId?: string;
   creationMode?: "canvas" | "deep-research" | "image" | "video" | "music" | string;
   skillExecutions?: SkillExecutionRecord[];
+  documentKind?: "email" | "prompt" | "passage" | "article" | "letter" | "plan" | "diagram" | "code" | "none";
+  documentTitle?: string;
+  documentEdit?: string;
 }
 
 export interface AdiPersona {

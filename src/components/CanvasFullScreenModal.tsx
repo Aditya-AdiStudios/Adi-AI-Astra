@@ -1,11 +1,13 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { 
   X, MoreVertical, Code2, Play, Download, Copy, Check, 
-  Smartphone, Monitor, Tablet, RefreshCw, Loader2 
+  Smartphone, Monitor, Tablet, RefreshCw, Loader2, Terminal, Cpu, AlertCircle
 } from "lucide-react";
 import { SyntaxHighlighter, vscDarkPlus, vs } from "./CodeSyntaxHighlighter";
+import { apiFetch } from "../config/api";
+import { auth } from "../services/firebase";
 
 export type CanvasFileLanguage =
   | "html"
@@ -121,6 +123,38 @@ function getCanvasMeta(lang: CanvasFileLanguage): {
 
 function safeInlineScriptContent(code: string): string {
   return code.replace(/<\/script/gi, "<\\/script");
+}
+
+function escapeHtmlTitle(text: string): string {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function canRunOnServerPythonSandbox(script: string): boolean {
+  if (!script || script.length > 50_000) return false;
+  // Interactive stdin or plotting/browser-loaded scientific libs should run in Pyodide WASM
+  if (/\binput\s*\(/.test(script)) return false;
+  if (/\b(matplotlib|pyplot|seaborn|scipy|pandas|numpy|turtle|tkinter)\b/.test(script)) return false;
+  // Match backend AST/import allow-list restrictions so we don't hit pointless 400s
+  if (
+    /\b(?:import|from)\s+(os|sys|subprocess|socket|http|urllib|requests|shutil|pathlib|ctypes|importlib|pty|signal|multiprocessing|threading|pickle|marshal|glob|tempfile|builtins)\b/.test(
+      script
+    )
+  ) {
+    return false;
+  }
+  if (
+    /\b(__import__|eval|exec|compile|breakpoint|getattr|setattr|delattr|globals|locals|vars|dir)\s*\(/.test(
+      script
+    ) ||
+    /\.__[a-zA-Z0-9_]+__/.test(script)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function buildSvgPreviewHtml(cleanSvg: string, appName?: string, isDarkMode?: boolean): string {
@@ -471,62 +505,117 @@ function buildJsPreviewHtml(raw: string, isTypeScript: boolean, appName?: string
 }
 
 function buildPythonPreviewHtml(raw: string, appName?: string, isDarkMode?: boolean): string {
-  const safePy = safeInlineScriptContent(raw);
+  const safeJsonSrc = JSON.stringify(String(raw || ""))
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+  const safeTitle = escapeHtmlTitle(appName || "Python 3 Sandbox");
+  const dark = Boolean(isDarkMode);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${appName || "Python 3 Sandbox"}</title>
+  <title>${safeTitle}</title>
   <style>
     * { box-sizing: border-box; }
     body {
       margin: 0; min-height: 100vh; display: flex; flex-direction: column;
       font-family: system-ui, -apple-system, sans-serif;
-      background: ${isDarkMode ? "#080a0f" : "#f8fafc"};
-      color: ${isDarkMode ? "#f8fafc" : "#0f172a"};
+      background: ${dark ? "#080a0f" : "#f8fafc"};
+      color: ${dark ? "#f8fafc" : "#0f172a"};
     }
     .py-header {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 12px 18px; border-bottom: 1px solid ${isDarkMode ? "rgba(255,255,255,0.1)" : "rgba(15,23,42,0.1)"};
-      background: ${isDarkMode ? "#101420" : "#ffffff"}; font-size: 13px; font-weight: 600;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 12px 16px; border-bottom: 1px solid ${dark ? "rgba(255,255,255,0.1)" : "rgba(15,23,42,0.1)"};
+      background: ${dark ? "#101420" : "#ffffff"}; font-size: 13px; font-weight: 600;
     }
     .py-badge {
       display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
       border-radius: 999px; font-size: 11px; font-weight: 600;
-      background: rgba(16,185,129,0.15); color: #10b981;
+      background: rgba(59,130,246,0.14); color: #3b82f6;
     }
+    .py-badge.ready { background: rgba(16,185,129,0.15); color: #10b981; }
+    .py-badge.error { background: rgba(239,68,68,0.15); color: #ef4444; }
+    .py-actions { display: flex; align-items: center; gap: 8px; }
     .py-btn {
       padding: 6px 14px; border-radius: 8px; border: none; background: #2563eb; color: #fff;
       font-size: 12px; font-weight: 600; cursor: pointer;
     }
+    .py-btn.secondary {
+      background: ${dark ? "rgba(255,255,255,0.08)" : "#e2e8f0"};
+      color: ${dark ? "#e2e8f0" : "#0f172a"};
+    }
     .py-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .py-stdin-wrap {
+      display: flex; flex-direction: column; gap: 4px; padding: 8px 16px 0 16px;
+    }
+    .py-stdin-label {
+      font-size: 11px; font-weight: 600; color: ${dark ? "#94a3b8" : "#475569"};
+    }
+    .py-stdin {
+      width: 100%; min-height: 44px; max-height: 110px; resize: vertical;
+      border-radius: 10px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+      border: 1px solid ${dark ? "rgba(255,255,255,0.12)" : "#cbd5e1"};
+      background: ${dark ? "#0d111b" : "#ffffff"}; color: ${dark ? "#e2e8f0" : "#0f172a"};
+    }
     .py-terminal {
-      flex: 1; margin: 14px; padding: 16px; border-radius: 14px; overflow: auto;
+      flex: 1; margin: 12px 16px 16px 16px; padding: 16px; border-radius: 14px; overflow: auto;
       background: #0b0f19; color: #e2e8f0; border: 1px solid rgba(255,255,255,0.1);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.6;
       white-space: pre-wrap; word-break: break-word;
     }
     .py-err { color: #f87171; }
     .py-sys { color: #60a5fa; }
+    .py-plot {
+      display: block; max-width: 100%; margin: 12px 0; border-radius: 10px;
+      background: #ffffff; padding: 6px;
+    }
   </style>
 </head>
 <body>
   <div class="py-header">
-    <div style="display:flex;align-items:center;gap:10px;">
-      <span>🐍 Python 3 Live Runtime</span>
-      <span class="py-badge" id="py-status">Loading Pyodide...</span>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span>Python 3 (Browser WASM)</span>
+      <span class="py-badge" id="py-status">Loading runtime...</span>
     </div>
-    <button class="py-btn" id="run-btn" onclick="runPython()" disabled>▶ Run Script</button>
+    <div class="py-actions">
+      <button class="py-btn secondary" id="clear-btn" onclick="clearOut()">Clear</button>
+      <button class="py-btn" id="run-btn" onclick="runPython()" disabled>Run</button>
+    </div>
+  </div>
+  <div class="py-stdin-wrap" id="stdin-wrap" style="display:none;">
+    <label class="py-stdin-label" for="py-stdin">Optional stdin lines (used by input() in order)</label>
+    <textarea id="py-stdin" class="py-stdin" placeholder="Enter one line per input() call..."></textarea>
   </div>
   <div class="py-terminal" id="py-output"><span class="py-sys">Initializing Python 3 WebAssembly runtime...</span>\n</div>
-  <script type="text/plain" id="__python_source">${safePy}</script>
-  <script src="https://cdn.jsdelivr.net/pyodide/v0.25.1/full/pyodide.js"></script>
   <script>
+    const __PY_SOURCE = ${safeJsonSrc};
+    const needsStdin = /\\binput\\s*\\(/.test(__PY_SOURCE);
+    if (needsStdin) {
+      document.getElementById('stdin-wrap').style.display = 'flex';
+    }
+
+    const PYODIDE_CDNS = [
+      { js: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js', indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/' },
+      { js: 'https://cdn.jsdelivr.net/pyodide/v0.25.1/full/pyodide.js', indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.25.1/full/' }
+    ];
+
     let pyodideInstance = null;
     const term = document.getElementById('py-output');
     const statusEl = document.getElementById('py-status');
     const runBtn = document.getElementById('run-btn');
+    const stdinEl = document.getElementById('py-stdin');
+
+    function setStatus(text, mode) {
+      statusEl.textContent = text;
+      statusEl.className = 'py-badge' + (mode ? ' ' + mode : '');
+    }
+
+    function clearOut() {
+      term.innerHTML = '';
+    }
+
     function writeOut(txt, cls) {
       const span = document.createElement('span');
       if (cls) span.className = cls;
@@ -534,42 +623,144 @@ function buildPythonPreviewHtml(raw: string, appName?: string, isDarkMode?: bool
       term.appendChild(span);
       term.scrollTop = term.scrollHeight;
     }
-    async function initPy() {
-      try {
-        pyodideInstance = await loadPyodide({
-          stdout: (s) => writeOut(s + '\\n'),
-          stderr: (s) => writeOut(s + '\\n', 'py-err')
-        });
-        statusEl.textContent = 'Ready (Python 3.11)';
-        runBtn.disabled = false;
-        await runPython();
-      } catch (err) {
-        statusEl.textContent = 'Runtime Failed';
-        statusEl.style.color = '#f87171';
-        writeOut('\\nFailed to load Python WASM runtime: ' + (err && err.message ? err.message : String(err)) + '\\n', 'py-err');
-      }
+
+    function writeImage(dataUrl) {
+      const img = document.createElement('img');
+      img.src = dataUrl;
+      img.alt = 'Python matplotlib plot';
+      img.className = 'py-plot';
+      term.appendChild(img);
+      term.scrollTop = term.scrollHeight;
     }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.crossOrigin = 'anonymous';
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error('Failed to load ' + src));
+        document.head.appendChild(s);
+      });
+    }
+
+    async function initPy() {
+      let lastErr = null;
+      for (const cdn of PYODIDE_CDNS) {
+        try {
+          setStatus('Loading Pyodide...', '');
+          await loadScript(cdn.js);
+          if (typeof loadPyodide !== 'function') {
+            throw new Error('loadPyodide is not defined after loading script');
+          }
+          let stdinQueue = [];
+          pyodideInstance = await loadPyodide({
+            indexURL: cdn.indexURL,
+            stdout: (s) => writeOut(s + '\\n'),
+            stderr: (s) => writeOut(s + '\\n', 'py-err'),
+            stdin: () => {
+              if (stdinQueue.length > 0) return stdinQueue.shift();
+              try {
+                const v = window.prompt('Python input():');
+                return v === null ? '' : v;
+              } catch {
+                return '';
+              }
+            }
+          });
+          pyodideInstance.__resetStdin = () => {
+            const rawLines = (stdinEl && stdinEl.value ? stdinEl.value.replace(/\\r\\n/g, '\\n').split('\\n') : []);
+            stdinQueue = stdinEl && stdinEl.value.trim().length > 0 ? rawLines : [];
+          };
+          setStatus('Ready (Python 3)', 'ready');
+          runBtn.disabled = false;
+          await runPython();
+          return;
+        } catch (err) {
+          lastErr = err;
+          writeOut('CDN fallback: ' + (err && err.message ? err.message : String(err)) + '\\n', 'py-sys');
+        }
+      }
+      setStatus('Runtime unavailable', 'error');
+      writeOut('\\nUnable to load Python WebAssembly runtime from CDN.\\n' + (lastErr && lastErr.message ? lastErr.message : String(lastErr)) + '\\n', 'py-err');
+      writeOut('Tip: Check your internet connection or ad-blocker if jsDelivr CDN is blocked.\\n', 'py-sys');
+    }
+
     async function runPython() {
       if (!pyodideInstance) return;
-      const src = document.getElementById('__python_source').textContent || '';
-      term.innerHTML = '';
+      clearOut();
+      if (typeof pyodideInstance.__resetStdin === 'function') {
+        pyodideInstance.__resetStdin();
+      }
       const t0 = performance.now();
       runBtn.disabled = true;
-      statusEl.textContent = 'Running...';
+      setStatus('Running...', '');
       try {
-        await pyodideInstance.runPythonAsync(src);
+        // Automatically load imported packages (numpy, pandas, matplotlib, scipy, etc.)
+        if (/^\\s*(?:import|from)\\s+/m.test(__PY_SOURCE)) {
+          setStatus('Loading packages...', '');
+          try {
+            await pyodideInstance.loadPackagesFromImports(__PY_SOURCE, {
+              messageCallback: () => {}
+            });
+          } catch (pkgErr) {
+            writeOut('Package load note: ' + (pkgErr && pkgErr.message ? pkgErr.message : String(pkgErr)) + '\\n', 'py-sys');
+          }
+          setStatus('Running...', '');
+        }
+
+        // Patch matplotlib.pyplot.show to render inline PNG images
+        const usesMatplotlib = /\\bmatplotlib\\b|\\bpyplot\\b|\\bplt\\./.test(__PY_SOURCE);
+        if (usesMatplotlib) {
+          try {
+            await pyodideInstance.runPythonAsync([
+              "import io, base64",
+              "try:",
+              "  import matplotlib",
+              "  matplotlib.use('AGG')",
+              "  import matplotlib.pyplot as plt",
+              "  __adi_figs = []",
+              "  def __adi_show(*args, **kwargs):",
+              "    buf = io.BytesIO()",
+              "    plt.savefig(buf, format='png', bbox_inches='tight', dpi=120)",
+              "    buf.seek(0)",
+              "    __adi_figs.append('data:image/png;base64,' + base64.b64encode(buf.read()).decode('ascii'))",
+              "    plt.close('all')",
+              "  plt.show = __adi_show",
+              "except Exception:",
+              "  __adi_figs = []"
+            ].join('\\n'));
+          } catch {}
+        }
+
+        await pyodideInstance.runPythonAsync(__PY_SOURCE);
+
+        if (usesMatplotlib) {
+          try {
+            const figs = pyodideInstance.globals.get('__adi_figs');
+            if (figs) {
+              const list = figs.toJs ? figs.toJs() : [];
+              for (const url of list) {
+                writeImage(url);
+              }
+              if (figs.destroy) figs.destroy();
+            }
+          } catch {}
+        }
+
         const ms = Math.round(performance.now() - t0);
-        if (!term.textContent.trim()) {
+        if (!term.textContent.trim() && !term.querySelector('img')) {
           writeOut('(Program exited with code 0 — no stdout output)', 'py-sys');
         }
-        statusEl.textContent = 'Completed (' + ms + ' ms)';
+        setStatus('Completed (' + ms + ' ms)', 'ready');
       } catch (err) {
         writeOut('\\n' + (err && err.message ? err.message : String(err)) + '\\n', 'py-err');
-        statusEl.textContent = 'Exited with error';
+        setStatus('Exited with error', 'error');
       } finally {
         runBtn.disabled = false;
       }
     }
+
     initPy();
   </script>
 </body>
@@ -821,6 +1012,14 @@ export const CanvasFullScreenModal: React.FC<CanvasFullScreenModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [deviceMode, setDeviceMode] = useState<"desktop" | "tablet" | "mobile">("desktop");
   const [iframeKey, setIframeKey] = useState(0);
+  const [pyRunnerMode, setPyRunnerMode] = useState<"server" | "wasm">("server");
+  const [pyServerRunning, setPyServerRunning] = useState(false);
+  const [pyServerStdout, setPyServerStdout] = useState("");
+  const [pyServerStderr, setPyServerStderr] = useState("");
+  const [pyServerError, setPyServerError] = useState<string | null>(null);
+  const [pyServerDurationMs, setPyServerDurationMs] = useState<number | null>(null);
+  const [pyServerSucceeded, setPyServerSucceeded] = useState<boolean | null>(null);
+  const pyRunSeqRef = useRef(0);
 
   const {
     cleanCode,
@@ -836,6 +1035,91 @@ export const CanvasFullScreenModal: React.FC<CanvasFullScreenModalProps> = ({
   }, [code, appName, isDarkMode, languageHint]);
 
   const sourceCodeText = language === "html" ? cleanCode : (rawSnippet || cleanCode);
+
+  const runServerPython = useCallback(async (scriptToRun: string) => {
+    const seq = ++pyRunSeqRef.current;
+    const currentUser = auth.currentUser;
+    if (!currentUser || !canRunOnServerPythonSandbox(scriptToRun)) {
+      setPyRunnerMode("wasm");
+      return;
+    }
+
+    setPyRunnerMode("server");
+    setPyServerRunning(true);
+    setPyServerStdout("");
+    setPyServerStderr("");
+    setPyServerError(null);
+    setPyServerDurationMs(null);
+    setPyServerSucceeded(null);
+
+    const t0 = performance.now();
+    try {
+      const token = await currentUser.getIdToken();
+      const res = await apiFetch("/api/data/python", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ script: scriptToRun }),
+      });
+
+      if (seq !== pyRunSeqRef.current) return;
+
+      // Auth/unavailable/not-found errors -> seamlessly switch to Pyodide WASM
+      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status >= 500) {
+        setPyRunnerMode("wasm");
+        setPyServerRunning(false);
+        return;
+      }
+
+      const data = await res.json().catch(() => null);
+      if (seq !== pyRunSeqRef.current) return;
+
+      const ms = Math.round(performance.now() - t0);
+      if (!data) {
+        setPyRunnerMode("wasm");
+        setPyServerRunning(false);
+        return;
+      }
+
+      // If sandbox blocked an import/identifier/unavailable host python, fall back to browser WASM
+      const errMsg = typeof data.error === "string" ? data.error : "";
+      if (
+        !data.success &&
+        /python3 runtime is not available|Blocked disallowed module|Blocked unsafe dynamic evaluation|Disallowed import|Disallowed from-import|Disallowed identifier|Disallowed dunder|Disallowed runtime import/i.test(
+          errMsg
+        )
+      ) {
+        setPyRunnerMode("wasm");
+        setPyServerRunning(false);
+        return;
+      }
+
+      setPyServerStdout(typeof data.stdout === "string" ? data.stdout : "");
+      setPyServerStderr(typeof data.stderr === "string" ? data.stderr : "");
+      setPyServerError(data.success ? null : errMsg || "Python execution failed.");
+      setPyServerDurationMs(ms);
+      setPyServerSucceeded(Boolean(data.success));
+    } catch {
+      if (seq !== pyRunSeqRef.current) return;
+      // Network failure -> seamlessly fall back to browser WASM
+      setPyRunnerMode("wasm");
+    } finally {
+      if (seq === pyRunSeqRef.current) {
+        setPyServerRunning(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || language !== "py" || activeTab !== "preview") return;
+    if (auth.currentUser && canRunOnServerPythonSandbox(sourceCodeText)) {
+      runServerPython(sourceCodeText);
+    } else {
+      setPyRunnerMode("wasm");
+    }
+  }, [isOpen, language, activeTab, sourceCodeText, runServerPython]);
 
   useEffect(() => {
     if (!isOpen || typeof document === "undefined") return;
@@ -1000,7 +1284,13 @@ export const CanvasFullScreenModal: React.FC<CanvasFullScreenModalProps> = ({
                 </button>
                 <div className="w-px h-3.5 bg-gray-400/20 mx-0.5" />
                 <button
-                  onClick={() => setIframeKey(k => k + 1)}
+                  onClick={() => {
+                    if (language === "py" && pyRunnerMode === "server") {
+                      runServerPython(sourceCodeText);
+                    } else {
+                      setIframeKey(k => k + 1);
+                    }
+                  }}
                   className="p-1.5 rounded-lg text-gray-400 hover:text-gray-200 transition-colors cursor-pointer"
                   title="Reload App"
                 >
@@ -1144,17 +1434,117 @@ export const CanvasFullScreenModal: React.FC<CanvasFullScreenModalProps> = ({
                   : "w-[390px] max-w-full border-4 border-gray-700"
               }`}
             >
-              <iframe
-                key={iframeKey}
-                srcDoc={cleanCode}
-                title={appName || "Canvas App"}
-                sandbox="allow-scripts allow-forms allow-modals allow-popups"
-                className={`w-full h-full border-0 ${
-                  isSvg || ["css", "js", "ts", "py", "md"].includes(language)
-                    ? isDarkMode ? "bg-[#050505]" : "bg-[#F8F9FC]"
-                    : "bg-white"
-                }`}
-              />
+              {language === "py" && pyRunnerMode === "server" ? (
+                <div
+                  className={`w-full h-full flex flex-col ${
+                    isDarkMode ? "bg-[#080a0f] text-slate-100" : "bg-[#f8fafc] text-slate-900"
+                  }`}
+                >
+                  <div
+                    className={`shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b ${
+                      isDarkMode ? "bg-[#101420] border-white/10" : "bg-white border-slate-200"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Terminal className="w-4 h-4 text-blue-500 shrink-0" />
+                      <span className="text-xs sm:text-sm font-semibold truncate">
+                        Python 3.11 Sandbox
+                      </span>
+                      {pyServerRunning ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-500/15 text-blue-500">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Running...
+                        </span>
+                      ) : pyServerSucceeded === true ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-500">
+                          Completed{pyServerDurationMs !== null ? ` (${pyServerDurationMs} ms)` : ""}
+                        </span>
+                      ) : pyServerSucceeded === false ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-red-500/15 text-red-500">
+                          <AlertCircle className="w-3 h-3" />
+                          Exited with error
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setPyRunnerMode("wasm")}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                          isDarkMode
+                            ? "bg-white/5 hover:bg-white/10 text-slate-300"
+                            : "bg-slate-100 hover:bg-slate-200 text-slate-700"
+                        }`}
+                        title="Switch to Browser WebAssembly (Pyodide)"
+                      >
+                        <Cpu className="w-3.5 h-3.5" />
+                        <span>Browser WASM</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPyServerStdout("");
+                          setPyServerStderr("");
+                          setPyServerError(null);
+                          setPyServerSucceeded(null);
+                          setPyServerDurationMs(null);
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                          isDarkMode
+                            ? "bg-white/5 hover:bg-white/10 text-slate-300"
+                            : "bg-slate-100 hover:bg-slate-200 text-slate-700"
+                        }`}
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => runServerPython(sourceCodeText)}
+                        disabled={pyServerRunning}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold disabled:opacity-50 transition-colors cursor-pointer"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>Run</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex-1 m-3 sm:m-4 p-4 rounded-xl bg-[#0b0f19] text-slate-200 border border-white/10 font-mono text-[13px] leading-relaxed overflow-auto whitespace-pre-wrap break-words select-text">
+                    {pyServerRunning && !pyServerStdout && !pyServerStderr && !pyServerError ? (
+                      <span className="text-blue-400">Executing Python script in isolated sandbox...</span>
+                    ) : (
+                      <>
+                        {pyServerStdout}
+                        {pyServerStderr && (
+                          <span className="text-red-400 block mt-1">{pyServerStderr}</span>
+                        )}
+                        {pyServerError && (
+                          <span className="text-red-400 block mt-1">{pyServerError}</span>
+                        )}
+                        {!pyServerRunning &&
+                          pyServerSucceeded === true &&
+                          !pyServerStdout &&
+                          !pyServerStderr && (
+                            <span className="text-blue-400">
+                              (Program exited with code 0 — no stdout output)
+                            </span>
+                          )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <iframe
+                  key={iframeKey}
+                  srcDoc={cleanCode}
+                  title={appName || "Canvas App"}
+                  sandbox="allow-scripts allow-forms allow-modals allow-popups"
+                  className={`w-full h-full border-0 ${
+                    isSvg || ["css", "js", "ts", "py", "md"].includes(language)
+                      ? isDarkMode ? "bg-[#050505]" : "bg-[#F8F9FC]"
+                      : "bg-white"
+                  }`}
+                />
+              )}
             </div>
           ) : (
             /* Full Screen Syntax-Highlighted Code Editor with User Selected Theme */

@@ -263,13 +263,43 @@
   max-width: 100%;
 }
 
-/* SyntaxHighlighter overrides */
+/* SyntaxHighlighter & Rich Document Card overrides */
 .markdown-body pre code,
 .markdown-body div > code {
   background-color: transparent !important;
   color: inherit !important;
   padding: 0 !important;
   border-radius: 0 !important;
+}
+
+.markdown-body .adi-prose-pre,
+.markdown-body .adi-prose-pre code {
+  font-family: var(--font-sans) !important;
+  background-color: transparent !important;
+  color: inherit !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+}
+
+.markdown-body .rich-doc-prose {
+  font-family: var(--font-sans);
+}
+
+.markdown-body .rich-doc-prose .rich-inline-code {
+  font-family: var(--font-mono) !important;
+  background-color: rgba(15, 23, 42, 0.06) !important;
+  color: inherit !important;
+  padding: 0.14em 0.38em !important;
+  border-radius: 5px !important;
+  font-size: 0.87em;
+}
+
+.dark .markdown-body .rich-doc-prose .rich-inline-code {
+  background-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+.markdown-body .rich-doc-prose pre.rich-code-block {
+  font-family: var(--font-mono) !important;
 }
 
 .main-gradient {

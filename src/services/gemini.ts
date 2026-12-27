@@ -3486,7 +3486,7 @@ export async function chatWithAdi(
               lastUploadedImgMime
             }, selectedImageModel === "adi_imagen_1" ? "gemini" : "puter");
 
-            if (imgResult && imgResult.imageUrl) {
+            if (imgResult && imgResult.imageUrl && !generatedImagesArr.includes(imgResult.imageUrl)) {
               generatedImagesArr.push(imgResult.imageUrl);
               activityManager.updateEvent(puterImgEvId, 'completed', puterImgProvider || 'Image generated', {
                 handlerExecuted: true,
@@ -5042,8 +5042,10 @@ export async function chatWithAdi(
                 
                 let finalImgUrl = result.imageUrl;
 
-                // Instantly display the image to the user without watermark delays
-                generatedImagesArr.push(finalImgUrl);
+                // Instantly display the image to the user without watermark delays (single canonical persistence runs once in App.tsx)
+                if (finalImgUrl && !generatedImagesArr.includes(finalImgUrl)) {
+                  generatedImagesArr.push(finalImgUrl);
+                }
                 activityManager.updateEvent(imgEvId, 'completed', providerName || 'Image generated', {
                   handlerExecuted: true,
                   hasResult: true,
@@ -5055,53 +5057,6 @@ export async function chatWithAdi(
                   fullText = `${fullText.trim()}\n\n_${result.aspectRatioNote}_\n\n`;
                 }
                 if (streamCallback) streamCallback(fullText, generatedImagesArr, generatedVideosArr, generatedAudiosArr, originalImageForEdit);
-
-                // Run background persistence without delaying image display to user
-                (async () => {
-                  let imgUploadEvId: string | undefined;
-                  try {
-                    const { uploadMediaFile, dataUrlToBlob } = await import("./mediaStorage");
-
-                    if (finalImgUrl && finalImgUrl.startsWith("data:")) {
-                      imgUploadEvId = activityManager.addEvent(
-                        'STORAGE_UPLOAD',
-                        'Uploading image',
-                        'running',
-                        undefined,
-                        { handlerExecuted: false, argsSummary: { type: 'image' } },
-                        undefined,
-                        undefined,
-                        'system'
-                      );
-                      const blob = dataUrlToBlob(finalImgUrl);
-                      const uploadedMeta = await uploadMediaFile(blob, {
-                        type: "image",
-                        width: result.width || origWidth || 1024,
-                        height: result.height || origHeight || 1024,
-                      });
-                      if (uploadedMeta?.downloadURL) {
-                        const targetIdx = generatedImagesArr.indexOf(finalImgUrl);
-                        if (targetIdx !== -1) {
-                          generatedImagesArr[targetIdx] = uploadedMeta.downloadURL;
-                          if (streamCallback) streamCallback(fullText, generatedImagesArr, generatedVideosArr, generatedAudiosArr, originalImageForEdit);
-                        }
-                      }
-                      activityManager.updateEvent(imgUploadEvId, 'completed', 'Uploaded image to storage', {
-                        handlerExecuted: true,
-                        hasResult: true,
-                        resultSummary: uploadedMeta?.downloadURL?.startsWith("http") ? 'Saved to cloud storage' : 'Saved locally',
-                      });
-                    }
-                  } catch (storeErr: any) {
-                    console.warn("[gemini.ts] Background image persistence warning:", storeErr);
-                    if (imgUploadEvId) {
-                      activityManager.updateEvent(imgUploadEvId, 'failed', storeErr?.message || 'Storage upload failed', {
-                        handlerExecuted: true,
-                        hasResult: true,
-                      });
-                    }
-                  }
-                })();
 
                 return "";
 
@@ -6494,7 +6449,7 @@ export async function chatWithAdi(
             lastUploadedImgMime
           });
 
-          if (geminiImgRes && geminiImgRes.imageUrl) {
+          if (geminiImgRes && geminiImgRes.imageUrl && !generatedImagesArr.includes(geminiImgRes.imageUrl)) {
             generatedImagesArr.push(geminiImgRes.imageUrl);
           }
           fullText = fullText.replace(/<adi-generating-image[\s\S]*?(?:<\/adi-generating-image>|\/?>)/gi, "\n\n").trim();
@@ -6546,7 +6501,7 @@ export async function chatWithAdi(
               prompt: lastUserPrompt,
               aspectRatio: "1:1"
             });
-            if (htmlImgRes && htmlImgRes.imageUrl) {
+            if (htmlImgRes && htmlImgRes.imageUrl && !generatedImagesArr.includes(htmlImgRes.imageUrl)) {
               generatedImagesArr.push(htmlImgRes.imageUrl);
             }
           } catch (e) {}

@@ -44,6 +44,13 @@ import {
 } from "./utils/inlineStatus";
 import InputArea from "./components/InputArea";
 import MessageBubble from "./components/MessageBubble";
+import { WritingCanvas } from "./components/WritingCanvas";
+import {
+  getWritingKindLabel,
+  type WritingDocumentKind,
+} from "./utils/writingIntent";
+import { resolveMediaIdentity } from "./services/mediaIdentity";
+import { runGalleryDedupMigrationOnce } from "./services/galleryDedupMigration";
 import { Message, ChatSession, SavedAnswer, MediaMetadata, PendingToolConfirmation, AgentEvent } from "./types";
 import { chatWithAdi } from "./services/gemini";
 import { isSessionStarted } from "./services/indexedDBCache";
@@ -284,6 +291,16 @@ export default function App() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isPersonaStudioOpen, setIsPersonaStudioOpen] = useState(false);
   const [isGalleryOpen, setIsGalleryOpen] = useState(false);
+  const [activeWritingCanvasBlock, setActiveWritingCanvasBlock] = useState<{
+    messageId: string;
+    content: string;
+    originalContent: string;
+    kind: WritingDocumentKind;
+    title: string;
+    fenceLanguage: string;
+  } | null>(null);
+  const [isWritingCanvasExpanded, setIsWritingCanvasExpanded] = useState(false);
+  const galleryDedupRanRef = useRef(false);
   const [shortcutToast, setShortcutToast] = useState<string | null>(null);
   const [inlineStatus, setInlineStatus] = useState<InlineStatusPayload | null>(null);
   const inlineStatusTimerRef = useRef<number | null>(null);
@@ -1396,6 +1413,21 @@ export default function App() {
     });
   }, [loadIdbSessionsOnce]);
 
+  // One-time idempotent gallery deduplication migration (never deletes underlying blobs)
+  useEffect(() => {
+    if (galleryDedupRanRef.current || !isHydratedRef.current || sessions.length === 0) return;
+    galleryDedupRanRef.current = true;
+    runGalleryDedupMigrationOnce(sessions)
+      .then((res) => {
+        if (res.migrated) {
+          setSessions(res.sessions);
+          const signedInUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : undefined;
+          saveSessionsLocally(res.sessions.filter((s) => !s.isTemporary), signedInUid);
+        }
+      })
+      .catch(() => {});
+  }, [sessions]);
+
   // Synchronously persist activeSessionId only when session ID or temporary flag changes
   useEffect(() => {
     if (activeSessionId) {
@@ -2300,7 +2332,8 @@ export default function App() {
       const signedInUser = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : null;
       const completedUid = signedInUser?.uid || "";
 
-      // Persist generated images, videos, and audio ONLY when signed in and chat is non-temporary
+      // Persist generated images, videos, and audio EXACTLY ONCE per unique content hash
+      // (ONLY when signed in and chat is non-temporary)
       if (
         signedInUser &&
         completedUid &&
@@ -2319,11 +2352,12 @@ export default function App() {
               rawUrl: string,
               kind: "image" | "video" | "audio",
               idx: number
-            ): Promise<string | null> => {
+            ): Promise<{ url: string; identity: string } | null> => {
               if (!rawUrl) return null;
+              const identity = await resolveMediaIdentity(rawUrl);
               // Already a durable signed server vault URL
               if (rawUrl.includes("/api/media/") && rawUrl.includes("sig=")) {
-                return rawUrl;
+                return { url: rawUrl, identity };
               }
               try {
                 let dataUrl = "";
@@ -2352,21 +2386,21 @@ export default function App() {
                     dataUrl,
                     mimeType,
                     kind,
-                    fileName: `${kind}_${Date.now()}_${idx}`,
+                    fileName: `${kind}_${identity.replace("sha256:", "").slice(0, 12)}_${idx}`,
                     prompt: content.slice(0, 200),
-                    model: response.actualModelUsed,
+                    model: response.actualModelUsed || "astra-image",
                   }),
                 });
                 if (!saveRes.ok) return null;
                 const savedJson = await saveRes.json().catch(() => null);
                 const savedUrl = savedJson?.media?.url;
-                return typeof savedUrl === "string" && savedUrl ? savedUrl : null;
+                return typeof savedUrl === "string" && savedUrl ? { url: savedUrl, identity } : null;
               } catch {
                 return null;
               }
             };
 
-            const replaceInMessage = (
+            const replaceUniqueInMessage = (
               kind: "image" | "video" | "audio",
               idx: number,
               newUrl: string
@@ -2379,27 +2413,22 @@ export default function App() {
                     messages: s.messages.map((m) => {
                       if (m.id !== aiMessageId) return m;
                       if (kind === "image") {
-                        return {
-                          ...m,
-                          generatedImages: m.generatedImages?.map((existing, i) =>
-                            i === idx ? newUrl : existing
-                          ),
-                        };
+                        const mapped = m.generatedImages?.map((existing, i) =>
+                          i === idx ? newUrl : existing
+                        );
+                        const deduped = mapped ? Array.from(new Set(mapped)) : mapped;
+                        return { ...m, generatedImages: deduped };
                       }
                       if (kind === "video") {
-                        return {
-                          ...m,
-                          generatedVideos: m.generatedVideos?.map((existing, i) =>
-                            i === idx ? newUrl : existing
-                          ),
-                        };
-                      }
-                      return {
-                        ...m,
-                        generatedAudios: m.generatedAudios?.map((existing, i) =>
+                        const mapped = m.generatedVideos?.map((existing, i) =>
                           i === idx ? newUrl : existing
-                        ),
-                      };
+                        );
+                        return { ...m, generatedVideos: mapped ? Array.from(new Set(mapped)) : mapped };
+                      }
+                      const mapped = m.generatedAudios?.map((existing, i) =>
+                        i === idx ? newUrl : existing
+                      );
+                      return { ...m, generatedAudios: mapped ? Array.from(new Set(mapped)) : mapped };
                     }),
                   };
                 });
@@ -2417,29 +2446,53 @@ export default function App() {
               });
             };
 
+            // Deduplicate generated images by content identity before saving ONCE
+            const seenImgIds = new Set<string>();
+            const uniqueImgs: Array<{ img: string; idx: number; identity: string }> = [];
+            for (let idx = 0; idx < (response.images || []).length; idx++) {
+              const img = response.images![idx];
+              if (!img) continue;
+              const identity = await resolveMediaIdentity(img);
+              if (seenImgIds.has(identity)) continue;
+              seenImgIds.add(identity);
+              uniqueImgs.push({ img, idx, identity });
+            }
+
             await Promise.all([
-              ...(response.images || []).map(async (img: string, idx: number) => {
-                const savedUrl = await persistOneMedia(img, "image", idx);
-                if (savedUrl) {
-                  replaceInMessage("image", idx, savedUrl);
+              ...uniqueImgs.map(async ({ img, idx, identity }) => {
+                const saved = await persistOneMedia(img, "image", idx);
+                if (saved?.url) {
+                  replaceUniqueInMessage("image", idx, saved.url);
+                  if (import.meta.env.DEV) {
+                    console.debug("[MediaDedup] Saved generated image", {
+                      identity: saved.identity || identity,
+                      recordsCreated: 1,
+                    });
+                  }
                   return;
                 }
-                // Fallback to Supabase / IndexedDB cache if server vault is unavailable
+                // Fallback to Supabase / IndexedDB cache ONLY if server vault failed
                 try {
                   const { persistGeneratedImageToSupabase } = await import("./services/storageManager");
                   const res = await persistGeneratedImageToSupabase(img, aiMessageId, idx, completedUid, content.slice(0, 200));
                   if (res?.downloadURL && res.downloadURL !== img) {
-                    replaceInMessage("image", idx, res.downloadURL);
+                    replaceUniqueInMessage("image", idx, res.downloadURL);
+                    if (import.meta.env.DEV) {
+                      console.debug("[MediaDedup] Saved generated image", {
+                        identity: res.mediaId || identity,
+                        recordsCreated: 1,
+                      });
+                    }
                   }
                 } catch {}
               }),
               ...(response.videos || []).map(async (vid: string, idx: number) => {
-                const savedUrl = await persistOneMedia(vid, "video", idx);
-                if (savedUrl) replaceInMessage("video", idx, savedUrl);
+                const saved = await persistOneMedia(vid, "video", idx);
+                if (saved?.url) replaceUniqueInMessage("video", idx, saved.url);
               }),
               ...(response.audios || []).map(async (aud: string, idx: number) => {
-                const savedUrl = await persistOneMedia(aud, "audio", idx);
-                if (savedUrl) replaceInMessage("audio", idx, savedUrl);
+                const saved = await persistOneMedia(aud, "audio", idx);
+                if (saved?.url) replaceUniqueInMessage("audio", idx, saved.url);
               }),
             ]);
           } catch {}
@@ -2652,6 +2705,223 @@ export default function App() {
     );
 
     handleSendRef.current(newContent, session.messages[messageIndex].attachments, history);
+  }, []);
+
+  const handleSaveDocumentMeta = useCallback(
+    (messageId: string, meta: { documentKind: WritingDocumentKind; documentTitle: string }) => {
+      const currentSessionId = activeSessionIdRef.current;
+      if (!currentSessionId) return;
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === currentSessionId
+            ? {
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === messageId
+                    ? { ...m, documentKind: meta.documentKind, documentTitle: meta.documentTitle }
+                    : m
+                ),
+              }
+            : s
+        )
+      );
+    },
+    []
+  );
+
+  const handleSaveDocumentEdit = useCallback(
+    (messageId: string, editedText: string) => {
+      const signedInUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : undefined;
+      const activeBlock =
+        activeWritingCanvasBlock && activeWritingCanvasBlock.messageId === messageId
+          ? activeWritingCanvasBlock
+          : null;
+      let updatedSession: ChatSession | null = null;
+      setSessions((prev) => {
+        const next = prev.map((s) => {
+          if (!s.messages.some((m) => m.id === messageId)) return s;
+          const nextSession: ChatSession = {
+            ...s,
+            messages: s.messages.map((m) => {
+              if (m.id !== messageId) return m;
+              if (activeBlock && typeof m.content === "string") {
+                const targetOriginal = activeBlock.originalContent;
+                const fenceRegex = /```(document|writing|prompt|email|mail|passage|article|blog|essay|letter|plan|notes|note|study|report|documentation|docs|doc|readme|message|post|social_post|text|txt|plain|plaintext|markdown|md)[ \t]*\r?\n([\s\S]*?)```/g;
+                let replaced = false;
+                const nextContent = m.content.replace(fenceRegex, (fullMatch, lang, body) => {
+                  if (replaced) return fullMatch;
+                  const normalizedBody = String(body).replace(/\r?\n$/, "");
+                  if (normalizedBody === targetOriginal || normalizedBody.trim() === targetOriginal.trim()) {
+                    replaced = true;
+                    return `\`\`\`${lang}\n${editedText}\n\`\`\``;
+                  }
+                  return fullMatch;
+                });
+                if (replaced) {
+                  return { ...m, content: nextContent };
+                }
+              }
+              return { ...m, documentEdit: editedText };
+            }),
+            updatedAt: new Date(),
+          };
+          updatedSession = nextSession;
+          return nextSession;
+        });
+        if (updatedSession && isSessionStarted(updatedSession) && !updatedSession.isTemporary) {
+          saveSessionsLocally(next.filter((s) => !s.isTemporary), signedInUid, {
+            activeSessionOnly: updatedSession,
+            immediate: true,
+          });
+        }
+        return next;
+      });
+
+      if (activeBlock) {
+        setActiveWritingCanvasBlock((prev) =>
+          prev && prev.messageId === messageId
+            ? { ...prev, content: editedText, originalContent: editedText }
+            : prev
+        );
+      }
+
+      if (signedInUid && updatedSession && !(updatedSession as ChatSession).isTemporary) {
+        const target = updatedSession as ChatSession;
+        import("./services/supabase")
+          .then(({ saveSessionToSupabase }) => saveSessionToSupabase(target, signedInUid))
+          .catch(() => {});
+        saveSessionToFirebase(signedInUid, target).catch(() => {});
+      }
+      setShortcutToast("Document changes saved");
+    },
+    [activeWritingCanvasBlock]
+  );
+
+  const handleOpenWritingCanvas = useCallback(
+    (
+      msg: Message,
+      _userQuery: string,
+      block?: {
+        content: string;
+        kind: WritingDocumentKind;
+        title: string;
+        fenceLanguage: string;
+      }
+    ) => {
+      if (!block) return;
+      setActiveWritingCanvasBlock({
+        messageId: msg.id,
+        content: block.content,
+        originalContent: block.content,
+        kind: block.kind,
+        title: block.title,
+        fenceLanguage: block.fenceLanguage,
+      });
+      setIsWritingCanvasExpanded(false);
+    },
+    []
+  );
+
+  const handleDeleteGalleryItem = useCallback(async (item: { url: string; type: string }) => {
+    const targetIdentity = await resolveMediaIdentity(item.url);
+    const signedInUser = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : null;
+    const uid = signedInUser?.uid;
+
+    // 1. Delete from server media vault if it's a vault URL
+    if (signedInUser && item.url.includes("/api/media/")) {
+      const match = item.url.match(/\/api\/media\/[^/]+\/([^/?#]+)/);
+      if (match?.[1]) {
+        try {
+          const tok = await signedInUser.getIdToken();
+          await apiFetch(`/api/media/${encodeURIComponent(decodeURIComponent(match[1]))}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${tok}` },
+          });
+        } catch {}
+      }
+    }
+
+    // 2. Remove matching identity from EVERY session view
+    const changedSessions: ChatSession[] = [];
+    const currentSnapshot = sessionsRef.current;
+    const nextSessions: ChatSession[] = [];
+    for (const s of currentSnapshot) {
+      let sChanged = false;
+      const nextMsgs: Message[] = [];
+      for (const m of s.messages) {
+        let mChanged = false;
+        const filterRefs = async (arr?: string[]) => {
+          if (!arr || arr.length === 0) return arr;
+          const kept: string[] = [];
+          for (const r of arr) {
+            const id = await resolveMediaIdentity(r);
+            if (id === targetIdentity || r === item.url) {
+              mChanged = true;
+              continue;
+            }
+            kept.push(r);
+          }
+          return kept.length > 0 ? kept : undefined;
+        };
+        const nextGenImages = await filterRefs(m.generatedImages);
+        const nextGenVideos = await filterRefs(m.generatedVideos);
+        const nextGenAudios = await filterRefs(m.generatedAudios);
+        const nextAttachments = await filterRefs(m.attachments);
+        let nextMediaItems = m.mediaItems;
+        if (m.mediaItems && m.mediaItems.length > 0) {
+          const keptMeta: MediaMetadata[] = [];
+          for (const meta of m.mediaItems) {
+            const id = meta.mediaId?.startsWith("sha256:")
+              ? meta.mediaId
+              : meta.downloadURL
+              ? await resolveMediaIdentity(meta.downloadURL)
+              : "";
+            if (id === targetIdentity || meta.downloadURL === item.url) {
+              mChanged = true;
+              continue;
+            }
+            keptMeta.push(meta);
+          }
+          nextMediaItems = keptMeta.length > 0 ? keptMeta : undefined;
+        }
+        if (mChanged) {
+          sChanged = true;
+          nextMsgs.push({
+            ...m,
+            generatedImages: nextGenImages,
+            generatedVideos: nextGenVideos,
+            generatedAudios: nextGenAudios,
+            attachments: nextAttachments,
+            mediaItems: nextMediaItems,
+          });
+        } else {
+          nextMsgs.push(m);
+        }
+      }
+      if (sChanged) {
+        const updated = { ...s, messages: nextMsgs, updatedAt: new Date() };
+        changedSessions.push(updated);
+        nextSessions.push(updated);
+      } else {
+        nextSessions.push(s);
+      }
+    }
+
+    if (changedSessions.length > 0) {
+      setSessions(nextSessions);
+      saveSessionsLocally(nextSessions.filter((s) => !s.isTemporary), uid, { immediate: true });
+      if (uid) {
+        for (const cs of changedSessions) {
+          if (isSessionStarted(cs) && !cs.isTemporary) {
+            import("./services/supabase")
+              .then(({ saveSessionToSupabase }) => saveSessionToSupabase(cs, uid))
+              .catch(() => {});
+            saveSessionToFirebase(uid, cs).catch(() => {});
+          }
+        }
+      }
+    }
+    setShortcutToast("Removed from Gallery");
   }, []);
 
   const handleStop = useCallback(() => {
@@ -3271,9 +3541,16 @@ export default function App() {
           type: "image",
           width: imgResult.width || 1024,
           height: imgResult.height || 1024,
+          model: imgResult.providerUsed || modeLabel,
         });
         if (uploadedMeta?.downloadURL) {
           storedUrl = uploadedMeta.downloadURL;
+        }
+        if (import.meta.env.DEV) {
+          console.debug("[MediaDedup] Saved generated image", {
+            identity: uploadedMeta?.mediaId || (await resolveMediaIdentity(storedUrl)),
+            recordsCreated: 1,
+          });
         }
       }
     } catch (persistErr) {
@@ -4152,6 +4429,8 @@ export default function App() {
                             isLoading={isLoading}
                             isLatestMessage={index === (activeSession.messages.length - 1)}
                             onApproveConfirmation={handleApproveAmaiConfirmation}
+                            onOpenWritingCanvas={handleOpenWritingCanvas}
+                            onSaveDocumentMeta={handleSaveDocumentMeta}
                           />
                         </motion.div>
                       ))}
@@ -4429,6 +4708,8 @@ export default function App() {
                       isLoading={isLoading}
                       isLatestMessage={index === (activeSession.messages.length - 1)}
                       onApproveConfirmation={handleApproveAmaiConfirmation}
+                      onOpenWritingCanvas={handleOpenWritingCanvas}
+                      onSaveDocumentMeta={handleSaveDocumentMeta}
                     />
                   ))}
                   {/* Removed redundant indicator as MessageBubble handles it */}
@@ -4583,6 +4864,26 @@ export default function App() {
           </>
         )}
       </main>
+
+      <AnimatePresence>
+        {activeWritingCanvasBlock && (
+          <WritingCanvas
+            key={`wc-${activeWritingCanvasBlock.messageId}-${activeWritingCanvasBlock.title.slice(0, 24)}`}
+            messageId={activeWritingCanvasBlock.messageId}
+            content={activeWritingCanvasBlock.content}
+            kind={activeWritingCanvasBlock.kind}
+            title={activeWritingCanvasBlock.title || getWritingKindLabel(activeWritingCanvasBlock.kind)}
+            isExpanded={isWritingCanvasExpanded}
+            isDarkMode={isDarkMode}
+            onToggleExpand={() => setIsWritingCanvasExpanded((prev) => !prev)}
+            onClose={() => {
+              setActiveWritingCanvasBlock(null);
+              setIsWritingCanvasExpanded(false);
+            }}
+            onSaveEdit={handleSaveDocumentEdit}
+          />
+        )}
+      </AnimatePresence>
 
       <ModelInfoModal
         model={inspectedModel}
@@ -4848,6 +5149,7 @@ export default function App() {
               handleSend("Analyze and describe this creation:", [imgUrl]);
               setIsGalleryOpen(false);
             }}
+            onDeleteItem={handleDeleteGalleryItem}
           />
         )}
 

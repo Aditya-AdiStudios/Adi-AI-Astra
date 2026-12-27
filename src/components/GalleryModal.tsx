@@ -39,6 +39,7 @@ import { formatFileSize } from "../utils/fileValidation";
 import { apiFetch, resolveApiUrl } from "../config/api";
 import { auth } from "../services/firebase";
 import { onAuthStateChanged } from "firebase/auth";
+import { resolveMediaIdentity } from "../services/mediaIdentity";
 
 const GalleryMediaPreview: React.FC<{ item: GalleryItem }> = ({ item }) => {
   const [detectedType, setDetectedType] = useState<GalleryItem["type"]>(item.type);
@@ -219,6 +220,7 @@ interface GalleryModalProps {
   isDarkMode?: boolean;
   onOpenSession?: (sessionId: string) => void;
   onUseInChat?: (imageUrl: string) => void;
+  onDeleteItem?: (item: GalleryItem) => void;
 }
 
 export const GalleryModal: React.FC<GalleryModalProps> = ({
@@ -229,6 +231,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
   isDarkMode = true,
   onOpenSession,
   onUseInChat,
+  onDeleteItem,
 }) => {
   const [activeFilter, setActiveFilter] = useState<"all" | "images" | "generated" | "videos" | "audio" | "files">("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -385,13 +388,11 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, selectedItem, onClose]);
 
-  // Merge items from active sessions AND persisted server media/file vault
-  const allGalleryItems: GalleryItem[] = useMemo(() => {
+  // First pass: collect all candidate items from sessions AND persisted server vault
+  const candidateGalleryItems: GalleryItem[] = useMemo(() => {
     if (!isOpen) return [];
 
     const items: GalleryItem[] = [];
-    const seenUrls = new Set<string>();
-    const normalizeUrlKey = (u: string) => (u ? u.split("?sig=")[0] : u);
 
     if (sessions && sessions.length > 0) {
       sessions.forEach((session) => {
@@ -403,10 +404,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
           // 1. AI Generated Images
           if (msg.generatedImages && msg.generatedImages.length > 0) {
             msg.generatedImages.forEach((imgUrl, imgIdx) => {
-              const key = normalizeUrlKey(imgUrl);
-              if (!imgUrl || seenUrls.has(key)) return;
-              seenUrls.add(key);
-
+              if (!imgUrl) return;
               const promptCandidate =
                 msgIdx > 0 && session.messages[msgIdx - 1]?.role === "user"
                   ? session.messages[msgIdx - 1].content
@@ -429,10 +427,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
           // 2. AI Generated Videos
           if (msg.generatedVideos && msg.generatedVideos.length > 0) {
             msg.generatedVideos.forEach((vidUrl, vidIdx) => {
-              const key = normalizeUrlKey(vidUrl);
-              if (!vidUrl || seenUrls.has(key)) return;
-              seenUrls.add(key);
-
+              if (!vidUrl) return;
               const promptCandidate =
                 msgIdx > 0 && session.messages[msgIdx - 1]?.role === "user"
                   ? session.messages[msgIdx - 1].content
@@ -455,10 +450,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
           // 3. AI Generated Audios / Music
           if (msg.generatedAudios && msg.generatedAudios.length > 0) {
             msg.generatedAudios.forEach((audioUrl, audioIdx) => {
-              const key = normalizeUrlKey(audioUrl);
-              if (!audioUrl || seenUrls.has(key)) return;
-              seenUrls.add(key);
-
+              if (!audioUrl) return;
               items.push({
                 id: `gen-aud-${session.id}-${msg.id || msgIdx}-${audioIdx}`,
                 url: audioUrl,
@@ -476,10 +468,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
           // 4. User Uploaded Attachments & Media
           if (msg.attachments && msg.attachments.length > 0) {
             msg.attachments.forEach((attUrl, attIdx) => {
-              const key = normalizeUrlKey(attUrl);
-              if (!attUrl || seenUrls.has(key)) return;
-              seenUrls.add(key);
-
+              if (!attUrl) return;
               const matchedMeta = msg.mediaItems?.find(
                 (m) => m.downloadURL === attUrl || (m.mediaId && attUrl.includes(m.mediaId))
               );
@@ -535,16 +524,48 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
     // Add persisted server vault items (images, videos, audio, large files) for signed-in users
     if (isSignedIn && serverItems.length > 0) {
       for (const sItem of serverItems) {
-        const key = normalizeUrlKey(sItem.url);
-        if (!sItem.url || seenUrls.has(key)) continue;
-        seenUrls.add(key);
+        if (!sItem.url) continue;
         items.push(sItem);
       }
     }
 
-    // Sort newest first
-    return items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return items;
   }, [isOpen, sessions, serverItems, isSignedIn]);
+
+  // Second pass: deduplicate strictly by canonical SHA-256 content identity,
+  // preferring `generated` entries over `uploaded` entries when both share the same hash.
+  const [allGalleryItems, setAllGalleryItems] = useState<GalleryItem[]>([]);
+  useEffect(() => {
+    if (!isOpen) {
+      setAllGalleryItems([]);
+      return;
+    }
+    let active = true;
+    const orderedCandidates = [...candidateGalleryItems].sort((a, b) => {
+      if (a.source !== b.source) return a.source === "generated" ? -1 : 1;
+      // Prefer session entries (which have sessionId) over vault-only duplicates
+      if (Boolean(a.sessionId) !== Boolean(b.sessionId)) return a.sessionId ? -1 : 1;
+      return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
+    });
+
+    (async () => {
+      const seenIdentities = new Set<string>();
+      const unique: GalleryItem[] = [];
+      for (const item of orderedCandidates) {
+        const identity = await resolveMediaIdentity(item.url);
+        if (seenIdentities.has(identity)) continue;
+        seenIdentities.add(identity);
+        unique.push(item);
+      }
+      // Restore newest-first display sort order
+      unique.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      if (active) setAllGalleryItems(unique);
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, candidateGalleryItems]);
 
   // Single-pass tab counts to avoid repeated array filtering on mobile renders
   const categoryCounts = useMemo(() => {
@@ -1102,9 +1123,24 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                             }}
                             className="p-1 rounded-md bg-white/20 hover:bg-white/30 text-white transition-colors"
                             title="Download"
+                            aria-label={`Download ${item.title}`}
                           >
                             <Download className="w-3 h-3" />
                           </button>
+                          {onDeleteItem && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setServerItems((prev) => prev.filter((s) => s.url !== item.url));
+                                onDeleteItem(item);
+                              }}
+                              className="p-1 rounded-md bg-rose-500/70 hover:bg-rose-500 text-white transition-colors"
+                              title="Delete"
+                              aria-label={`Delete ${item.title}`}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1165,9 +1201,26 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                       onClick={() => handleDownload(selectedItem)}
                       className="p-2 rounded-xl border border-white/10 hover:bg-white/10 text-gray-300 hover:text-white transition-colors"
                       title="Download"
+                      aria-label={`Download ${selectedItem.title}`}
                     >
                       <Download className="w-4 h-4" />
                     </button>
+                    {onDeleteItem && (
+                      <button
+                        onClick={() => {
+                          const target = selectedItem;
+                          setServerItems((prev) => prev.filter((s) => s.url !== target.url));
+                          setSelectedItem(null);
+                          setIsZoomed(false);
+                          onDeleteItem(target);
+                        }}
+                        className="p-2 rounded-xl border border-rose-500/30 hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 transition-colors"
+                        title="Delete"
+                        aria-label={`Delete ${selectedItem.title}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                     {onUseInChat && selectedItem.type === "image" && (
                       <button
                         onClick={() => {
