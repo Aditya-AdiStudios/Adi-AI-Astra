@@ -15,6 +15,15 @@ export const DEVELOPMENT_SKILLS: SkillDefinition[] = [
     priority: 10,
     stage: "produce",
     toolPermissions: ["code_generation", "file_read"],
+    requiredCapabilities: ["code_generation"],
+    optionalCapabilities: ["file_read", "code_execution"],
+    completionPolicyId: "codex",
+    executionKind: "hybrid",
+    exampleTasks: [
+      "Debug a TypeScript async race condition",
+      "Refactor a legacy Node.js API handler cleanly",
+      "Review this function for edge cases and bugs",
+    ],
     keywords: [
       "code", "coding", "debug", "bug", "error", "exception", "traceback", "stack trace",
       "refactor", "typescript", "javascript", "python", "java", "c++", "c#", "csharp",
@@ -56,6 +65,15 @@ Senior software engineer focused on reliable, maintainable, root-cause solutions
     priority: 12,
     stage: "produce",
     toolPermissions: ["code_generation", "file_read"],
+    requiredCapabilities: ["code_generation"],
+    optionalCapabilities: ["file_read", "document_generation"],
+    completionPolicyId: "web",
+    executionKind: "hybrid",
+    exampleTasks: [
+      "Build a responsive React dashboard component",
+      "Create an Express REST API with validation",
+      "Fix a mobile Tailwind layout overflow bug",
+    ],
     keywords: [
       "html", "css", "tailwind", "react", "next.js", "nextjs", "vite", "vue", "svelte",
       "frontend", "backend", "full-stack", "fullstack", "website", "web app", "landing page",
@@ -95,6 +113,15 @@ Full-stack web engineer building responsive, accessible, production-grade web ap
     priority: 14,
     stage: "produce",
     toolPermissions: ["code_generation", "three_d"],
+    requiredCapabilities: ["code_generation"],
+    optionalCapabilities: ["three_d", "code_execution"],
+    completionPolicyId: "game",
+    executionKind: "hybrid",
+    exampleTasks: [
+      "Design a fixed-timestep character controller in Unity",
+      "Write a Godot 4 enemy state machine",
+      "Optimize Three.js draw calls and LODs",
+    ],
     keywords: [
       "unity", "godot", "unreal", "ue5", "game", "game dev", "game development", "3d game",
       "2d game", "shader", "hlsl", "glsl", "physics", "rigidbody", "collider", "tilemap",
@@ -136,6 +163,15 @@ Senior game systems engineer and technical artist across Unity, Godot, Unreal, a
     priority: 18,
     stage: "analyze",
     toolPermissions: ["file_read", "code_generation"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "data_analysis", "code_generation"],
+    completionPolicyId: "data",
+    executionKind: "hybrid",
+    exampleTasks: [
+      "Analyze an attached sales CSV for anomalies",
+      "Write SQL cohort retention queries",
+      "Recommend charts for quarterly KPIs",
+    ],
     keywords: [
       "csv", "excel", "xlsx", "spreadsheet", "dataset", "data analysis", "analyze data",
       "statistics", "statistical", "correlation", "regression", "average", "median",

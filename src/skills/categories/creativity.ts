@@ -15,6 +15,15 @@ export const CREATIVITY_SKILLS: SkillDefinition[] = [
     priority: 25,
     stage: "produce",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["image_generation"],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Brainstorm 3 distinct brand identities for an app",
+      "Suggest a color palette and typography direction",
+      "Develop sci-fi worldbuilding concepts",
+    ],
     keywords: [
       "brainstorm", "creative", "ideas", "concept", "brand name", "slogan", "naming",
       "theme", "aesthetic", "moodboard", "color palette", "story idea", "worldbuilding",
@@ -51,6 +60,15 @@ Creative director turning rough briefs into bold, memorable, coherent concepts.
     stage: "produce",
     toolPermissions: ["image_generation"],
     requiresAnyTool: ["image_generation"],
+    requiredCapabilities: ["image_generation"],
+    optionalCapabilities: ["image_editing"],
+    completionPolicyId: "image",
+    executionKind: "tool_workflow",
+    exampleTasks: [
+      "Generate a minimalist geometric app logo",
+      "Edit lighting and style on an attached photo",
+      "Write a detailed image prompt with composition cues",
+    ],
     keywords: [
       "generate image", "create image", "make an image", "draw", "illustration", "poster",
       "logo", "thumbnail", "banner", "wallpaper", "avatar", "photo", "photorealistic",
@@ -91,6 +109,15 @@ Senior visual art director crafting high-craft image generations and edits.
     priority: 16,
     stage: "produce",
     toolPermissions: ["file_read"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "document_generation", "file_write"],
+    completionPolicyId: "document",
+    executionKind: "hybrid",
+    exampleTasks: [
+      "Review an attached PDF contract for missing clauses",
+      "Draft an executive project proposal outline",
+      "Structure a clean engineering SOP document",
+    ],
     keywords: [
       "pdf", "docx", "doc", "word document", "pptx", "powerpoint", "slides", "presentation",
       "report", "proposal", "sop", "policy", "template", "memo", "documentation",
@@ -128,6 +155,15 @@ Document architect and editor specializing in structured reports, decks, SOPs, a
     priority: 24,
     stage: "review",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["document_generation"],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Create a 4-week study plan with milestones",
+      "Plan a 5-day travel itinerary",
+      "Break a product launch into sprint checklists",
+    ],
     keywords: [
       "plan", "roadmap", "schedule", "timeline", "milestone", "milestones", "checklist",
       "itinerary", "study plan", "action plan", "sprint", "project plan", "todo", "to-do",

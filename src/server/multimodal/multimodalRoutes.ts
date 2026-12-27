@@ -113,16 +113,22 @@ export function createMultimodalRoutes(deps: { authAdmin: any }): express.Router
     }
   });
 
-  // Persistent Media Vault endpoints
+  // Persistent Media Vault endpoints (signed-in Firebase users only)
   router.get("/api/media", async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, deps.authAdmin);
     if (!caller) return;
+    if (caller.authType !== "firebase") {
+      return res.status(401).json({ error: "Sign in required to access saved media." });
+    }
     return res.json({ items: listPersistentMedia(caller.userId) });
   });
 
   router.post("/api/media/save", async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, deps.authAdmin);
     if (!caller) return;
+    if (caller.authType !== "firebase") {
+      return res.status(401).json({ ok: false, error: "Sign in required to save media." });
+    }
     try {
       const body = req.body || {};
       const meta = savePersistentMedia(caller.userId, {

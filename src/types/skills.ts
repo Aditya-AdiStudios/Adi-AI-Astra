@@ -11,14 +11,76 @@ export type SkillExecutionStatus =
   | "detected"
   | "selected"
   | "loading"
+  | "activated"
+  | "applied"
   | "running"
   | "completed"
+  | "partially_completed"
   | "failed"
-  | "partially_completed";
+  | "skipped"
+  | "cancelled"
+  | "blocked";
 
 export type SkillOrchestrationStage = "gather" | "analyze" | "produce" | "review";
 
 export type SkillExecutionMode = "sequential" | "parallel";
+
+export type SkillExecutionKind = "instruction" | "tool_workflow" | "hybrid";
+
+export type SkillCompletionPolicyId =
+  | "research"
+  | "document"
+  | "image"
+  | "game"
+  | "data"
+  | "multilingual"
+  | "codex"
+  | "web"
+  | "instruction"
+  | "custom";
+
+export type SkillCapabilityId =
+  | "web_search"
+  | "file_read"
+  | "file_write"
+  | "code_generation"
+  | "code_execution"
+  | "image_generation"
+  | "image_editing"
+  | "video_generation"
+  | "audio_generation"
+  | "audio_tts"
+  | "speech_recognition"
+  | "three_d"
+  | "plugins"
+  | "data_analysis"
+  | "document_generation"
+  | "none";
+
+export type CapabilityStatus =
+  | "configured"
+  | "connected"
+  | "available"
+  | "unavailable"
+  | "temporarily_failing";
+
+export interface CapabilityDetail {
+  id: SkillCapabilityId;
+  status: CapabilityStatus;
+  available: boolean;
+  handlerRegistered: boolean;
+  provider?: string;
+  reason: string;
+}
+
+export interface RuntimeCapabilityReport {
+  engine: "adi_ai" | "gemini" | "puter";
+  modelId: string;
+  capabilities: Record<SkillCapabilityId, CapabilityDetail>;
+  availabilityMap: Record<SkillCapabilityId, boolean>;
+  degradedCapabilities: SkillCapabilityId[];
+  resolvedAt: number;
+}
 
 export type SkillToolPermission =
   | "web_search"
@@ -37,6 +99,16 @@ export const SENSITIVE_SKILL_TOOL_PERMISSIONS: ReadonlySet<SkillToolPermission> 
   "plugins",
 ]);
 
+export const SENSITIVE_SKILL_CAPABILITIES: ReadonlySet<SkillCapabilityId> = new Set([
+  "web_search",
+  "file_read",
+  "file_write",
+  "code_execution",
+  "image_generation",
+  "image_editing",
+  "plugins",
+]);
+
 export interface SkillDefinition {
   id: string;
   name: string;
@@ -51,6 +123,11 @@ export interface SkillDefinition {
   intentPatterns: string[];
   toolPermissions: SkillToolPermission[];
   requiresAnyTool?: SkillToolPermission[];
+  requiredCapabilities?: SkillCapabilityId[];
+  optionalCapabilities?: SkillCapabilityId[];
+  exampleTasks?: string[];
+  completionPolicyId?: SkillCompletionPolicyId;
+  executionKind?: SkillExecutionKind;
   inputExpectations: string;
   outputExpectations: string;
   errorHandling: string;
@@ -67,6 +144,7 @@ export interface SkillDefinition {
 
 export interface SkillExecutionRecord {
   executionId: string;
+  requestId?: string;
   skillId: string;
   skillName: string;
   skillIcon: string;
@@ -74,11 +152,17 @@ export interface SkillExecutionRecord {
   source: SkillSource;
   stage: SkillOrchestrationStage;
   mode: SkillExecutionMode;
+  executionKind?: SkillExecutionKind;
   status: SkillExecutionStatus;
   startTimestamp: number;
   endTimestamp?: number;
   durationMs?: number;
+  requiredCapabilities?: SkillCapabilityId[];
+  availableCapabilities?: SkillCapabilityId[];
+  actualToolCalls?: string[];
+  verifiedOutputs?: string[];
   contributionSummary?: string;
+  partialReason?: string;
   error?: string;
   toolCheckNote?: string;
   manual?: boolean;
@@ -114,6 +198,14 @@ export interface SkillToolAvailability {
   three_d: boolean;
   plugins: boolean;
   none: boolean;
+  file_write?: boolean;
+  code_execution?: boolean;
+  image_editing?: boolean;
+  video_generation?: boolean;
+  audio_generation?: boolean;
+  speech_recognition?: boolean;
+  data_analysis?: boolean;
+  document_generation?: boolean;
 }
 
 export interface SelectedSkillPlanItem {
@@ -124,6 +216,9 @@ export interface SelectedSkillPlanItem {
   stage: SkillOrchestrationStage;
   mode: SkillExecutionMode;
   missingRequiredTools: SkillToolPermission[];
+  missingRequiredCapabilities: SkillCapabilityId[];
+  availableCapabilities: SkillCapabilityId[];
+  blockedByPermission?: boolean;
 }
 
 export interface SkillRoutingPlan {
@@ -131,19 +226,25 @@ export interface SkillRoutingPlan {
   isSimpleGreetingOrBasic: boolean;
   orchestrationMode: "none" | "single" | "parallel" | "sequential" | "hybrid";
   selectedSkills: SelectedSkillPlanItem[];
-  skippedReasons: Array<{ skillId: string; reason: string }>;
+  skippedReasons: Array<{ skillId: string; reason: string; code?: string }>;
   toolAvailability: SkillToolAvailability;
+  capabilityReport?: RuntimeCapabilityReport;
 }
 
 export interface SkillImportValidationResult {
   valid: boolean;
   errors: string[];
   warnings: string[];
+  securityFindings?: string[];
   requiresApprovalFor: SkillToolPermission[];
   parsedSkill?: SkillDefinition;
+  sourceType?: "markdown" | "zip";
+  packageFiles?: string[];
+  ignoredFiles?: string[];
+  blockedFiles?: string[];
 }
 
-export const SKILL_SYSTEM_VERSION = "1.0.0";
+export const SKILL_SYSTEM_VERSION = "2.0.0";
 export const SKILL_LIMITS = {
   MIN_ACTIVE_SKILLS: 1,
   MAX_ACTIVE_SKILLS_HARD: 5,
@@ -153,6 +254,9 @@ export const SKILL_LIMITS = {
   MAX_IMPORTED_INSTRUCTION_CHARS: 12000,
   MAX_SKILL_NAME_LEN: 64,
   MAX_SKILL_DESC_LEN: 320,
+  MAX_ZIP_BYTES: 2 * 1024 * 1024,
+  MAX_ZIP_UNCOMPRESSED_BYTES: 4 * 1024 * 1024,
+  MAX_ZIP_ENTRIES: 40,
 } as const;
 
 export const SKILL_TOOL_LABELS: Record<SkillToolPermission, string> = {
@@ -166,6 +270,25 @@ export const SKILL_TOOL_LABELS: Record<SkillToolPermission, string> = {
   none: "Reasoning Only",
 };
 
+export const SKILL_CAPABILITY_LABELS: Record<SkillCapabilityId, string> = {
+  web_search: "Live Web Search",
+  file_read: "File & Document Reading",
+  file_write: "File Writing / Export",
+  code_generation: "Code Generation",
+  code_execution: "Code Execution / Sandbox",
+  image_generation: "Image Generation",
+  image_editing: "Image Editing",
+  video_generation: "Video Generation",
+  audio_generation: "Audio / Music Generation",
+  audio_tts: "Text-to-Speech (TTS)",
+  speech_recognition: "Speech Recognition (STT)",
+  three_d: "3D Creation",
+  plugins: "Connected Plugins",
+  data_analysis: "Dataset Processing",
+  document_generation: "Document Generation",
+  none: "Reasoning Only",
+};
+
 export const SKILL_CATEGORY_LABELS: Record<SkillCategory, string> = {
   development: "Development & Technology",
   knowledge: "Knowledge & Intelligence",
@@ -173,3 +296,22 @@ export const SKILL_CATEGORY_LABELS: Record<SkillCategory, string> = {
   creativity: "Creativity & Productivity",
   custom: "Custom & Imported",
 };
+
+export const ALL_SKILL_CAPABILITY_IDS: readonly SkillCapabilityId[] = Object.freeze([
+  "web_search",
+  "file_read",
+  "file_write",
+  "code_generation",
+  "code_execution",
+  "image_generation",
+  "image_editing",
+  "video_generation",
+  "audio_generation",
+  "audio_tts",
+  "speech_recognition",
+  "three_d",
+  "plugins",
+  "data_analysis",
+  "document_generation",
+  "none",
+]);

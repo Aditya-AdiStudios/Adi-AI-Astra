@@ -30,6 +30,9 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
   router.get('/api/files', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
+    if (caller.authType !== 'firebase') {
+      return res.status(401).json({ error: 'Sign in required to access saved files.' });
+    }
     res.json({ files: listUserFiles(caller.userId) });
   });
 
@@ -37,6 +40,9 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
   router.post('/api/files/upload', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
+    if (caller.authType !== 'firebase') {
+      return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
+    }
     try {
       const body = req.body || {};
       const filename = body.filename || body.fileName;
@@ -96,6 +102,9 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     async (req, res) => {
       const caller = await requireAuthenticatedCaller(req, res, authAdmin);
       if (!caller) return;
+      if (caller.authType !== 'firebase') {
+        return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
+      }
       try {
         const filename = String(req.headers['x-file-name'] || 'upload.bin');
         const mimeType = String(req.headers['x-file-mime'] || req.headers['content-type'] || 'application/octet-stream');
@@ -278,6 +287,9 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
   router.get('/api/files/:fileId/download', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
+    if (caller.authType !== 'firebase') {
+      return res.status(401).json({ error: 'Sign in required to download saved files.' });
+    }
     try {
       const { record, stream } = getUserFileStream(caller.userId, req.params.fileId);
       res.setHeader('Content-Type', record.mimeType);

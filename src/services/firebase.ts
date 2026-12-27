@@ -521,11 +521,40 @@ export const saveSessionsLocally = (
 ) => {
   if (typeof window === "undefined" || !Array.isArray(sessions)) return;
   // Explicitly filter out temporary sessions so Temporary Chats are NEVER persisted across reloads
-  const nonTempSessions = sessions.filter((s) => !s.isTemporary);
+  const rawNonTempSessions = sessions.filter((s) => !s.isTemporary);
+  // STRICT PRIVACY RULE: Never persist uploaded or generated images, videos, music, or files when signed out
+  const nonTempSessions = userId
+    ? rawNonTempSessions
+    : rawNonTempSessions.map((s) => ({
+        ...s,
+        messages: (s.messages || []).map((m) => ({
+          ...m,
+          attachments: undefined,
+          generatedImages: undefined,
+          generatedVideos: undefined,
+          generatedAudios: undefined,
+          originalImageForEdit: undefined,
+          mediaItems: undefined,
+        })),
+      }));
 
   // Persist to IndexedDB: if activeSessionOnly is passed, update ONLY that 1 session instead of all 40!
   if (options?.activeSessionOnly && !options.activeSessionOnly.isTemporary) {
-    saveSessionToIndexedDB(options.activeSessionOnly, userId).catch((err) => {
+    const activeToSave = userId
+      ? options.activeSessionOnly
+      : {
+          ...options.activeSessionOnly,
+          messages: (options.activeSessionOnly.messages || []).map((m) => ({
+            ...m,
+            attachments: undefined,
+            generatedImages: undefined,
+            generatedVideos: undefined,
+            generatedAudios: undefined,
+            originalImageForEdit: undefined,
+            mediaItems: undefined,
+          })),
+        };
+    saveSessionToIndexedDB(activeToSave, userId).catch((err) => {
       console.warn("[IndexedDB] saveSessionLocally error:", err);
     });
   } else {
@@ -541,11 +570,12 @@ export const saveSessionsLocally = (
         ...s,
         messages: s.messages.map((m) => ({
           ...m,
-          attachments: m.attachments?.filter(a => !a.startsWith("data:")),
-          generatedImages: m.generatedImages?.filter(img => !img.startsWith("data:")),
-          generatedVideos: m.generatedVideos?.filter(v => !v.startsWith("data:")),
-          generatedAudios: m.generatedAudios?.filter(a => !a.startsWith("data:")),
-          originalImageForEdit: m.originalImageForEdit && !m.originalImageForEdit.startsWith("data:") ? m.originalImageForEdit : undefined,
+          attachments: userId ? m.attachments?.filter(a => !a.startsWith("data:") && !a.startsWith("blob:")) : undefined,
+          generatedImages: userId ? m.generatedImages?.filter(img => !img.startsWith("data:") && !img.startsWith("blob:")) : undefined,
+          generatedVideos: userId ? m.generatedVideos?.filter(v => !v.startsWith("data:") && !v.startsWith("blob:")) : undefined,
+          generatedAudios: userId ? m.generatedAudios?.filter(a => !a.startsWith("data:") && !a.startsWith("blob:")) : undefined,
+          originalImageForEdit: userId && m.originalImageForEdit && !m.originalImageForEdit.startsWith("data:") && !m.originalImageForEdit.startsWith("blob:") ? m.originalImageForEdit : undefined,
+          mediaItems: userId ? m.mediaItems : undefined,
         }))
       }));
       const serialized = JSON.stringify(lightweight);

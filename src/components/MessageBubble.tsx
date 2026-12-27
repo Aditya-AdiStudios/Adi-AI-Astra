@@ -140,7 +140,6 @@ import { CanvasFullScreenModal } from "./CanvasFullScreenModal";
 import { fileEventEmitter, createTextFile } from "../services/fileEngine";
 import { AstraMorphingIntelligence, type AstraMorphingIntelligenceState } from "./AstraMorphingIntelligence";
 import { ToolExecutionTimeline } from "./ToolExecutionTimeline";
-import { SkillActivityIndicator } from "./SkillActivityIndicator";
 
 interface MessageBubbleProps {
   message: Message;
@@ -3125,21 +3124,16 @@ const MessageBubble = ({
                 )
               ) : (
                 <div className="flex flex-col w-full min-w-0 max-w-full">
-                  {message.skillExecutions && message.skillExecutions.length > 0 && (
-                    <SkillActivityIndicator
-                      skills={message.skillExecutions}
-                      isGenerating={Boolean(isLoading && isLatestMessage)}
-                      isDarkMode={Boolean(isDarkMode)}
-                    />
-                  )}
-                  {message.agentEvents &&
+                  {((message.agentEvents &&
                     message.agentEvents.length > 0 &&
                     (Boolean(message.content) ||
                       message.agentEvents.some(
                         (ev) => ev.type === "MODEL_CALL" || ev.source === "tool"
-                      )) && (
+                      ))) ||
+                    (message.skillExecutions && message.skillExecutions.length > 0)) && (
                     <ToolExecutionTimeline
                       events={message.agentEvents}
+                      skills={message.skillExecutions}
                       isGenerating={Boolean(isLoading && isLatestMessage)}
                       isDarkMode={Boolean(isDarkMode)}
                     />

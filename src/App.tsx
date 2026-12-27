@@ -107,6 +107,7 @@ const PersonaStudioModal = lazy(() => import("./components/PersonaStudioModal").
 const GalleryModal = lazy(() => import("./components/GalleryModal").then((m) => ({ default: m.GalleryModal })));
 const QuizMasterModal = lazy(() => import("./components/QuizMasterModal").then((m) => ({ default: m.QuizMasterModal })));
 const AgentsAndToolsModal = lazy(() => import("./components/AgentsAndToolsModal").then((m) => ({ default: m.AgentsAndToolsModal })));
+const SkillsLibraryModal = lazy(() => import("./components/SkillsLibrary").then((m) => ({ default: m.SkillsLibrary })));
 const ThreeDStudioModal = lazy(() => loadThreeDStudioModal().then((m) => ({ default: m.ThreeDStudioModal })));
 const ImageStudioModal = lazy(() => loadImageStudioModal().then((m) => ({ default: m.ImageStudioModal })));
 const NotificationCenterModal = lazy(() =>
@@ -131,6 +132,8 @@ export default function App() {
   const [isDeveloperModeOpen, setIsDeveloperModeOpen] = useState(false);
   const [isPluginsOpen, setIsPluginsOpen] = useState(false);
   const [isAgentsHubOpen, setIsAgentsHubOpen] = useState(false);
+  const [isSkillsLibraryOpen, setIsSkillsLibraryOpen] = useState(false);
+  const [skillsLibrarySection, setSkillsLibrarySection] = useState<"discover" | "all" | "my_skills" | "history" | "import">("discover");
   const [isQuizOpen, setIsQuizOpen] = useState(false);
   const [isThreeDStudioOpen, setIsThreeDStudioOpen] = useState(false);
   const [threeDStudioContext, setThreeDStudioContext] = useState<any>(null);
@@ -148,6 +151,21 @@ export default function App() {
 
   useEffect(() => {
     const onOpenHub = () => setIsAgentsHubOpen(true);
+    const onOpenSkillsLibrary = (e: any) => {
+      const nextSec = e?.detail?.section;
+      if (
+        nextSec === "discover" ||
+        nextSec === "all" ||
+        nextSec === "my_skills" ||
+        nextSec === "history" ||
+        nextSec === "import"
+      ) {
+        setSkillsLibrarySection(nextSec);
+      } else {
+        setSkillsLibrarySection("discover");
+      }
+      setIsSkillsLibraryOpen(true);
+    };
     const onOpenThreeDStudio = (e: any) => {
       setThreeDStudioContext(e?.detail || null);
       setIsThreeDStudioOpen(true);
@@ -157,6 +175,7 @@ export default function App() {
       setIsImageStudioOpen(true);
     };
     window.addEventListener("adi-open-agents-hub", onOpenHub);
+    window.addEventListener("adi-open-skills-library", onOpenSkillsLibrary);
     window.addEventListener("adi-open-3d-studio", onOpenThreeDStudio);
     window.addEventListener("adi-open-image-studio", onOpenImageStudio);
 
@@ -169,6 +188,7 @@ export default function App() {
 
     return () => {
       window.removeEventListener("adi-open-agents-hub", onOpenHub);
+      window.removeEventListener("adi-open-skills-library", onOpenSkillsLibrary);
       window.removeEventListener("adi-open-3d-studio", onOpenThreeDStudio);
       window.removeEventListener("adi-open-image-studio", onOpenImageStudio);
     };
@@ -1409,27 +1429,27 @@ export default function App() {
     if (!isHydratedRef.current || isLoading || sessions.length === 0) return;
 
     const saveTimer = setTimeout(async () => {
-      // 1. Persist locally to IndexedDB/LocalStorage (excluding temporary sessions)
+      // 1. Persist locally to IndexedDB/LocalStorage (excluding temporary sessions; media stripped if signed out)
+      const signedInUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : undefined;
       const nonTempSessions = sessions.filter((s) => !s.isTemporary);
       const active = activeSessionId ? sessions.find((s) => s.id === activeSessionId) : undefined;
-      saveSessionsLocally(nonTempSessions, user?.uid, {
+      saveSessionsLocally(nonTempSessions, signedInUid, {
         activeSessionOnly: active && isSessionStarted(active) && !active.isTemporary ? active : undefined,
       });
 
-      // 2. Remote backend synchronization
-      const effectiveUid = user?.uid || localStorage.getItem("adi_current_user_uid");
-      if (effectiveUid && active && isSessionStarted(active) && !active.isTemporary) {
+      // 2. Remote backend synchronization (ONLY when truly signed in)
+      if (signedInUid && active && isSessionStarted(active) && !active.isTemporary) {
         // Supabase sync (bridge works via server SUPABASE_URL even without VITE_SUPABASE_*)
         try {
           const { saveSessionToSupabase } = await import("./services/supabase");
-          await saveSessionToSupabase(active, effectiveUid);
+          await saveSessionToSupabase(active, signedInUid);
         } catch (e) {
           console.warn("[Supabase] Debounced session sync notice:", e);
         }
 
         // Firebase sync
         try {
-          await saveSessionToFirebase(effectiveUid, active);
+          await saveSessionToFirebase(signedInUid, active);
         } catch (e) {
           console.warn("[Firebase] Debounced session sync notice:", e);
         }
@@ -2277,77 +2297,175 @@ export default function App() {
         )
       );
 
-      if (!isSessionTemp && ((response.images && response.images.length > 0) || (response.videos && response.videos.length > 0) || (response.audios && response.audios.length > 0))) {
+      const signedInUser = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : null;
+      const completedUid = signedInUser?.uid || "";
+
+      // Persist generated images, videos, and audio ONLY when signed in and chat is non-temporary
+      if (
+        signedInUser &&
+        completedUid &&
+        !isSessionTemp &&
+        ((response.images && response.images.length > 0) ||
+          (response.videos && response.videos.length > 0) ||
+          (response.audios && response.audios.length > 0))
+      ) {
         (async () => {
           try {
-            let tok = auth.currentUser ? await auth.currentUser.getIdToken() : "";
-            if (!tok) tok = localStorage.getItem("adi_api_keys_local_session") || "";
+            const tok = await signedInUser.getIdToken();
             if (!tok) return;
-            const saveMediaItem = async (dataUrl: string, kind: "image" | "video" | "audio") => {
-              if (!dataUrl || !dataUrl.startsWith("data:")) return;
-              await apiFetch("/api/media/save", {
-                method: "POST",
-                headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok}` },
-                body: JSON.stringify({ dataUrl, kind, prompt: content.slice(0, 200), model: response.actualModelUsed }),
-              }).catch(() => {});
+            const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
+
+            const persistOneMedia = async (
+              rawUrl: string,
+              kind: "image" | "video" | "audio",
+              idx: number
+            ): Promise<string | null> => {
+              if (!rawUrl) return null;
+              // Already a durable signed server vault URL
+              if (rawUrl.includes("/api/media/") && rawUrl.includes("sig=")) {
+                return rawUrl;
+              }
+              try {
+                let dataUrl = "";
+                let mimeType =
+                  kind === "image" ? "image/png" : kind === "video" ? "video/mp4" : "audio/mpeg";
+                if (rawUrl.startsWith("data:")) {
+                  dataUrl = rawUrl;
+                  const match = rawUrl.match(/^data:([^;]+);base64,/i);
+                  if (match?.[1]) mimeType = match[1];
+                } else {
+                  const fetched = await getMediaBase64ForGemini(rawUrl);
+                  if (fetched?.data) {
+                    mimeType = fetched.mimeType || mimeType;
+                    dataUrl = `data:${mimeType};base64,${fetched.data}`;
+                  }
+                }
+                if (!dataUrl) return null;
+
+                const saveRes = await apiFetch("/api/media/save", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${tok}`,
+                  },
+                  body: JSON.stringify({
+                    dataUrl,
+                    mimeType,
+                    kind,
+                    fileName: `${kind}_${Date.now()}_${idx}`,
+                    prompt: content.slice(0, 200),
+                    model: response.actualModelUsed,
+                  }),
+                });
+                if (!saveRes.ok) return null;
+                const savedJson = await saveRes.json().catch(() => null);
+                const savedUrl = savedJson?.media?.url;
+                return typeof savedUrl === "string" && savedUrl ? savedUrl : null;
+              } catch {
+                return null;
+              }
             };
-            (response.images || []).forEach((img: string) => saveMediaItem(img, "image"));
-            (response.videos || []).forEach((vid: string) => saveMediaItem(vid, "video"));
-            (response.audios || []).forEach((aud: string) => saveMediaItem(aud, "audio"));
+
+            const replaceInMessage = (
+              kind: "image" | "video" | "audio",
+              idx: number,
+              newUrl: string
+            ) => {
+              setSessions((prev) => {
+                const next = prev.map((s) => {
+                  if (s.id !== currentSessionId) return s;
+                  return {
+                    ...s,
+                    messages: s.messages.map((m) => {
+                      if (m.id !== aiMessageId) return m;
+                      if (kind === "image") {
+                        return {
+                          ...m,
+                          generatedImages: m.generatedImages?.map((existing, i) =>
+                            i === idx ? newUrl : existing
+                          ),
+                        };
+                      }
+                      if (kind === "video") {
+                        return {
+                          ...m,
+                          generatedVideos: m.generatedVideos?.map((existing, i) =>
+                            i === idx ? newUrl : existing
+                          ),
+                        };
+                      }
+                      return {
+                        ...m,
+                        generatedAudios: m.generatedAudios?.map((existing, i) =>
+                          i === idx ? newUrl : existing
+                        ),
+                      };
+                    }),
+                  };
+                });
+                const updatedSession = next.find((s) => s.id === currentSessionId);
+                if (updatedSession && isSessionStarted(updatedSession) && !updatedSession.isTemporary) {
+                  saveSessionsLocally(next.filter((s) => !s.isTemporary), completedUid, {
+                    activeSessionOnly: updatedSession,
+                  });
+                  import("./services/supabase")
+                    .then(({ saveSessionToSupabase }) => saveSessionToSupabase(updatedSession, completedUid))
+                    .catch(() => {});
+                  saveSessionToFirebase(completedUid, updatedSession).catch(() => {});
+                }
+                return next;
+              });
+            };
+
+            await Promise.all([
+              ...(response.images || []).map(async (img: string, idx: number) => {
+                const savedUrl = await persistOneMedia(img, "image", idx);
+                if (savedUrl) {
+                  replaceInMessage("image", idx, savedUrl);
+                  return;
+                }
+                // Fallback to Supabase / IndexedDB cache if server vault is unavailable
+                try {
+                  const { persistGeneratedImageToSupabase } = await import("./services/storageManager");
+                  const res = await persistGeneratedImageToSupabase(img, aiMessageId, idx, completedUid, content.slice(0, 200));
+                  if (res?.downloadURL && res.downloadURL !== img) {
+                    replaceInMessage("image", idx, res.downloadURL);
+                  }
+                } catch {}
+              }),
+              ...(response.videos || []).map(async (vid: string, idx: number) => {
+                const savedUrl = await persistOneMedia(vid, "video", idx);
+                if (savedUrl) replaceInMessage("video", idx, savedUrl);
+              }),
+              ...(response.audios || []).map(async (aud: string, idx: number) => {
+                const savedUrl = await persistOneMedia(aud, "audio", idx);
+                if (savedUrl) replaceInMessage("audio", idx, savedUrl);
+              }),
+            ]);
           } catch {}
         })();
       }
 
-      if (response.images && response.images.length > 0 && !isSessionTemp) {
-        const uid = user?.uid || localStorage.getItem("adi_current_user_uid") || "guest";
-        import("./services/storageManager").then(({ persistGeneratedImageToSupabase }) => {
-          response.images?.forEach((img: string, idx: number) => {
-            persistGeneratedImageToSupabase(img, aiMessageId, idx, uid).then((res) => {
-              if (res?.downloadURL && res.downloadURL !== img) {
-                setSessions((prev) =>
-                  prev.map((s) =>
-                    s.id === currentSessionId
-                      ? {
-                          ...s,
-                          messages: s.messages.map((m) =>
-                            m.id === aiMessageId
-                              ? {
-                                  ...m,
-                                  generatedImages: m.generatedImages?.map((existing, existingIdx) =>
-                                    existingIdx === idx ? res.downloadURL : existing
-                                  ),
-                                }
-                              : m
-                          ),
-                        }
-                      : s
-                  )
-                );
-              }
-            }).catch(() => {});
-          });
-        }).catch(() => {});
-      }
-
       // Memory extraction must NEVER run for temporary or unpersonalized sessions
-      if (user?.uid && !isSessionTemp && !isUnpersonalized) {
+      if (completedUid && !isSessionTemp && !isUnpersonalized) {
           try {
               const { updateUserMemory } = await import('./services/gemini');
-              updateUserMemory(user.uid, [...history, userMessage, { id: aiMessageId, role: 'assistant', content: response.text || "", timestamp: new Date() }], isSessionTemp, isUnpersonalized);
+              updateUserMemory(completedUid, [...history, userMessage, { id: aiMessageId, role: 'assistant', content: response.text || "", timestamp: new Date() }], isSessionTemp, isUnpersonalized);
           } catch(e) {}
       }
 
-      // Guarantee immediate persistence of the completed conversation (skip temporary chats)
-      const completedUid = user?.uid || localStorage.getItem("adi_current_user_uid");
-      if (completedUid && currentSessionId && !isSessionTemp) {
+      // Guarantee immediate persistence of the completed conversation (skip temporary chats; media stripped if signed out)
+      if (currentSessionId && !isSessionTemp) {
         setSessions((curr) => {
           const finishedSession = curr.find(s => s.id === currentSessionId);
           if (finishedSession && isSessionStarted(finishedSession) && !finishedSession.isTemporary) {
-            saveSessionsLocally(curr, completedUid, { activeSessionOnly: finishedSession });
-            import("./services/supabase").then(({ saveSessionToSupabase }) => {
-              return saveSessionToSupabase(finishedSession, completedUid);
-            }).catch(() => {});
-            saveSessionToFirebase(completedUid, finishedSession).catch(() => {});
+            saveSessionsLocally(curr, completedUid || undefined, { activeSessionOnly: finishedSession });
+            if (completedUid) {
+              import("./services/supabase").then(({ saveSessionToSupabase }) => {
+                return saveSessionToSupabase(finishedSession, completedUid);
+              }).catch(() => {});
+              saveSessionToFirebase(completedUid, finishedSession).catch(() => {});
+            }
           }
           return curr;
         });
@@ -3127,14 +3245,29 @@ export default function App() {
   }, [activeSessionId, activeMessagesLength, lastMessageContentLength, isLoading, showScrollBottom, isLiveMode, hasUserSentMessage]);
 
   const saveGeneratedImageToGallery = useCallback(async (imgResult: any, studioPrompt: string, modeLabel: string) => {
-    const { uploadMediaFile, dataUrlToBlob } = await import("./services/mediaStorage");
-    const { cacheGeneratedImage, saveSessionToIndexedDB } = await import("./services/indexedDBCache");
+    const signedInUser = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : null;
+    if (!signedInUser || !signedInUser.uid) {
+      setShortcutToast("Sign in to save images to your Gallery");
+      return;
+    }
+
+    const { uploadMediaFile, dataUrlToBlob, getMediaBase64ForGemini } = await import("./services/mediaStorage");
+    const { saveSessionToIndexedDB } = await import("./services/indexedDBCache");
 
     let storedUrl = imgResult.imageUrl;
     try {
+      let blob: Blob | null = null;
       if (typeof imgResult.imageUrl === "string" && imgResult.imageUrl.startsWith("data:")) {
-        const blob = dataUrlToBlob(imgResult.imageUrl);
+        blob = dataUrlToBlob(imgResult.imageUrl);
+      } else if (typeof imgResult.imageUrl === "string") {
+        const fetched = await getMediaBase64ForGemini(imgResult.imageUrl);
+        if (fetched?.data) {
+          blob = dataUrlToBlob(`data:${fetched.mimeType || "image/png"};base64,${fetched.data}`);
+        }
+      }
+      if (blob) {
         const uploadedMeta = await uploadMediaFile(blob, {
+          userId: signedInUser.uid,
           type: "image",
           width: imgResult.width || 1024,
           height: imgResult.height || 1024,
@@ -3142,9 +3275,6 @@ export default function App() {
         if (uploadedMeta?.downloadURL) {
           storedUrl = uploadedMeta.downloadURL;
         }
-      } else if (typeof imgResult.imageUrl === "string") {
-        const ref = await cacheGeneratedImage(`studio_${Date.now()}`, imgResult.imageUrl, studioPrompt);
-        if (ref) storedUrl = ref;
       }
     } catch (persistErr) {
       console.warn("[ImageStudio] Persistence fallback notice:", persistErr);
@@ -3177,6 +3307,7 @@ export default function App() {
       },
     ];
 
+    const uid = signedInUser.uid;
     const studioSessionId = "adi_image_studio_creations";
     let updatedTargetSession: ChatSession | null = null;
     setSessions((prev) => {
@@ -3188,7 +3319,7 @@ export default function App() {
           updatedAt: now,
         };
         const next = [updatedTargetSession, ...prev.filter((s) => s.id !== studioSessionId)];
-        saveSessionsLocally(next.filter((s) => !s.isTemporary), userRef.current?.uid, {
+        saveSessionsLocally(next.filter((s) => !s.isTemporary), uid, {
           activeSessionOnly: updatedTargetSession,
         });
         return next;
@@ -3201,20 +3332,20 @@ export default function App() {
         updatedAt: now,
       };
       const next = [updatedTargetSession, ...prev];
-      saveSessionsLocally(next.filter((s) => !s.isTemporary), userRef.current?.uid, {
+      saveSessionsLocally(next.filter((s) => !s.isTemporary), uid, {
         activeSessionOnly: updatedTargetSession,
       });
       return next;
     });
 
     if (updatedTargetSession) {
-      const uid = userRef.current?.uid;
       saveSessionToIndexedDB(updatedTargetSession, uid).catch(() => {});
-      if (uid) {
-        saveSessionToFirebase(uid, updatedTargetSession).catch(() => {});
-      }
+      import("./services/supabase")
+        .then(({ saveSessionToSupabase }) => saveSessionToSupabase(updatedTargetSession!, uid))
+        .catch(() => {});
+      saveSessionToFirebase(uid, updatedTargetSession).catch(() => {});
     }
-    setShortcutToast("Saved image to Adi AI History");
+    setShortcutToast("Saved image to Adi AI Gallery");
   }, []);
 
   useEffect(() => {
@@ -3276,6 +3407,10 @@ export default function App() {
   const handleOpenPersonaStudioFromSidebar = useCallback(() => setIsPersonaStudioOpen(true), []);
   const handleOpenGalleryFromSidebar = useCallback(() => setIsGalleryOpen(true), []);
   const handleOpenAgentsHubFromSidebar = useCallback(() => setIsAgentsHubOpen(true), []);
+  const handleOpenSkillsLibraryFromSidebar = useCallback(() => {
+    setSkillsLibrarySection("discover");
+    setIsSkillsLibraryOpen(true);
+  }, []);
   const handleOpenThreeDStudioFromSidebar = useCallback(() => {
     setThreeDStudioContext(null);
     setIsThreeDStudioOpen(true);
@@ -3325,6 +3460,7 @@ export default function App() {
             onOpenPersonaStudio={handleOpenPersonaStudioFromSidebar}
             onOpenGallery={handleOpenGalleryFromSidebar}
             onOpenAgentsHub={handleOpenAgentsHubFromSidebar}
+            onOpenSkillsLibrary={handleOpenSkillsLibraryFromSidebar}
             onOpenThreeDStudio={handleOpenThreeDStudioFromSidebar}
             onOpenImageStudio={handleOpenImageStudioFromSidebar}
           />
@@ -4702,6 +4838,7 @@ export default function App() {
             isOpen={isGalleryOpen}
             onClose={() => setIsGalleryOpen(false)}
             sessions={sessions}
+            user={user}
             isDarkMode={isDarkMode}
             onOpenSession={(id) => {
               setActiveSessionId(id);
@@ -4720,6 +4857,19 @@ export default function App() {
             isOpen={isAgentsHubOpen}
             onClose={() => setIsAgentsHubOpen(false)}
             isDarkMode={isDarkMode}
+          />
+        )}
+
+        {/* Adi Astra Skills Library */}
+        {isSkillsLibraryOpen && (
+          <SkillsLibraryModal
+            isOpen={isSkillsLibraryOpen}
+            onClose={() => setIsSkillsLibraryOpen(false)}
+            userId={user?.uid}
+            isDarkMode={isDarkMode}
+            activeEngine={adiEngine}
+            activeModelId={model}
+            initialSection={skillsLibrarySection}
           />
         )}
 

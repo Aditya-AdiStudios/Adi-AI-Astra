@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import {
   X,
@@ -36,12 +36,17 @@ import { resolveMediaUrl } from "../services/mediaStorage";
 import { getMediaRecordMimeType } from "../services/indexedDBCache";
 import { useResolvedMediaUrl } from "../hooks/useResolvedMediaUrl";
 import { formatFileSize } from "../utils/fileValidation";
+import { apiFetch, resolveApiUrl } from "../config/api";
+import { auth } from "../services/firebase";
+import { onAuthStateChanged } from "firebase/auth";
 
 const GalleryMediaPreview: React.FC<{ item: GalleryItem }> = ({ item }) => {
   const [detectedType, setDetectedType] = useState<GalleryItem["type"]>(item.type);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     setDetectedType(item.type);
+    setLoadFailed(false);
     if (item.type === "file" && item.url.startsWith("idb-media:")) {
       let active = true;
       getMediaRecordMimeType(item.url).then((mime) => {
@@ -57,15 +62,28 @@ const GalleryMediaPreview: React.FC<{ item: GalleryItem }> = ({ item }) => {
 
   const src = useResolvedMediaUrl(item.url, { thumbnail: detectedType === "image" });
   if (detectedType === "image") {
+    if (loadFailed) {
+      return (
+        <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900/60 text-slate-400 p-3 text-center gap-1">
+          <AlertCircle className="w-5 h-5 opacity-70" />
+          <span className="text-[11px]">Preview unavailable</span>
+        </div>
+      );
+    }
     return src ? (
       <img
         src={src}
         alt={item.title}
         loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setLoadFailed(true)}
         className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
       />
     ) : (
-      <div className="w-full h-full bg-gray-500/15 animate-pulse" />
+      <div className="w-full h-full flex flex-col items-center justify-center bg-slate-500/10 text-slate-400 gap-1">
+        <ImageIcon className="w-5 h-5 opacity-50" />
+        <span className="text-[10px]">Loading…</span>
+      </div>
     );
   }
   if (detectedType === "video") {
@@ -106,9 +124,11 @@ const GalleryLightboxMedia: React.FC<{
   onToggleZoom: () => void;
 }> = ({ item, isZoomed, onToggleZoom }) => {
   const [detectedType, setDetectedType] = useState<GalleryItem["type"]>(item.type);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     setDetectedType(item.type);
+    setLoadFailed(false);
     if (item.type === "file" && item.url.startsWith("idb-media:")) {
       let active = true;
       getMediaRecordMimeType(item.url).then((mime) => {
@@ -124,10 +144,20 @@ const GalleryLightboxMedia: React.FC<{
 
   const fullSrc = useResolvedMediaUrl(item.url, { thumbnail: false });
   if (detectedType === "image") {
+    if (loadFailed) {
+      return (
+        <div className="flex flex-col items-center justify-center text-gray-400 p-8 gap-2">
+          <AlertCircle className="w-8 h-8 opacity-70" />
+          <span className="text-xs">Preview unavailable</span>
+        </div>
+      );
+    }
     return fullSrc ? (
       <img
         src={fullSrc}
         alt={item.title}
+        referrerPolicy="no-referrer"
+        onError={() => setLoadFailed(true)}
         className={`max-w-full max-h-full object-contain rounded-xl transition-transform duration-200 ${
           isZoomed ? "scale-150 cursor-zoom-out" : "cursor-zoom-in"
         }`}
@@ -185,6 +215,7 @@ interface GalleryModalProps {
   isOpen: boolean;
   onClose: () => void;
   sessions: ChatSession[];
+  user?: any;
   isDarkMode?: boolean;
   onOpenSession?: (sessionId: string) => void;
   onUseInChat?: (imageUrl: string) => void;
@@ -194,21 +225,119 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
   isOpen,
   onClose,
   sessions,
+  user,
   isDarkMode = true,
   onOpenSession,
   onUseInChat,
 }) => {
-  const [activeFilter, setActiveFilter] = useState<"all" | "images" | "generated" | "videos" | "audio">("all");
+  const [activeFilter, setActiveFilter] = useState<"all" | "images" | "generated" | "videos" | "audio" | "files">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedItem, setSelectedItem] = useState<GalleryItem | null>(null);
   const [isCopied, setIsCopied] = useState<string | null>(null);
   const [isZoomed, setIsZoomed] = useState(false);
 
-  // Storage Manager & Quota Stats (Tip #4) - Only active when modal is open
-  const currentUserId = useMemo(() => {
-    return localStorage.getItem("adi_current_user_uid") || "";
+  // Track REAL signed-in Firebase user (never trust stale localStorage guest UIDs)
+  const [authUser, setAuthUser] = useState<any>(() =>
+    auth?.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser : (user?.uid ? user : null)
+  );
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setAuthUser(fbUser && !fbUser.isAnonymous ? fbUser : null);
+    });
+    return () => unsub();
   }, []);
-  const { stats, loading: statsLoading, refresh: refreshStats } = useStorageStats(currentUserId, isOpen);
+  const isSignedIn = Boolean(authUser?.uid);
+  const currentUserId = isSignedIn ? String(authUser.uid) : "";
+
+  const [serverItems, setServerItems] = useState<GalleryItem[]>([]);
+  const [vaultLoading, setVaultLoading] = useState(false);
+
+  const loadPersistedVault = useCallback(async () => {
+    if (!isSignedIn || !auth?.currentUser || auth.currentUser.isAnonymous) {
+      setServerItems([]);
+      return;
+    }
+    setVaultLoading(true);
+    try {
+      const token = await auth.currentUser.getIdToken();
+      if (!token) return;
+      const headers = { Authorization: `Bearer ${token}` };
+      const [medRes, fileRes] = await Promise.all([
+        apiFetch("/api/media", { headers }).catch(() => null),
+        apiFetch("/api/files", { headers }).catch(() => null),
+      ]);
+
+      const merged: GalleryItem[] = [];
+      if (medRes && medRes.ok) {
+        const medJson = await medRes.json().catch(() => ({}));
+        const list = Array.isArray(medJson?.items) ? medJson.items : [];
+        for (const m of list) {
+          const rawUrl = String(m.url || m.signedUrl || "");
+          if (!rawUrl) continue;
+          const kind =
+            m.kind === "video" || m.kind === "audio" || m.kind === "image"
+              ? m.kind
+              : "file";
+          merged.push({
+            id: `vault-med-${m.mediaId || m.id || rawUrl}`,
+            url: rawUrl,
+            type: kind,
+            source: m.model ? "generated" : "uploaded",
+            title: m.fileName || m.prompt || `Saved ${kind}`,
+            prompt: m.prompt || "",
+            timestamp: m.createdAt || Date.now(),
+            sessionId: "",
+            sessionTitle: m.model ? `Saved via ${m.model}` : "Cloud Media Vault",
+            size: m.sizeBytes,
+          });
+        }
+      }
+
+      if (fileRes && fileRes.ok) {
+        const fileJson = await fileRes.json().catch(() => ({}));
+        const list = Array.isArray(fileJson?.files) ? fileJson.files : [];
+        for (const f of list) {
+          const fid = f.id || f.fileId;
+          if (!fid) continue;
+          const fname = String(f.filename || f.fileName || "Saved file");
+          const mime = String(f.mimeType || "").toLowerCase();
+          const type: GalleryItem["type"] = mime.startsWith("image/")
+            ? "image"
+            : mime.startsWith("video/")
+            ? "video"
+            : mime.startsWith("audio/")
+            ? "audio"
+            : "file";
+          merged.push({
+            id: `vault-file-${fid}`,
+            url: `/api/files/${encodeURIComponent(fid)}/download`,
+            type,
+            source: "uploaded",
+            title: fname,
+            prompt: fname,
+            timestamp: f.updatedAt || f.createdAt || Date.now(),
+            sessionId: "",
+            sessionTitle: "Saved Workspace Files",
+            size: f.size || f.sizeBytes,
+          });
+        }
+      }
+      setServerItems(merged);
+    } catch {
+      // keep existing items on transient failure
+    } finally {
+      setVaultLoading(false);
+    }
+  }, [isSignedIn]);
+
+  useEffect(() => {
+    if (isOpen) {
+      void loadPersistedVault();
+    }
+  }, [isOpen, loadPersistedVault]);
+
+  // Storage Manager & Quota Stats - Only active when modal is open AND signed in
+  const { stats, loading: statsLoading, refresh: refreshStats } = useStorageStats(currentUserId, isOpen && isSignedIn);
   const [isCleaning, setIsCleaning] = useState(false);
   const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
   const [showStorageBreakdown, setShowStorageBreakdown] = useState(false);
@@ -256,149 +385,166 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, selectedItem, onClose]);
 
-  // Extract all media items from all sessions across Adi AI (only when modal is open)
+  // Merge items from active sessions AND persisted server media/file vault
   const allGalleryItems: GalleryItem[] = useMemo(() => {
-    if (!isOpen || !sessions || sessions.length === 0) return [];
+    if (!isOpen) return [];
 
     const items: GalleryItem[] = [];
     const seenUrls = new Set<string>();
+    const normalizeUrlKey = (u: string) => (u ? u.split("?sig=")[0] : u);
 
-    sessions.forEach((session) => {
-      if (!session.messages) return;
+    if (sessions && sessions.length > 0) {
+      sessions.forEach((session) => {
+        if (!session.messages) return;
 
-      session.messages.forEach((msg: Message, msgIdx: number) => {
-        const msgTime = msg.timestamp || session.createdAt || new Date();
+        session.messages.forEach((msg: Message, msgIdx: number) => {
+          const msgTime = msg.timestamp || session.createdAt || new Date();
 
-        // 1. AI Generated Images
-        if (msg.generatedImages && msg.generatedImages.length > 0) {
-          msg.generatedImages.forEach((imgUrl, imgIdx) => {
-            if (!imgUrl || seenUrls.has(imgUrl)) return;
-            seenUrls.add(imgUrl);
+          // 1. AI Generated Images
+          if (msg.generatedImages && msg.generatedImages.length > 0) {
+            msg.generatedImages.forEach((imgUrl, imgIdx) => {
+              const key = normalizeUrlKey(imgUrl);
+              if (!imgUrl || seenUrls.has(key)) return;
+              seenUrls.add(key);
 
-            // Extract prompt from user message or msg content
-            const promptCandidate =
-              msgIdx > 0 && session.messages[msgIdx - 1]?.role === "user"
-                ? session.messages[msgIdx - 1].content
-                : "AI Generated Artwork";
+              const promptCandidate =
+                msgIdx > 0 && session.messages[msgIdx - 1]?.role === "user"
+                  ? session.messages[msgIdx - 1].content
+                  : "AI Generated Artwork";
 
-            items.push({
-              id: `gen-img-${session.id}-${msg.id || msgIdx}-${imgIdx}`,
-              url: imgUrl,
-              type: "image",
-              source: "generated",
-              title: `Creation #${items.length + 1}`,
-              prompt: promptCandidate.replace(/^Generate a high quality visual image:\s*/i, ""),
-              timestamp: msgTime,
-              sessionId: session.id,
-              sessionTitle: session.title || "Chat Creation",
+              items.push({
+                id: `gen-img-${session.id}-${msg.id || msgIdx}-${imgIdx}`,
+                url: imgUrl,
+                type: "image",
+                source: "generated",
+                title: `Creation #${items.length + 1}`,
+                prompt: promptCandidate.replace(/^Generate a high quality visual image:\s*/i, ""),
+                timestamp: msgTime,
+                sessionId: session.id,
+                sessionTitle: session.title || "Chat Creation",
+              });
             });
-          });
-        }
+          }
 
-        // 2. AI Generated Videos
-        if (msg.generatedVideos && msg.generatedVideos.length > 0) {
-          msg.generatedVideos.forEach((vidUrl, vidIdx) => {
-            if (!vidUrl || seenUrls.has(vidUrl)) return;
-            seenUrls.add(vidUrl);
+          // 2. AI Generated Videos
+          if (msg.generatedVideos && msg.generatedVideos.length > 0) {
+            msg.generatedVideos.forEach((vidUrl, vidIdx) => {
+              const key = normalizeUrlKey(vidUrl);
+              if (!vidUrl || seenUrls.has(key)) return;
+              seenUrls.add(key);
 
-            const promptCandidate =
-              msgIdx > 0 && session.messages[msgIdx - 1]?.role === "user"
-                ? session.messages[msgIdx - 1].content
-                : "AI Generated Video";
+              const promptCandidate =
+                msgIdx > 0 && session.messages[msgIdx - 1]?.role === "user"
+                  ? session.messages[msgIdx - 1].content
+                  : "AI Generated Video";
 
-            items.push({
-              id: `gen-vid-${session.id}-${msg.id || msgIdx}-${vidIdx}`,
-              url: vidUrl,
-              type: "video",
-              source: "generated",
-              title: `Video Creation #${items.length + 1}`,
-              prompt: promptCandidate,
-              timestamp: msgTime,
-              sessionId: session.id,
-              sessionTitle: session.title || "Video Studio",
+              items.push({
+                id: `gen-vid-${session.id}-${msg.id || msgIdx}-${vidIdx}`,
+                url: vidUrl,
+                type: "video",
+                source: "generated",
+                title: `Video Creation #${items.length + 1}`,
+                prompt: promptCandidate,
+                timestamp: msgTime,
+                sessionId: session.id,
+                sessionTitle: session.title || "Video Studio",
+              });
             });
-          });
-        }
+          }
 
-        // 3. AI Generated Audios / Music
-        if (msg.generatedAudios && msg.generatedAudios.length > 0) {
-          msg.generatedAudios.forEach((audioUrl, audioIdx) => {
-            if (!audioUrl || seenUrls.has(audioUrl)) return;
-            seenUrls.add(audioUrl);
+          // 3. AI Generated Audios / Music
+          if (msg.generatedAudios && msg.generatedAudios.length > 0) {
+            msg.generatedAudios.forEach((audioUrl, audioIdx) => {
+              const key = normalizeUrlKey(audioUrl);
+              if (!audioUrl || seenUrls.has(key)) return;
+              seenUrls.add(key);
 
-            items.push({
-              id: `gen-aud-${session.id}-${msg.id || msgIdx}-${audioIdx}`,
-              url: audioUrl,
-              type: "audio",
-              source: "generated",
-              title: `Audio Track #${items.length + 1}`,
-              prompt: "Adi AI Music Engine Track",
-              timestamp: msgTime,
-              sessionId: session.id,
-              sessionTitle: session.title || "Music Studio",
+              items.push({
+                id: `gen-aud-${session.id}-${msg.id || msgIdx}-${audioIdx}`,
+                url: audioUrl,
+                type: "audio",
+                source: "generated",
+                title: `Audio Track #${items.length + 1}`,
+                prompt: "Adi AI Music Engine Track",
+                timestamp: msgTime,
+                sessionId: session.id,
+                sessionTitle: session.title || "Music Studio",
+              });
             });
-          });
-        }
+          }
 
-        // 4. User Uploaded Attachments & Media
-        if (msg.attachments && msg.attachments.length > 0) {
-          msg.attachments.forEach((attUrl, attIdx) => {
-            if (!attUrl || seenUrls.has(attUrl)) return;
-            seenUrls.add(attUrl);
+          // 4. User Uploaded Attachments & Media
+          if (msg.attachments && msg.attachments.length > 0) {
+            msg.attachments.forEach((attUrl, attIdx) => {
+              const key = normalizeUrlKey(attUrl);
+              if (!attUrl || seenUrls.has(key)) return;
+              seenUrls.add(key);
 
-            const matchedMeta = msg.mediaItems?.find(
-              (m) => m.downloadURL === attUrl || (m.mediaId && attUrl.includes(m.mediaId))
-            );
-            const metaMime = (matchedMeta?.mimeType || "").toLowerCase();
-            const isImg =
-              matchedMeta?.type === "image" ||
-              metaMime.startsWith("image/") ||
-              attUrl.startsWith("idb-img:") ||
-              attUrl.startsWith("data:image/") ||
-              attUrl.match(/\.(jpeg|jpg|gif|png|webp|svg)(\?.*)?$/i);
-            const isVid =
-              matchedMeta?.type === "video" ||
-              metaMime.startsWith("video/") ||
-              attUrl.startsWith("data:video/") ||
-              attUrl.match(/\.(mp4|webm|ogg|mov)(\?.*)?$/i);
-            const isAud =
-              matchedMeta?.type === "audio" ||
-              metaMime.startsWith("audio/") ||
-              attUrl.startsWith("data:audio/") ||
-              attUrl.match(/\.(mp3|wav|ogg|m4a)(\?.*)?$/i);
+              const matchedMeta = msg.mediaItems?.find(
+                (m) => m.downloadURL === attUrl || (m.mediaId && attUrl.includes(m.mediaId))
+              );
+              const metaMime = (matchedMeta?.mimeType || "").toLowerCase();
+              const isImg =
+                matchedMeta?.type === "image" ||
+                metaMime.startsWith("image/") ||
+                attUrl.startsWith("idb-img:") ||
+                attUrl.startsWith("data:image/") ||
+                attUrl.match(/\.(jpeg|jpg|gif|png|webp|svg)(\?.*)?$/i);
+              const isVid =
+                matchedMeta?.type === "video" ||
+                metaMime.startsWith("video/") ||
+                attUrl.startsWith("data:video/") ||
+                attUrl.match(/\.(mp4|webm|ogg|mov)(\?.*)?$/i);
+              const isAud =
+                matchedMeta?.type === "audio" ||
+                metaMime.startsWith("audio/") ||
+                attUrl.startsWith("data:audio/") ||
+                attUrl.match(/\.(mp3|wav|ogg|m4a)(\?.*)?$/i);
 
-            let type: "image" | "video" | "audio" | "file" = "file";
-            if (isImg) type = "image";
-            else if (isVid) type = "video";
-            else if (isAud) type = "audio";
+              let type: "image" | "video" | "audio" | "file" = "file";
+              if (isImg) type = "image";
+              else if (isVid) type = "video";
+              else if (isAud) type = "audio";
 
-            let name = `Upload_${type}_${attIdx + 1}`;
-            if (attUrl.includes("fileName=")) {
-              try {
-                const params = new URLSearchParams(attUrl.split("?")[1]);
-                name = params.get("fileName") || name;
-              } catch {}
-            }
+              let name = matchedMeta?.fileName || `Upload_${type}_${attIdx + 1}`;
+              if (attUrl.includes("fileName=")) {
+                try {
+                  const params = new URLSearchParams(attUrl.split("?")[1]);
+                  name = params.get("fileName") || name;
+                } catch {}
+              }
 
-            items.push({
-              id: `upload-${session.id}-${msg.id || msgIdx}-${attIdx}`,
-              url: attUrl,
-              type,
-              source: "uploaded",
-              title: name,
-              prompt: msg.content || "Uploaded by User",
-              timestamp: msgTime,
-              sessionId: session.id,
-              sessionTitle: session.title || "Uploaded Media",
+              items.push({
+                id: `upload-${session.id}-${msg.id || msgIdx}-${attIdx}`,
+                url: attUrl,
+                type,
+                source: "uploaded",
+                title: name,
+                prompt: msg.content || "Uploaded by User",
+                timestamp: msgTime,
+                sessionId: session.id,
+                sessionTitle: session.title || "Uploaded Media",
+                size: matchedMeta?.size,
+              });
             });
-          });
-        }
+          }
+        });
       });
-    });
+    }
+
+    // Add persisted server vault items (images, videos, audio, large files) for signed-in users
+    if (isSignedIn && serverItems.length > 0) {
+      for (const sItem of serverItems) {
+        const key = normalizeUrlKey(sItem.url);
+        if (!sItem.url || seenUrls.has(key)) continue;
+        seenUrls.add(key);
+        items.push(sItem);
+      }
+    }
 
     // Sort newest first
     return items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-  }, [isOpen, sessions]);
+  }, [isOpen, sessions, serverItems, isSignedIn]);
 
   // Single-pass tab counts to avoid repeated array filtering on mobile renders
   const categoryCounts = useMemo(() => {
@@ -406,6 +552,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
     let images = 0;
     let videos = 0;
     let audio = 0;
+    let files = 0;
     for (const item of allGalleryItems) {
       if (item.type === "image") {
         images++;
@@ -414,6 +561,8 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
         videos++;
       } else if (item.type === "audio") {
         audio++;
+      } else {
+        files++;
       }
     }
     return {
@@ -422,19 +571,19 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
       images,
       videos,
       audio,
+      files,
     };
   }, [allGalleryItems]);
 
   // Filter items
   const filteredItems = useMemo(() => {
     return allGalleryItems.filter((item) => {
-      // Category tabs
       if (activeFilter === "images" && item.type !== "image") return false;
       if (activeFilter === "generated" && item.source !== "generated") return false;
       if (activeFilter === "videos" && item.type !== "video") return false;
       if (activeFilter === "audio" && item.type !== "audio") return false;
+      if (activeFilter === "files" && item.type !== "file") return false;
 
-      // Search query
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
         const matchesTitle = item.title.toLowerCase().includes(q);
@@ -448,19 +597,42 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
 
   const handleCopyUrl = async (item: GalleryItem) => {
     try {
-      await navigator.clipboard.writeText(item.url);
+      const target = item.url.startsWith("/") ? resolveApiUrl(item.url) : item.url;
+      await navigator.clipboard.writeText(target);
       setIsCopied(item.id);
       setTimeout(() => setIsCopied(null), 2000);
     } catch {}
   };
 
   const handleDownload = async (item: GalleryItem) => {
+    if (item.url.startsWith("/api/files/") && auth?.currentUser && !auth.currentUser.isAnonymous) {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const res = await apiFetch(item.url, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const blob = await res.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = objUrl;
+        a.download = item.title || "download";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+        return;
+      } catch {}
+    }
+
     const resolved = await resolveMediaUrl(item.url, { thumbnail: false });
-    const href = resolved || item.url;
-    const ext = item.type === "image" ? "webp" : item.type === "video" ? "mp4" : "mp3";
+    const href = resolved || (item.url.startsWith("/") ? resolveApiUrl(item.url) : item.url);
+    const hasExt = /\.[a-z0-9]{2,5}$/i.test(item.title);
+    const fallbackExt =
+      item.type === "image" ? ".webp" : item.type === "video" ? ".mp4" : item.type === "audio" ? ".mp3" : "";
     const a = document.createElement("a");
     a.href = href;
-    a.download = `${item.title.replace(/\s+/g, "_")}.${ext}`;
+    a.download = hasExt ? item.title.replace(/\s+/g, "_") : `${item.title.replace(/\s+/g, "_")}${fallbackExt}`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -566,6 +738,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
               { id: "images", label: `Photos & Images (${categoryCounts.images})`, icon: ImageIcon },
               { id: "videos", label: `Videos (${categoryCounts.videos})`, icon: Video },
               { id: "audio", label: `Music & Audio (${categoryCounts.audio})`, icon: Music },
+              { id: "files", label: `Files (${categoryCounts.files})`, icon: FileText },
             ].map((tab) => {
               const Icon = tab.icon;
               const isActive = activeFilter === tab.id;
@@ -586,7 +759,35 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                 </button>
               );
             })}
+            {isSignedIn && (
+              <button
+                type="button"
+                onClick={() => void loadPersistedVault()}
+                disabled={vaultLoading}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  isDarkMode
+                    ? "bg-white/5 hover:bg-white/10 text-gray-300 border border-white/5"
+                    : "bg-white hover:bg-gray-100 text-gray-700 border border-gray-200"
+                }`}
+                title="Refresh saved media from cloud vault"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${vaultLoading ? "animate-spin" : ""}`} />
+                <span>Sync</span>
+              </button>
+            )}
           </div>
+
+          {/* Signed-out privacy notice */}
+          {!isSignedIn && (
+            <div className={`w-full rounded-xl border px-3.5 py-2 text-xs flex items-center gap-2 ${
+              isDarkMode
+                ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}>
+              <Info className="w-4 h-4 shrink-0" />
+              <span>Sign in to save images, videos, music, and files across reloads. Nothing is stored while signed out.</span>
+            </div>
+          )}
 
           {/* Mobile search bar */}
           <div className="block md:hidden w-full pt-1">
@@ -1014,7 +1215,7 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                     </p>
                   </div>
 
-                  {onOpenSession && (
+                  {onOpenSession && selectedItem.sessionId && (
                     <button
                       onClick={() => {
                         onOpenSession(selectedItem.sessionId);

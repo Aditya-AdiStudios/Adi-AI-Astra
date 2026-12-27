@@ -204,6 +204,13 @@ export async function persistGeneratedImageToSupabase(
   let savedBytes = 0;
   let mediaId = "";
 
+  // Never persist user media when signed out or for guest placeholders
+  const { auth } = await import("./firebase");
+  const realUser = auth?.currentUser;
+  if (!realUser || realUser.isAnonymous || !userId || userId === "guest" || userId === "guest_user" || realUser.uid !== userId) {
+    return { downloadURL, storagePath, savedBytes, mediaId };
+  }
+
   try {
     // 1. Optimize to compact WebP/JPEG Blob (no redundant base64 copy created!)
     const opt = await optimizeImageForStorage(dataUrlOrBlob, {

@@ -15,6 +15,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
+    "test:skills": "tsx scripts/test-skills.ts",
     "smoke": "node scripts/smoke.mjs",
     "release:prepare": "node scripts/release-version.mjs"
   },

@@ -1,10 +1,19 @@
 import { getAllSkills } from "../skills/registry";
+import { normalizeToolAvailabilityToMap } from "./capabilityResolver";
+import {
+  evaluateSkillCompletion,
+  TERMINAL_SKILL_STATUSES,
+  type SkillCompletionContext,
+} from "./skillCompletionPolicy";
 import {
   DEFAULT_SKILL_PREFERENCES,
   SENSITIVE_SKILL_TOOL_PERMISSIONS,
+  SKILL_CAPABILITY_LABELS,
   SKILL_LIMITS,
   SKILL_TOOL_LABELS,
+  type RuntimeCapabilityReport,
   type SelectedSkillPlanItem,
+  type SkillCapabilityId,
   type SkillDefinition,
   type SkillExecutionRecord,
   type SkillExecutionStatus,
@@ -22,9 +31,11 @@ export interface SkillRoutingInput {
   userCreationMode?: string;
   adiType?: string;
   toolAvailability: SkillToolAvailability;
+  capabilityReport?: RuntimeCapabilityReport;
   preferences?: SkillPreferences;
   customSkills?: SkillDefinition[];
   manualSkillIds?: string[];
+  conversationContextText?: string;
   depth?: number;
 }
 
@@ -36,6 +47,9 @@ const VISUAL_DESIGN_SIGNAL_REGEX =
 
 const IMAGE_GEN_REQUIREMENT_REGEX =
   /\b(?:generate|create|make|design|draw|render|paint)\s+(?:an?\s+|me\s+an?\s+)?(?:[a-z0-9-]+\s+){0,3}(?:image|photo|picture|poster|logo|thumbnail|artwork|banner|wallpaper|avatar|illustration)\b|\bedit\s+(?:this\s+|the\s+)?image\b|\bimage\s+prompt\b|\baspect\s+ratio\b|\bart\s+direction\b|\bprompt\s+for\s+(?:imagen|midjourney|image)\b/i;
+
+const IMAGE_PROMPT_ONLY_REGEX =
+  /\b(write|create|give|craft|improve|refine)\b.{0,25}\b(image\s+prompt|prompt\s+for\s+(?:imagen|midjourney|image|flux)|art\s+direction\s+prompt)\b/i;
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -58,6 +72,10 @@ export function isSimpleGreetingOrBasicPrompt(prompt: string, hasAttachments = f
   return false;
 }
 
+export function isPromptOnlyImageRequest(prompt: string): boolean {
+  return IMAGE_PROMPT_ONLY_REGEX.test(prompt || "");
+}
+
 function getEffectiveSkillTools(skill: SkillDefinition): SkillToolPermission[] {
   if (skill.trusted) return skill.toolPermissions;
   const approved = new Set(skill.approvedToolPermissions || []);
@@ -66,22 +84,50 @@ function getEffectiveSkillTools(skill: SkillDefinition): SkillToolPermission[] {
   );
 }
 
+function getCapabilityMap(input: SkillRoutingInput): Record<SkillCapabilityId, boolean> {
+  if (input.capabilityReport?.availabilityMap) {
+    return input.capabilityReport.availabilityMap;
+  }
+  return normalizeToolAvailabilityToMap(input.toolAvailability);
+}
+
 function getMissingRequiredTools(
   skill: SkillDefinition,
   toolAvailability: SkillToolAvailability
-): SkillToolPermission[] {
-  if (!skill.requiresAnyTool || skill.requiresAnyTool.length === 0) return [];
+): { missingTools: SkillToolPermission[]; blockedByPermission: boolean } {
+  if (!skill.requiresAnyTool || skill.requiresAnyTool.length === 0) {
+    return { missingTools: [], blockedByPermission: false };
+  }
   const effectiveTools = getEffectiveSkillTools(skill);
   const missing: SkillToolPermission[] = [];
   let hasAnyAvailable = false;
+  let blockedByPermission = false;
 
   for (const requiredTool of skill.requiresAnyTool) {
     const allowedByPermission = effectiveTools.includes(requiredTool);
     const availableAtRuntime = Boolean(toolAvailability[requiredTool]);
+    if (!allowedByPermission) blockedByPermission = true;
     if (allowedByPermission && availableAtRuntime) hasAnyAvailable = true;
     else missing.push(requiredTool);
   }
-  return hasAnyAvailable ? [] : missing;
+  return {
+    missingTools: hasAnyAvailable ? [] : missing,
+    blockedByPermission: hasAnyAvailable ? false : blockedByPermission,
+  };
+}
+
+function getSkillCapabilityAssessment(
+  skill: SkillDefinition,
+  capabilityMap: Record<SkillCapabilityId, boolean>
+): { missing: SkillCapabilityId[]; available: SkillCapabilityId[] } {
+  const reqs: SkillCapabilityId[] =
+    skill.requiredCapabilities && skill.requiredCapabilities.length > 0
+      ? skill.requiredCapabilities
+      : (skill.toolPermissions as SkillCapabilityId[]);
+  const allToCheck = Array.from(new Set([...reqs, ...(skill.optionalCapabilities || [])]));
+  const available = allToCheck.filter((cap) => capabilityMap[cap]);
+  const missing = reqs.filter((cap) => cap !== "none" && !capabilityMap[cap]);
+  return { missing, available };
 }
 
 function scoreSkill(
@@ -104,7 +150,7 @@ function scoreSkill(
     } else {
       const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       if (new RegExp(`\\b${escaped}\\b`, "i").test(promptLower)) {
-        score += 2.2;
+        score += kw.length <= 3 ? 1.4 : 2.2;
         matchedKeywords.push(kw);
       }
     }
@@ -128,15 +174,27 @@ function scoreSkill(
     .toLowerCase();
 
   if (input.hasAttachments) {
-    if (skill.id === "adi-document-expert" && /\.(pdf|docx?|pptx?|xlsx?|csv|txt)\b|pdf|word|spreadsheet|document/.test(attachmentInfo + " " + promptLower)) {
+    if (
+      skill.id === "adi-document-expert" &&
+      /\.(pdf|docx?|pptx?|xlsx?|csv|txt)\b|pdf|word|spreadsheet|document/.test(
+        attachmentInfo + " " + promptLower
+      )
+    ) {
       score += 5.5;
       matchedKeywords.push("attached document");
     }
-    if (skill.id === "adi-data-analyst" && /\.(csv|xlsx?|tsv)\b|spreadsheet|csv|excel/.test(attachmentInfo + " " + promptLower)) {
+    if (
+      skill.id === "adi-data-analyst" &&
+      /\.(csv|xlsx?|tsv)\b|spreadsheet|csv|excel/.test(attachmentInfo + " " + promptLower)
+    ) {
       score += 5.0;
       matchedKeywords.push("attached dataset");
     }
-    if (skill.id === "adi-image-director" && /image\/|\.(png|jpe?g|webp)\b/.test(attachmentInfo) && /\b(edit|upscale|style|crop|remove|background|enhance|redesign|prompt)\b/i.test(promptLower)) {
+    if (
+      skill.id === "adi-image-director" &&
+      /image\/|\.(png|jpe?g|webp)\b/.test(attachmentInfo) &&
+      /\b(edit|upscale|style|crop|remove|background|enhance|redesign|prompt)\b/i.test(promptLower)
+    ) {
       score += 4.5;
       matchedKeywords.push("image edit request");
     }
@@ -157,6 +215,24 @@ function scoreSkill(
   if (input.adiType === "codex" && skill.id === "adi-astra-codex") {
     score += 5.0;
     matchedKeywords.push("codex mode");
+  }
+
+  // Light conversation-context boost only when current prompt has a short follow-up signal
+  if (input.conversationContextText && prompt.split(/\s+/).length <= 8 && score === 0) {
+    const ctxLower = input.conversationContextText.toLowerCase();
+    if (
+      /\b(continue|fix\s+it|update\s+it|next\s+step|make\s+it|improve\s+it|more|expand)\b/i.test(
+        promptLower
+      )
+    ) {
+      const hasCtxMatch = skill.keywords.some(
+        (kw) => kw.length >= 4 && ctxLower.includes(kw.toLowerCase())
+      );
+      if (hasCtxMatch && skill.id !== "adi-image-director" && skill.id !== "adi-knowledge-assistant") {
+        score += 2.0;
+        matchedKeywords.push("follow-up context");
+      }
+    }
   }
 
   if (
@@ -217,15 +293,22 @@ export function routeSkillsForRequest(input: SkillRoutingInput): SkillRoutingPla
       isSimpleGreetingOrBasic: false,
       orchestrationMode: "none",
       selectedSkills: [],
-      skippedReasons: [{ skillId: "*", reason: "Prevented recursive skill routing." }],
+      skippedReasons: [
+        { skillId: "*", reason: "Prevented recursive skill routing.", code: "recursive" },
+      ],
       toolAvailability: input.toolAvailability,
+      capabilityReport: input.capabilityReport,
     };
   }
 
+  const capabilityMap = getCapabilityMap(input);
   const prefs = input.preferences || DEFAULT_SKILL_PREFERENCES;
   const maxActive = Math.max(
     SKILL_LIMITS.MIN_ACTIVE_SKILLS,
-    Math.min(SKILL_LIMITS.MAX_ACTIVE_SKILLS_HARD, prefs.maxActiveSkills || SKILL_LIMITS.DEFAULT_MAX_ACTIVE_SKILLS)
+    Math.min(
+      SKILL_LIMITS.MAX_ACTIVE_SKILLS_HARD,
+      prefs.maxActiveSkills || SKILL_LIMITS.DEFAULT_MAX_ACTIVE_SKILLS
+    )
   );
   const disabledSet = new Set(prefs.disabledSkillIds || []);
   const allSkills = getAllSkills(input.customSkills || []);
@@ -239,21 +322,36 @@ export function routeSkillsForRequest(input: SkillRoutingInput): SkillRoutingPla
     string,
     { skill: SkillDefinition; score: number; reason: string; manual: boolean }
   >();
-  const skippedReasons: Array<{ skillId: string; reason: string }> = [];
+  const skippedReasons: Array<{ skillId: string; reason: string; code?: string }> = [];
 
   for (const id of manualIds) {
     const skill = allSkills.find((s) => s.id === id);
     if (!skill) {
-      skippedReasons.push({ skillId: id, reason: "Skill not found in registry." });
+      skippedReasons.push({
+        skillId: id,
+        reason: "Skill not found in registry.",
+        code: "not_found",
+      });
       continue;
     }
     if (disabledSet.has(id) && !(input.manualSkillIds || []).includes(id)) {
-      skippedReasons.push({ skillId: id, reason: "Disabled in user skill settings." });
+      skippedReasons.push({
+        skillId: id,
+        reason: "Disabled in user skill settings.",
+        code: "disabled",
+      });
       continue;
     }
-    if (!selectedMap.has(skill.id) && selectedMap.size < maxActive) {
-      selectedMap.set(skill.id, { skill, score: 100, reason: "Manually selected", manual: true });
+    if (selectedMap.has(skill.id)) continue;
+    if (selectedMap.size >= maxActive) {
+      skippedReasons.push({
+        skillId: id,
+        reason: `Exceeded max active skills limit (${maxActive}).`,
+        code: "cap_limit",
+      });
+      continue;
     }
+    selectedMap.set(skill.id, { skill, score: 100, reason: "Manually selected", manual: true });
   }
 
   const isSimple = isSimpleGreetingOrBasicPrompt(prompt, Boolean(input.hasAttachments));
@@ -263,8 +361,15 @@ export function routeSkillsForRequest(input: SkillRoutingInput): SkillRoutingPla
       isSimpleGreetingOrBasic: true,
       orchestrationMode: "none",
       selectedSkills: [],
-      skippedReasons: [],
+      skippedReasons: [
+        {
+          skillId: "*",
+          reason: "Simple greeting or short prompt needs no specialized skills.",
+          code: "simple_greeting",
+        },
+      ],
       toolAvailability: input.toolAvailability,
+      capabilityReport: input.capabilityReport,
     };
   }
 
@@ -273,7 +378,11 @@ export function routeSkillsForRequest(input: SkillRoutingInput): SkillRoutingPla
     for (const skill of allSkills) {
       if (selectedMap.has(skill.id)) continue;
       if (disabledSet.has(skill.id)) {
-        skippedReasons.push({ skillId: skill.id, reason: "Disabled by user preference." });
+        skippedReasons.push({
+          skillId: skill.id,
+          reason: "Disabled by user preference.",
+          code: "disabled",
+        });
         continue;
       }
       const { score, reason } = scoreSkill(skill, prompt, promptLower, input);
@@ -290,7 +399,14 @@ export function routeSkillsForRequest(input: SkillRoutingInput): SkillRoutingPla
 
     const topIds = candidates.map((c) => c.skill.id);
     for (const cand of candidates) {
-      if (selectedMap.size >= maxActive) break;
+      if (selectedMap.size >= maxActive) {
+        skippedReasons.push({
+          skillId: cand.skill.id,
+          reason: `Reached max active skills limit (${maxActive}).`,
+          code: "cap_limit",
+        });
+        continue;
+      }
       if (
         cand.skill.id === "adi-knowledge-assistant" &&
         selectedMap.size > 0 &&
@@ -357,16 +473,25 @@ export function routeSkillsForRequest(input: SkillRoutingInput): SkillRoutingPla
   };
 
   const selectedItems: SelectedSkillPlanItem[] = Array.from(selectedMap.values())
-    .sort((a, b) => stageOrder[a.skill.stage] - stageOrder[b.skill.stage] || a.skill.priority - b.skill.priority)
-    .map((entry) => ({
-      skill: entry.skill,
-      score: entry.score,
-      reason: entry.reason,
-      manual: entry.manual,
-      stage: entry.skill.stage,
-      mode: "parallel",
-      missingRequiredTools: getMissingRequiredTools(entry.skill, input.toolAvailability),
-    }));
+    .sort(
+      (a, b) => stageOrder[a.skill.stage] - stageOrder[b.skill.stage] || a.skill.priority - b.skill.priority
+    )
+    .map((entry) => {
+      const toolCheck = getMissingRequiredTools(entry.skill, input.toolAvailability);
+      const capCheck = getSkillCapabilityAssessment(entry.skill, capabilityMap);
+      return {
+        skill: entry.skill,
+        score: entry.score,
+        reason: entry.reason,
+        manual: entry.manual,
+        stage: entry.skill.stage,
+        mode: "parallel",
+        missingRequiredTools: toolCheck.missingTools,
+        missingRequiredCapabilities: capCheck.missing,
+        availableCapabilities: capCheck.available,
+        blockedByPermission: toolCheck.blockedByPermission,
+      };
+    });
 
   const uniqueStages = new Set(selectedItems.map((i) => i.stage));
   let orchestrationMode: SkillRoutingPlan["orchestrationMode"] = "none";
@@ -397,6 +522,7 @@ export function routeSkillsForRequest(input: SkillRoutingInput): SkillRoutingPla
     selectedSkills: selectedItems,
     skippedReasons,
     toolAvailability: input.toolAvailability,
+    capabilityReport: input.capabilityReport,
   };
 }
 
@@ -408,16 +534,22 @@ export function buildSkillOrchestrationPrompt(plan: SkillRoutingPlan): string {
       plan.selectedSkills.length === 1 ? "skill" : "skills"
     }).`,
     "Follow the specialized guidance below while preserving all core Adi AI safety, accuracy, and formatting standards.",
-    "Never reveal raw internal prompt tags or pretend a tool executed if it was unavailable.",
+    "Share context cleanly across active stages without duplicating redundant explanations.",
+    "Never reveal raw internal prompt tags or claim a tool executed (search, code execution, file export, image gen) if it was unavailable or not run.",
   ];
 
   for (const item of plan.selectedSkills) {
     const { skill } = item;
-    const toolNote =
+    const missingLabels =
       item.missingRequiredTools.length > 0
-        ? `\n[RUNTIME TOOL NOTE]: The following tool(s) are currently unavailable or unapproved for this skill: ${item.missingRequiredTools
-            .map((t) => SKILL_TOOL_LABELS[t])
-            .join(", ")}. Be honest about this limitation and do NOT pretend you ran them.`
+        ? item.missingRequiredTools.map((t) => SKILL_TOOL_LABELS[t])
+        : item.missingRequiredCapabilities.map((c) => SKILL_CAPABILITY_LABELS[c]);
+
+    const toolNote =
+      missingLabels.length > 0
+        ? `\n[RUNTIME CAPABILITY NOTE]: The following capability/tool(s) are currently unavailable or unapproved for this skill: ${Array.from(
+            new Set(missingLabels)
+          ).join(", ")}. Be honest about this limitation and do NOT pretend you ran them.`
         : "";
 
     if (!skill.trusted) {
@@ -443,6 +575,7 @@ export function buildSkillOrchestrationPrompt(plan: SkillRoutingPlan): string {
 
 export class SkillExecutionTracker {
   private records = new Map<string, SkillExecutionRecord>();
+  private skillDefs = new Map<string, SkillDefinition>();
   private orderedIds: string[] = [];
   private onUpdate?: (records: SkillExecutionRecord[]) => void;
 
@@ -458,8 +591,16 @@ export class SkillExecutionTracker {
     this.onUpdate = options?.onUpdate;
     const now = Date.now();
     for (const item of plan.selectedSkills) {
+      const missingText =
+        item.missingRequiredTools.length > 0
+          ? item.missingRequiredTools.map((t) => SKILL_TOOL_LABELS[t]).join(", ")
+          : item.missingRequiredCapabilities.length > 0
+          ? item.missingRequiredCapabilities.map((c) => SKILL_CAPABILITY_LABELS[c]).join(", ")
+          : "";
+
       const record: SkillExecutionRecord = {
         executionId: makeId("skx"),
+        requestId: plan.requestId,
         skillId: item.skill.id,
         skillName: item.skill.name,
         skillIcon: item.skill.icon,
@@ -467,20 +608,26 @@ export class SkillExecutionTracker {
         source: item.skill.source,
         stage: item.stage,
         mode: item.mode,
+        executionKind: item.skill.executionKind || "instruction",
         status: "detected",
         startTimestamp: now,
+        requiredCapabilities:
+          item.skill.requiredCapabilities || (item.skill.toolPermissions as SkillCapabilityId[]),
+        availableCapabilities: item.availableCapabilities,
+        actualToolCalls: [],
+        verifiedOutputs: [],
         manual: item.manual,
         sessionId: options?.sessionId,
         messageId: options?.messageId,
         promptExcerpt: options?.promptExcerpt?.slice(0, 120),
-        toolCheckNote:
-          item.missingRequiredTools.length > 0
-            ? `Missing required tool: ${item.missingRequiredTools
-                .map((t) => SKILL_TOOL_LABELS[t])
-                .join(", ")}`
-            : undefined,
+        toolCheckNote: missingText
+          ? item.blockedByPermission
+            ? `Approval required for tool: ${missingText}`
+            : `Unavailable capability: ${missingText}`
+          : undefined,
       };
       this.records.set(item.skill.id, record);
+      this.skillDefs.set(item.skill.id, item.skill);
       this.orderedIds.push(item.skill.id);
     }
   }
@@ -493,7 +640,13 @@ export class SkillExecutionTracker {
     return this.orderedIds
       .map((id) => this.records.get(id))
       .filter((r): r is SkillExecutionRecord => Boolean(r))
-      .map((r) => ({ ...r }));
+      .map((r) => ({
+        ...r,
+        actualToolCalls: r.actualToolCalls ? [...r.actualToolCalls] : [],
+        verifiedOutputs: r.verifiedOutputs ? [...r.verifiedOutputs] : [],
+        requiredCapabilities: r.requiredCapabilities ? [...r.requiredCapabilities] : undefined,
+        availableCapabilities: r.availableCapabilities ? [...r.availableCapabilities] : undefined,
+      }));
   }
 
   private emit(): void {
@@ -504,7 +657,7 @@ export class SkillExecutionTracker {
     const now = Date.now();
     for (const id of this.orderedIds) {
       const rec = this.records.get(id);
-      if (rec) {
+      if (rec && !TERMINAL_SKILL_STATUSES.has(rec.status)) {
         rec.status = "selected";
         rec.startTimestamp = now;
       }
@@ -516,9 +669,19 @@ export class SkillExecutionTracker {
     const now = Date.now();
     for (const id of this.orderedIds) {
       const rec = this.records.get(id);
-      if (rec) {
+      if (rec && !TERMINAL_SKILL_STATUSES.has(rec.status)) {
         rec.status = "loading";
         rec.startTimestamp = now;
+      }
+    }
+    this.emit();
+  }
+
+  public markActivated(skillId?: string): void {
+    for (const id of skillId ? [skillId] : this.orderedIds) {
+      const rec = this.records.get(id);
+      if (rec && !TERMINAL_SKILL_STATUSES.has(rec.status)) {
+        rec.status = "activated";
       }
     }
     this.emit();
@@ -528,17 +691,68 @@ export class SkillExecutionTracker {
     const now = Date.now();
     for (const id of skillId ? [skillId] : this.orderedIds) {
       const rec = this.records.get(id);
-      if (!rec || rec.status === "completed" || rec.status === "failed") continue;
+      if (!rec || TERMINAL_SKILL_STATUSES.has(rec.status)) continue;
       rec.status = "running";
       if (!rec.startTimestamp) rec.startTimestamp = now;
     }
     this.emit();
   }
 
+  public recordToolCall(toolName: string, skillId?: string): void {
+    const clean = (toolName || "").trim();
+    if (!clean) return;
+    for (const id of skillId ? [skillId] : this.orderedIds) {
+      const rec = this.records.get(id);
+      if (!rec) continue;
+      if (!rec.actualToolCalls) rec.actualToolCalls = [];
+      if (!rec.actualToolCalls.includes(clean)) rec.actualToolCalls.push(clean);
+    }
+    this.emit();
+  }
+
+  public recordVerifiedOutput(output: string, skillId?: string): void {
+    const clean = (output || "").trim();
+    if (!clean) return;
+    for (const id of skillId ? [skillId] : this.orderedIds) {
+      const rec = this.records.get(id);
+      if (!rec) continue;
+      if (!rec.verifiedOutputs) rec.verifiedOutputs = [];
+      if (!rec.verifiedOutputs.includes(clean)) rec.verifiedOutputs.push(clean);
+    }
+  }
+
+  public markSkipped(skillId: string, reason: string): void {
+    const rec = this.records.get(skillId);
+    if (!rec) return;
+    const now = Date.now();
+    rec.status = "skipped";
+    rec.partialReason = reason;
+    rec.endTimestamp = now;
+    rec.durationMs = Math.max(0, now - rec.startTimestamp);
+    this.emit();
+  }
+
+  public markBlocked(skillId: string, reason: string): void {
+    const rec = this.records.get(skillId);
+    if (!rec) return;
+    const now = Date.now();
+    rec.status = "blocked";
+    rec.error = reason;
+    rec.partialReason = reason;
+    rec.endTimestamp = now;
+    rec.durationMs = Math.max(0, now - rec.startTimestamp);
+    this.emit();
+  }
+
   public updateStatus(
     skillId: string,
     status: SkillExecutionStatus,
-    details?: { contributionSummary?: string; error?: string; toolCheckNote?: string }
+    details?: {
+      contributionSummary?: string;
+      error?: string;
+      toolCheckNote?: string;
+      partialReason?: string;
+    }
   ): void {
     const rec = this.records.get(skillId);
     if (!rec) return;
@@ -546,53 +760,36 @@ export class SkillExecutionTracker {
     if (details?.contributionSummary !== undefined) rec.contributionSummary = details.contributionSummary;
     if (details?.error !== undefined) rec.error = details.error;
     if (details?.toolCheckNote !== undefined) rec.toolCheckNote = details.toolCheckNote;
-    if (status === "completed" || status === "failed" || status === "partially_completed") {
+    if (details?.partialReason !== undefined) rec.partialReason = details.partialReason;
+    if (TERMINAL_SKILL_STATUSES.has(status)) {
       rec.endTimestamp = Date.now();
       rec.durationMs = Math.max(0, rec.endTimestamp - rec.startTimestamp);
     }
     this.emit();
   }
 
-  public finalizeAll(options?: {
-    succeeded: boolean;
-    errorMessage?: string;
-    webSourcesCount?: number;
-    hasGeneratedImages?: boolean;
-    hasAttachments?: boolean;
-  }): SkillExecutionRecord[] {
+  public finalizeAll(options?: SkillCompletionContext): SkillExecutionRecord[] {
+    const ctx: SkillCompletionContext = options || { succeeded: false };
     const now = Date.now();
+
     for (const id of this.orderedIds) {
       const rec = this.records.get(id);
-      if (!rec || rec.status === "completed" || rec.status === "failed" || rec.status === "partially_completed") {
+      if (!rec) continue;
+      if (TERMINAL_SKILL_STATUSES.has(rec.status)) {
         continue;
       }
+
+      const evaluation = evaluateSkillCompletion(rec, this.skillDefs.get(id), ctx);
+      rec.status = evaluation.status;
+      rec.contributionSummary = evaluation.contributionSummary;
+      rec.actualToolCalls = evaluation.actualToolCalls;
+      rec.verifiedOutputs = evaluation.verifiedOutputs;
+      if (evaluation.partialReason) rec.partialReason = evaluation.partialReason;
+      if (evaluation.error) rec.error = evaluation.error;
       rec.endTimestamp = now;
       rec.durationMs = Math.max(0, now - rec.startTimestamp);
-
-      if (!options?.succeeded) {
-        rec.status = "failed";
-        rec.error = options?.errorMessage || "Execution did not complete.";
-        continue;
-      }
-      if (rec.toolCheckNote) {
-        rec.status = "partially_completed";
-        rec.error = rec.toolCheckNote;
-        rec.contributionSummary = rec.contributionSummary || "Responded without live tool access.";
-        continue;
-      }
-      rec.status = "completed";
-      if (!rec.contributionSummary) {
-        if (id === "adi-astra-research" && typeof options?.webSourcesCount === "number" && options.webSourcesCount > 0) {
-          rec.contributionSummary = `Synthesized ${options.webSourcesCount} live web ${options.webSourcesCount === 1 ? "source" : "sources"}.`;
-        } else if (id === "adi-image-director" && options?.hasGeneratedImages) {
-          rec.contributionSummary = "Directed and generated image output.";
-        } else if (id === "adi-document-expert" && options?.hasAttachments) {
-          rec.contributionSummary = "Analyzed attached document structure.";
-        } else {
-          rec.contributionSummary = "Applied specialized instructions to response.";
-        }
-      }
     }
+
     this.emit();
     return this.getSnapshot();
   }

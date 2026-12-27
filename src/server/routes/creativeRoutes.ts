@@ -30,31 +30,35 @@ export function createCreativeRoutes(): Router {
 
   router.post("/api/media/upload", async (req, res) => {
     try {
-      const { fileData, fileName, mimeType } = req.body;
+      const { fileData, fileName, mimeType } = req.body || {};
       if (!fileData) {
         return res.status(400).json({ error: "Missing fileData in request" });
       }
       const caller = await resolveCallerIdentity(req, authAdmin);
-      const effectiveUid = caller.isAuthenticated && caller.userId ? caller.userId : "guest";
-      const mediaId = crypto.randomUUID();
+      if (!caller.isAuthenticated || caller.authType !== "firebase" || !caller.userId) {
+        return res.status(401).json({ error: "Sign in required to save uploaded media." });
+      }
       const ext = fileName && fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() : "bin";
       const blockedExtensions = ["exe", "dll", "bat", "cmd", "sh", "vbs", "msi", "scr", "jar"];
       if (ext && blockedExtensions.includes(ext)) {
         return res.status(400).json({ error: `File type .${ext} is blocked for security reasons.` });
       }
-      const savedFileName = `${mediaId}.${ext}`;
-      const storagePath = `users/${effectiveUid}/media/${savedFileName}`;
-      const downloadURL =
-        typeof fileData === "string" && fileData.startsWith("data:")
-          ? fileData
-          : `data:${mimeType || "application/octet-stream"};base64,${fileData}`;
+      const { savePersistentMedia } = await import("../multimodal/multimodalEngine.js");
+      const meta = savePersistentMedia(caller.userId, {
+        dataUrl: typeof fileData === "string" && fileData.startsWith("data:") ? fileData : undefined,
+        base64: typeof fileData === "string" && !fileData.startsWith("data:") ? fileData : undefined,
+        mimeType: mimeType || "application/octet-stream",
+        fileName: typeof fileName === "string" ? fileName : undefined,
+      });
 
       res.json({
         success: true,
-        downloadURL,
-        storagePath,
-        mediaId,
-        size: typeof fileData === "string" ? fileData.length : 0,
+        downloadURL: meta.url,
+        url: meta.url,
+        storagePath: `users/${caller.userId}/media/${meta.mediaId}`,
+        mediaId: meta.mediaId,
+        size: meta.sizeBytes,
+        media: meta,
       });
     } catch (err: any) {
       console.error("[Server] /api/media/upload error:", err);

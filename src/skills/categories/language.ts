@@ -15,6 +15,15 @@ export const LANGUAGE_SKILLS: SkillDefinition[] = [
     priority: 13,
     stage: "produce",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["audio_tts", "speech_recognition"],
+    completionPolicyId: "multilingual",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Translate a product announcement into Hindi and Tamil",
+      "Rewrite formal English copy in natural Marathi",
+      "Explain a phrase in code-mixed Hinglish",
+    ],
     keywords: [
       "translate", "translation", "transliterate", "multilingual", "language", "hinglish",
       "assamese", "bengali", "bangla", "bodo", "dogri", "gujarati", "hindi", "kannada",
@@ -55,6 +64,15 @@ Expert translator and native-quality communicator fluent across all 22 official 
     priority: 17,
     stage: "produce",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: [],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Draft a concise executive email",
+      "Write a persuasive product launch speech",
+      "Polish a resume summary for clarity",
+    ],
     keywords: [
       "write", "draft", "essay", "email", "letter", "cover letter", "resume", "speech",
       "article", "blog", "story", "caption", "tagline", "copywriting", "rewrite",
@@ -91,6 +109,15 @@ Versatile editor and writer crafting clear, natural, audience-ready prose.
     priority: 19,
     stage: "analyze",
     toolPermissions: ["file_read"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read"],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Summarize meeting notes into action items",
+      "Create a TL;DR of a long article",
+      "Extract key numbers and decisions from text",
+    ],
     keywords: [
       "summarize", "summary", "tl;dr", "tldr", "key takeaways", "key points", "bullet points",
       "condense", "digest", "meeting notes", "action items", "recap", "brief", "executive summary",
@@ -128,6 +155,15 @@ Precision editor distilling long content into faithful, high-signal summaries.
     priority: 22,
     stage: "review",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: [],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Teach recursion to a complete beginner",
+      "Quiz me on CBSE Class 12 physics",
+      "Walk through dynamic programming with examples",
+    ],
     keywords: [
       "teach", "tutor", "learn", "study", "explain like", "eli5", "beginner", "quiz",
       "flashcards", "practice questions", "homework", "exam", "cbse", "icse", "jee",

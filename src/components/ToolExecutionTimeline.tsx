@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
+  AlertTriangle,
   Ban,
   Box,
   Brain,
   Calculator,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   CloudUpload,
@@ -16,6 +18,7 @@ import {
   FileText,
   Globe,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Minus,
   Music,
@@ -23,6 +26,7 @@ import {
   Plug,
   Search,
   ShieldAlert,
+  SkipForward,
   Sparkles,
   Terminal,
   Video,
@@ -30,6 +34,9 @@ import {
   XCircle,
 } from "lucide-react";
 import type { AgentEvent, AgentEventType } from "../types";
+import type { SkillExecutionRecord, SkillExecutionStatus } from "../types/skills";
+import { loadSkillPreferences } from "../services/skillStorage";
+import { SkillIcon } from "./skillIcons";
 import {
   getAdiAstraModelByPublicId,
   resolveAdiAstraPublicByProviderModel,
@@ -37,8 +44,178 @@ import {
 
 interface ToolExecutionTimelineProps {
   events?: AgentEvent[];
+  skills?: SkillExecutionRecord[];
+  userId?: string | null;
   isGenerating?: boolean;
   isDarkMode?: boolean;
+}
+
+const ACTIVE_SKILL_STATUSES = new Set<SkillExecutionStatus>([
+  "detected",
+  "selected",
+  "loading",
+  "activated",
+  "running",
+]);
+
+const USED_SKILL_STATUSES = new Set<SkillExecutionStatus>([
+  "completed",
+  "applied",
+  "partially_completed",
+]);
+
+interface SkillSummary {
+  label: string;
+  tone: "active" | "completed" | "partial" | "failed" | "cancelled";
+  isActive: boolean;
+  activeCount: number;
+  usedCount: number;
+  failedCount: number;
+  blockedCount: number;
+  cancelledCount: number;
+}
+
+function buildSkillSummary(skills: SkillExecutionRecord[], isGenerating: boolean): SkillSummary | null {
+  if (!skills || skills.length === 0) return null;
+  const activeCount = skills.filter((s) => ACTIVE_SKILL_STATUSES.has(s.status)).length;
+  const usedCount = skills.filter((s) => USED_SKILL_STATUSES.has(s.status)).length;
+  const partialCount = skills.filter((s) => s.status === "partially_completed").length;
+  const failedCount = skills.filter((s) => s.status === "failed").length;
+  const blockedCount = skills.filter((s) => s.status === "blocked").length;
+  const cancelledCount = skills.filter((s) => s.status === "cancelled").length;
+  const isActive = isGenerating && activeCount > 0;
+
+  if (isActive) {
+    return {
+      label: "Using Skills",
+      tone: "active",
+      isActive: true,
+      activeCount,
+      usedCount,
+      failedCount,
+      blockedCount,
+      cancelledCount,
+    };
+  }
+  if (usedCount > 0) {
+    const base = usedCount === 1 ? "Used 1 skill" : `Used ${usedCount} skills`;
+    const extras: string[] = [];
+    if (failedCount > 0) extras.push(`${failedCount} failed`);
+    if (blockedCount > 0) extras.push(`${blockedCount} blocked`);
+    return {
+      label: extras.length > 0 ? `${base} · ${extras.join(" · ")}` : base,
+      tone: failedCount > 0 || partialCount > 0 || blockedCount > 0 ? "partial" : "completed",
+      isActive: false,
+      activeCount,
+      usedCount,
+      failedCount,
+      blockedCount,
+      cancelledCount,
+    };
+  }
+  if (cancelledCount > 0) {
+    return {
+      label: cancelledCount === 1 ? "1 skill cancelled" : `${cancelledCount} skills cancelled`,
+      tone: "cancelled",
+      isActive: false,
+      activeCount,
+      usedCount,
+      failedCount,
+      blockedCount,
+      cancelledCount,
+    };
+  }
+  if (blockedCount > 0) {
+    return {
+      label: blockedCount === 1 ? "1 skill blocked" : `${blockedCount} skills blocked`,
+      tone: "partial",
+      isActive: false,
+      activeCount,
+      usedCount,
+      failedCount,
+      blockedCount,
+      cancelledCount,
+    };
+  }
+  if (failedCount > 0) {
+    return {
+      label: failedCount === 1 ? "1 skill failed" : `${failedCount} skills failed`,
+      tone: "failed",
+      isActive: false,
+      activeCount,
+      usedCount,
+      failedCount,
+      blockedCount,
+      cancelledCount,
+    };
+  }
+  return null;
+}
+
+function getSkillStatusMeta(status: SkillExecutionStatus, isDarkMode: boolean) {
+  switch (status) {
+    case "completed":
+      return {
+        label: "Completed",
+        icon: <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />,
+        className: isDarkMode ? "text-emerald-300" : "text-emerald-700",
+      };
+    case "applied":
+      return {
+        label: "Applied",
+        icon: <Check className="w-3.5 h-3.5 text-blue-500 shrink-0" />,
+        className: isDarkMode ? "text-blue-300" : "text-blue-700",
+      };
+    case "activated":
+      return {
+        label: "Activated",
+        icon: <Layers className="w-3.5 h-3.5 text-cyan-500 shrink-0" />,
+        className: isDarkMode ? "text-cyan-300" : "text-cyan-700",
+      };
+    case "partially_completed":
+      return {
+        label: "Partially completed",
+        icon: <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />,
+        className: isDarkMode ? "text-amber-300" : "text-amber-700",
+      };
+    case "blocked":
+      return {
+        label: "Blocked",
+        icon: <AlertTriangle className="w-3.5 h-3.5 text-orange-500 shrink-0" />,
+        className: isDarkMode ? "text-orange-300" : "text-orange-700",
+      };
+    case "cancelled":
+      return {
+        label: "Cancelled",
+        icon: <Ban className="w-3.5 h-3.5 text-slate-400 shrink-0" />,
+        className: isDarkMode ? "text-slate-300" : "text-slate-600",
+      };
+    case "skipped":
+      return {
+        label: "Skipped",
+        icon: <SkipForward className="w-3.5 h-3.5 text-slate-400 shrink-0" />,
+        className: isDarkMode ? "text-slate-400" : "text-slate-500",
+      };
+    case "failed":
+      return {
+        label: "Failed",
+        icon: <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />,
+        className: isDarkMode ? "text-rose-300" : "text-rose-700",
+      };
+    default:
+      return {
+        label:
+          status === "loading"
+            ? "Loading"
+            : status === "selected"
+            ? "Selected"
+            : status === "detected"
+            ? "Detected"
+            : "Running",
+        icon: <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500 shrink-0" />,
+        className: isDarkMode ? "text-blue-300" : "text-blue-700",
+      };
+  }
 }
 
 type ToolKind =
@@ -1182,6 +1359,8 @@ function ExpandedDetailsBlock({
 
 export const ToolExecutionTimeline: React.FC<ToolExecutionTimelineProps> = ({
   events = [],
+  skills = [],
+  userId,
   isGenerating = false,
   isDarkMode = false,
 }) => {
@@ -1189,12 +1368,53 @@ export const ToolExecutionTimeline: React.FC<ToolExecutionTimelineProps> = ({
   const [expanded, setExpanded] = useState(false);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({});
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [showSkillsPref, setShowSkillsPref] = useState(() =>
+    loadSkillPreferences(userId).showActivityIndicator
+  );
   const prevGeneratingRef = useRef(isGenerating);
+
+  // Respect user's showActivityIndicator preference for skills inside live actions
+  useEffect(() => {
+    let active = true;
+    const syncPref = async (explicitUid?: string | null) => {
+      let resolvedUid = explicitUid ?? userId ?? null;
+      if (!resolvedUid) {
+        try {
+          const { auth } = await import("../services/firebase");
+          resolvedUid = auth?.currentUser?.uid || null;
+        } catch {
+          resolvedUid = null;
+        }
+      }
+      if (active) {
+        setShowSkillsPref(loadSkillPreferences(resolvedUid).showActivityIndicator);
+      }
+    };
+    void syncPref();
+    const handleSkillsChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail || detail.type === "preferences") {
+        void syncPref(detail?.userId);
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("adi-skills-changed", handleSkillsChanged);
+      return () => {
+        active = false;
+        window.removeEventListener("adi-skills-changed", handleSkillsChanged);
+      };
+    }
+    return () => {
+      active = false;
+    };
+  }, [userId]);
 
   // Always collapse once generation finishes
   useEffect(() => {
     if (prevGeneratingRef.current && !isGenerating) {
       setExpanded(false);
+      setSkillsOpen(false);
     }
     prevGeneratingRef.current = isGenerating;
   }, [isGenerating]);
@@ -1249,16 +1469,50 @@ export const ToolExecutionTimeline: React.FC<ToolExecutionTimelineProps> = ({
     return out;
   }, [steps]);
 
+  const visibleSkills = useMemo<SkillExecutionRecord[]>(() => {
+    if (!showSkillsPref || !skills || skills.length === 0) return [];
+    return skills;
+  }, [showSkillsPref, skills]);
+
+  const skillSummary = useMemo(
+    () => buildSkillSummary(visibleSkills, isGenerating),
+    [visibleSkills, isGenerating]
+  );
+
   const headerState = useMemo(() => {
-    if (steps.length === 0) return null;
-    const hasRunning = isGenerating && steps.some((s) => s.status === "running");
-    const hasFailed = steps.some((s) => s.status === "failed");
+    if (steps.length === 0 && !skillSummary) return null;
+    const hasRunning =
+      isGenerating &&
+      (steps.some((s) => s.status === "running") || Boolean(skillSummary?.isActive));
+    const hasFailed =
+      steps.some((s) => s.status === "failed") || skillSummary?.tone === "failed";
     const hasApproval = steps.some((s) => s.status === "requires_approval");
-    const hasCancelled = steps.every((s) => s.status === "cancelled");
-    const allNoResult = steps.every((s) => s.status === "no_result");
-    const summaryText = buildCollapsedSummary(steps, isGenerating);
+    const hasCancelled =
+      steps.length > 0
+        ? steps.every((s) => s.status === "cancelled") && !skillSummary
+        : skillSummary?.tone === "cancelled";
+    const allNoResult =
+      steps.length > 0 && steps.every((s) => s.status === "no_result") && !skillSummary;
+
+    let summaryText = "";
+    if (skillSummary?.isActive) {
+      const runningTool = isGenerating
+        ? [...steps].reverse().find((s) => s.status === "running")
+        : undefined;
+      summaryText = runningTool
+        ? `Using Skills · ${runningTool.label}`
+        : "Using Skills";
+    } else if (steps.length > 0 && skillSummary) {
+      const stepSummary = buildCollapsedSummary(steps, isGenerating);
+      summaryText = `${stepSummary} · ${skillSummary.label}`;
+    } else if (skillSummary) {
+      summaryText = skillSummary.label;
+    } else {
+      summaryText = buildCollapsedSummary(steps, isGenerating);
+    }
+
     return { hasRunning, hasFailed, hasApproval, hasCancelled, allNoResult, summaryText };
-  }, [steps, isGenerating]);
+  }, [steps, skillSummary, isGenerating]);
 
   if (!headerState) {
     return null;
@@ -1337,10 +1591,145 @@ export const ToolExecutionTimeline: React.FC<ToolExecutionTimelineProps> = ({
     );
   };
 
+  const renderSkillRow = () => {
+    if (!skillSummary || visibleSkills.length === 0) return null;
+    const totalSkillDur = visibleSkills.reduce((acc, s) => acc + (s.durationMs || 0), 0);
+    const durText = totalSkillDur > 0 ? formatDurationMs(totalSkillDur) : "";
+
+    return (
+      <div className="min-w-0 max-w-full" data-testid="skill-activity-indicator">
+        <button
+          type="button"
+          onClick={() => setSkillsOpen((prev) => !prev)}
+          aria-expanded={skillsOpen}
+          className={`w-full min-h-[32px] px-2 py-1 rounded-md flex items-center gap-2 text-left text-[13px] cursor-pointer transition-colors ${hoverSurface} min-w-0 max-w-full`}
+        >
+          {skillSummary.isActive ? (
+            <Loader2
+              className={`w-3.5 h-3.5 shrink-0 motion-safe:animate-spin ${
+                isDarkMode ? "text-blue-400" : "text-blue-600"
+              }`}
+            />
+          ) : skillSummary.tone === "failed" ? (
+            <XCircle className="w-3.5 h-3.5 shrink-0 text-rose-500" />
+          ) : skillSummary.tone === "partial" ? (
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+          ) : skillSummary.tone === "cancelled" ? (
+            <Ban className={`w-3.5 h-3.5 shrink-0 ${mutedText}`} />
+          ) : (
+            <Layers
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isDarkMode ? "text-blue-400" : "text-blue-600"
+              }`}
+            />
+          )}
+
+          <span
+            className={`shrink-0 truncate max-w-[70%] ${
+              skillSummary.tone === "failed"
+                ? "text-rose-500 font-medium"
+                : skillSummary.tone === "partial"
+                ? isDarkMode
+                  ? "text-amber-300"
+                  : "text-amber-700"
+                : skillSummary.tone === "cancelled"
+                ? mutedText
+                : primaryText
+            }`}
+          >
+            {skillSummary.label}
+          </span>
+
+          <span className={`min-w-0 flex-1 truncate text-xs ${mutedText}`}>
+            {!skillSummary.isActive
+              ? visibleSkills.map((s) => s.skillName).join(", ")
+              : ""}
+          </span>
+
+          {durText && (
+            <span className={`shrink-0 text-xs font-mono tabular-nums ${mutedText}`}>{durText}</span>
+          )}
+
+          {skillsOpen ? (
+            <ChevronDown className={`w-3.5 h-3.5 shrink-0 ${mutedText}`} />
+          ) : (
+            <ChevronRight className={`w-3.5 h-3.5 shrink-0 ${mutedText}`} />
+          )}
+        </button>
+
+        {skillsOpen && (
+          <div className={`ml-3 pl-2.5 mt-0.5 mb-1 border-l ${railColor} space-y-1.5 min-w-0 max-w-full`}>
+            {visibleSkills.map((record) => {
+              const meta = getSkillStatusMeta(record.status, isDarkMode);
+              const duration = formatDurationMs(record.durationMs);
+              return (
+                <div
+                  key={record.executionId}
+                  className={`rounded-md border px-2.5 py-2 text-xs space-y-1 ${
+                    isDarkMode
+                      ? "border-white/10 bg-white/[0.03] text-slate-200"
+                      : "border-slate-200 bg-slate-50/80 text-slate-800"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <SkillIcon icon={record.skillIcon} className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                      <span className="font-semibold truncate">{record.skillName}</span>
+                      {(record.manual || record.source !== "builtin") && (
+                        <span className={`text-[11px] shrink-0 ${mutedText}`}>
+                          · {record.manual ? "Pinned" : record.source === "imported" ? "Imported" : "Custom"}
+                        </span>
+                      )}
+                    </div>
+                    <div className={`flex items-center gap-1.5 shrink-0 ${meta.className}`}>
+                      {duration && (
+                        <span className={`text-[11px] font-mono tabular-nums ${mutedText}`}>
+                          {duration}
+                        </span>
+                      )}
+                      {meta.icon}
+                      <span className="text-[11px] font-medium">{meta.label}</span>
+                    </div>
+                  </div>
+                  {record.actualToolCalls && record.actualToolCalls.length > 0 && (
+                    <div className={`text-[11px] font-mono ${mutedText}`}>
+                      Tools: {record.actualToolCalls.join(", ")}
+                    </div>
+                  )}
+                  {record.contributionSummary && (
+                    <p className={`text-[11px] leading-snug ${mutedText}`}>
+                      {record.contributionSummary}
+                    </p>
+                  )}
+                  {record.partialReason && record.partialReason !== record.error && (
+                    <p className={isDarkMode ? "text-[11px] text-amber-300" : "text-[11px] text-amber-700"}>
+                      {record.partialReason}
+                    </p>
+                  )}
+                  {record.toolCheckNote && record.status !== "completed" && !record.partialReason && (
+                    <p className={isDarkMode ? "text-[11px] text-amber-300" : "text-[11px] text-amber-700"}>
+                      {record.toolCheckNote}
+                    </p>
+                  )}
+                  {record.error && (
+                    <p className={isDarkMode ? "text-[11px] text-rose-300" : "text-[11px] text-rose-700"}>
+                      {record.error}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const renderGroupContent = () => (
     <div
       className={`mt-1 ml-4 pl-3 border-l ${railColor} space-y-0.5 min-w-0 max-w-full overflow-hidden`}
     >
+      {renderSkillRow()}
       {groups.map((group) => {
         if (!group.isMerged) {
           return renderSingleStep(group.steps[0], group.id);

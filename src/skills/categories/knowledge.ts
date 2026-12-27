@@ -16,6 +16,15 @@ export const KNOWLEDGE_SKILLS: SkillDefinition[] = [
     stage: "gather",
     toolPermissions: ["web_search"],
     requiresAnyTool: ["web_search"],
+    requiredCapabilities: ["web_search"],
+    optionalCapabilities: ["document_generation"],
+    completionPolicyId: "research",
+    executionKind: "tool_workflow",
+    exampleTasks: [
+      "Research the latest stable React release with sources",
+      "Compare two cloud databases with citations",
+      "Fact-check a recent technology announcement",
+    ],
     keywords: [
       "research", "fact check", "fact-check", "verify", "citation", "citations", "sources",
       "latest", "current", "recent", "news", "today", "2025", "2026", "compare", "comparison",
@@ -56,6 +65,15 @@ Careful research analyst focused on verifiable facts, balanced comparisons, and 
     priority: 20,
     stage: "analyze",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: [],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Evaluate architectural trade-offs systematically",
+      "Find the root cause of a logic dilemma",
+      "Build a weighted decision matrix for two options",
+    ],
     keywords: [
       "logic", "logical", "reasoning", "deduce", "analyze", "trade-off", "tradeoff",
       "dilemma", "puzzle", "riddle", "paradox", "prove", "proof", "fallacy", "premise",
@@ -95,6 +113,15 @@ Analytical thinker breaking complex problems into verifiable, structured reasoni
     priority: 15,
     stage: "analyze",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["code_execution"],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Solve a quadratic equation step by step",
+      "Compute eigenvalues of a 3×3 matrix",
+      "Explain a probability Bayes theorem problem",
+    ],
     keywords: [
       "math", "equation", "solve", "algebra", "quadratic", "calculus", "derivative",
       "integral", "matrix", "determinant", "eigenvalue", "probability", "permutation",
@@ -135,6 +162,15 @@ Patient, rigorous mathematician producing exact, verified step-by-step solutions
     priority: 40,
     stage: "produce",
     toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["web_search"],
+    completionPolicyId: "instruction",
+    executionKind: "instruction",
+    exampleTasks: [
+      "Explain how neural networks learn intuitively",
+      "Compare mitosis and meiosis clearly",
+      "Give an overview of Indian constitutional history",
+    ],
     keywords: [
       "what is", "how does", "why does", "explain", "overview", "history of", "science",
       "biology", "chemistry", "physics", "geography", "economics", "concept", "definition",

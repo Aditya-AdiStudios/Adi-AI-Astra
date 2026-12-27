@@ -21,9 +21,11 @@ import {
   Download,
   BarChart2,
   Code2,
-  Sparkles,
+  ArrowLeft,
+  Cpu,
+  ShieldCheck,
 } from "lucide-react";
-import { apiFetch } from "../config/api";
+import { apiFetch, resolveApiUrl } from "../config/api";
 import { auth, ensureFirebaseAuth } from "../services/firebase";
 import { ToolExecutionTimeline } from "./ToolExecutionTimeline";
 import type { AgentEvent } from "../types";
@@ -92,6 +94,15 @@ export const AgentsAndToolsModal: React.FC<AgentsAndToolsModalProps> = ({
   useEffect(() => {
     if (isOpen && initialTab) setActiveTab(initialTab);
   }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
 
   const showNotice = useCallback((text: string, tone: "ok" | "err" = "ok") => {
     setToast({ text, tone });
@@ -709,15 +720,21 @@ export const AgentsAndToolsModal: React.FC<AgentsAndToolsModalProps> = ({
   const loadMultimodal = useCallback(async () => {
     setLoadingMm(true);
     try {
-      const headers = await resolveAuthHeaders();
-      const [capRes, medRes] = await Promise.all([
-        apiFetch("/api/multimodal/capabilities", { headers }),
-        apiFetch("/api/media", { headers }),
-      ]);
+      const capRes = await apiFetch("/api/multimodal/capabilities");
       if (capRes.ok) setCapabilities(await capRes.json());
-      if (medRes.ok) {
-        const medJson = await medRes.json();
-        if (Array.isArray(medJson.items)) setMediaVault(medJson.items);
+
+      const fbUser = auth.currentUser;
+      if (fbUser && !fbUser.isAnonymous) {
+        const token = await fbUser.getIdToken();
+        const medRes = await apiFetch("/api/media", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (medRes.ok) {
+          const medJson = await medRes.json();
+          if (Array.isArray(medJson.items)) setMediaVault(medJson.items);
+        }
+      } else {
+        setMediaVault([]);
       }
     } catch {} finally {
       setLoadingMm(false);
@@ -770,96 +787,263 @@ export const AgentsAndToolsModal: React.FC<AgentsAndToolsModalProps> = ({
 
   if (!isOpen) return null;
 
-  const surfaceBg = isDarkMode ? "bg-[#090d1a] text-slate-100 border-slate-800" : "bg-white text-slate-900 border-slate-200";
-  const cardBg = isDarkMode ? "bg-[#0f162b] border-slate-800" : "bg-slate-50 border-slate-200";
-  const inputCls = isDarkMode
-    ? "bg-[#070b16] border-slate-700 text-slate-100 placeholder-slate-500"
-    : "bg-white border-slate-300 text-slate-900 placeholder-slate-400";
-  const muted = isDarkMode ? "text-slate-400" : "text-slate-600";
+  const isSignedInUser = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
 
-  const tabs: Array<{ id: HubTab; label: string; icon: React.ReactNode }> = [
-    { id: "agents", label: "AMAI Agents", icon: <Bot className="w-4 h-4" /> },
-    { id: "automation", label: "Automation", icon: <Clock className="w-4 h-4" /> },
-    { id: "files", label: "File & Data Lab", icon: <FileSpreadsheet className="w-4 h-4" /> },
-    { id: "memory", label: "Memory", icon: <Brain className="w-4 h-4" /> },
-    { id: "developer", label: "Developer Tools", icon: <Wrench className="w-4 h-4" /> },
-    { id: "multimodal", label: "Multimodal Vault", icon: <Film className="w-4 h-4" /> },
+  const surfaceBg = isDarkMode
+    ? "bg-[#070a12] text-slate-100"
+    : "bg-[#f8fafc] text-slate-900";
+  const railBg = isDarkMode
+    ? "bg-[#0b101d] border-white/[0.08]"
+    : "bg-white border-slate-200/90";
+  const cardBg = isDarkMode
+    ? "bg-[#0d1323] border-white/[0.08]"
+    : "bg-white border-slate-200/90";
+  const inputCls = isDarkMode
+    ? "bg-[#070a12] border-white/[0.12] text-slate-100 placeholder-slate-500 focus:border-blue-500"
+    : "bg-slate-50/70 border-slate-300 text-slate-900 placeholder-slate-400 focus:border-blue-600 focus:bg-white";
+  const muted = isDarkMode ? "text-slate-400" : "text-slate-600";
+  const divider = isDarkMode ? "border-white/[0.08]" : "border-slate-200/90";
+
+  const tabs: Array<{
+    id: HubTab;
+    label: string;
+    subtitle: string;
+    icon: React.ReactNode;
+    count?: number;
+  }> = [
+    {
+      id: "agents",
+      label: "AMAI Agents",
+      subtitle: "Multi-agent supervisor runs",
+      icon: <Bot className="w-4 h-4 shrink-0" />,
+      count: agents.length || undefined,
+    },
+    {
+      id: "automation",
+      label: "Automation",
+      subtitle: "Scheduled & event workflows",
+      icon: <Clock className="w-4 h-4 shrink-0" />,
+      count: workflows.length || undefined,
+    },
+    {
+      id: "files",
+      label: "File & Data Lab",
+      subtitle: "Datasets, docs & Python",
+      icon: <FileSpreadsheet className="w-4 h-4 shrink-0" />,
+      count: userFiles.length || undefined,
+    },
+    {
+      id: "memory",
+      label: "Memory",
+      subtitle: "Approved user preferences",
+      icon: <Brain className="w-4 h-4 shrink-0" />,
+      count: memories.length || undefined,
+    },
+    {
+      id: "developer",
+      label: "Developer Tools",
+      subtitle: "Custom HTTP tool plugins",
+      icon: <Wrench className="w-4 h-4 shrink-0" />,
+      count: customTools.length || undefined,
+    },
+    {
+      id: "multimodal",
+      label: "Multimodal Vault",
+      subtitle: "Vision, capabilities & media",
+      icon: <Film className="w-4 h-4 shrink-0" />,
+      count: mediaVault.length || undefined,
+    },
   ];
+
+  const activeTabMeta = tabs.find((t) => t.id === activeTab) || tabs[0];
+
+  const refreshActiveTab = () => {
+    if (activeTab === "agents") loadAgents();
+    if (activeTab === "automation") loadWorkflows();
+    if (activeTab === "files") loadFiles();
+    if (activeTab === "memory") loadMemories();
+    if (activeTab === "developer") loadCustomTools();
+    if (activeTab === "multimodal") loadMultimodal();
+  };
 
   return (
     <div
-      className="fixed inset-0 z-[130] bg-black/65 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
-      onClick={onClose}
+      className={`fixed inset-0 z-[130] w-full h-[100dvh] flex flex-col overflow-hidden ${surfaceBg}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Agents & Tools Workspace"
     >
-      <div
-        className={`w-full max-w-6xl h-[92dvh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden ${surfaceBg}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header with Adi AI signature gradient accent line */}
-        <div
-          className="h-1 w-full shrink-0"
-          style={{ backgroundImage: "linear-gradient(90deg, #1e3a8a, #3b82f6, #ec4899, #fde047)" }}
-        />
-        <div className="px-4 sm:px-6 py-3.5 border-b border-slate-500/20 flex items-center justify-between gap-3 shrink-0">
-          <div className="min-w-0">
-            <h2 className="text-base sm:text-lg font-bold tracking-tight flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-blue-500 shrink-0" />
-              <span>Adi Multi-Agent &amp; Intelligence Hub</span>
-            </h2>
-            <p className={`text-xs truncate ${muted}`}>
-              Orchestrate specialist agents, scheduled workflows, file/data pipelines, memory, custom tools &amp; persistent media
-            </p>
-          </div>
+      {/* Top Workspace Header */}
+      <header className={`h-14 px-4 sm:px-6 border-b ${divider} ${railBg} flex items-center justify-between gap-4 shrink-0`}>
+        <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close Agents & Tools Hub"
-            className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center hover:bg-slate-500/15 transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Navigation Tabs */}
-        <div className="px-4 sm:px-6 py-2 border-b border-slate-500/15 flex items-center gap-1.5 overflow-x-auto shrink-0">
-          {tabs.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`min-h-[44px] sm:min-h-[36px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-colors cursor-pointer ${
-                  active
-                    ? "bg-blue-600 text-white shadow-sm"
-                    : isDarkMode
-                    ? "text-slate-300 hover:bg-slate-800/70"
-                    : "text-slate-700 hover:bg-slate-100"
-                }`}
-              >
-                {tab.icon}
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Toast */}
-        {toast && (
-          <div
-            className={`mx-4 sm:mx-6 mt-3 px-3.5 py-2 rounded-xl border text-xs font-medium flex items-center gap-2 shrink-0 ${
-              toast.tone === "err"
-                ? "border-rose-500/40 bg-rose-500/10 text-rose-400"
-                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
+            aria-label="Back to chat"
+            className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+              isDarkMode ? "hover:bg-white/[0.08] text-slate-300" : "hover:bg-slate-100 text-slate-700"
             }`}
           >
-            {toast.tone === "err" ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
-            <span>{toast.text}</span>
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-blue-600 via-indigo-600 to-cyan-500 flex items-center justify-center text-white shrink-0">
+            <Cpu className="w-4 h-4" />
           </div>
-        )}
+          <div className="flex items-center gap-2 min-w-0 text-sm">
+            <span className="font-semibold tracking-tight whitespace-nowrap">Agents &amp; Tools</span>
+            <span className={`hidden sm:inline ${muted}`} aria-hidden="true">/</span>
+            <span className={`hidden sm:inline truncate ${muted}`}>{activeTabMeta.label}</span>
+          </div>
+        </div>
 
-        {/* Content Scroll Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 custom-scrollbar">
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={refreshActiveTab}
+            className={`h-9 px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${divider} ${
+              isDarkMode ? "hover:bg-white/[0.06] text-slate-300" : "hover:bg-slate-100 text-slate-700"
+            }`}
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Agents & Tools"
+            className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+              isDarkMode ? "bg-white/[0.08] hover:bg-white/[0.14] text-slate-100" : "bg-slate-900 hover:bg-slate-800 text-white"
+            }`}
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>Close</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile Horizontal Tab Rail */}
+      <nav
+        aria-label="Workspace sections"
+        className={`lg:hidden px-3 py-2 border-b ${divider} ${railBg} flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0`}
+      >
+        {tabs.map((tab) => {
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                active
+                  ? "bg-blue-600 text-white"
+                  : isDarkMode
+                  ? "text-slate-300 hover:bg-white/[0.06]"
+                  : "text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              {tab.icon}
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Main Split Workspace */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Desktop Left Navigation Rail */}
+        <aside className={`hidden lg:flex w-64 xl:w-72 border-r ${divider} ${railBg} flex-col justify-between p-3 shrink-0 overflow-y-auto`}>
+          <nav aria-label="Workspace navigation" className="space-y-1">
+            {tabs.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`w-full px-3 py-2.5 rounded-xl text-left flex items-start gap-3 transition-colors cursor-pointer ${
+                    active
+                      ? isDarkMode
+                        ? "bg-blue-600/15 text-blue-300"
+                        : "bg-blue-50 text-blue-700"
+                      : isDarkMode
+                      ? "text-slate-300 hover:bg-white/[0.05]"
+                      : "text-slate-700 hover:bg-slate-100/80"
+                  }`}
+                >
+                  <span
+                    className={`mt-0.5 ${
+                      active
+                        ? isDarkMode
+                          ? "text-blue-400"
+                          : "text-blue-600"
+                        : muted
+                    }`}
+                  >
+                    {tab.icon}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[13px] font-semibold truncate">{tab.label}</span>
+                      {typeof tab.count === "number" && (
+                        <span className={`text-[11px] font-mono tabular-nums ${active ? "opacity-90" : muted}`}>
+                          {tab.count}
+                        </span>
+                      )}
+                    </div>
+                    <p className={`text-[11px] truncate mt-0.5 ${active ? "opacity-80" : muted}`}>
+                      {tab.subtitle}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className={`mt-6 pt-4 border-t ${divider} px-2 space-y-1.5 text-[11px] ${muted}`}>
+            <div className="flex items-center gap-1.5 font-medium">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-emerald-500" />
+              <span>{isSignedInUser ? "Signed-in workspace active" : "Guest preview mode"}</span>
+            </div>
+            <p className="leading-relaxed">
+              {isSignedInUser
+                ? "Your workflows, files, memories, and saved media persist securely to your account."
+                : "Sign in to save uploaded files, generated media, and personal memories across reloads."}
+            </p>
+          </div>
+        </aside>
+
+        {/* Scrollable Content Viewport */}
+        <main className="flex-1 min-w-0 overflow-y-auto custom-scrollbar">
+          <div className="max-w-6xl mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+            {/* Section Title Header */}
+            <div className={`pb-4 border-b ${divider} flex flex-col sm:flex-row sm:items-end justify-between gap-2`}>
+              <div>
+                <h1 className="text-xl sm:text-2xl font-semibold tracking-tight">{activeTabMeta.label}</h1>
+                <p className={`text-sm mt-1 ${muted}`}>{activeTabMeta.subtitle}</p>
+              </div>
+              <div className={`text-xs font-mono tabular-nums ${muted}`}>
+                {activeTab === "agents" && `${agents.length} registered agents`}
+                {activeTab === "automation" && `${workflows.length} workflows`}
+                {activeTab === "files" && `${userFiles.length} workspace files`}
+                {activeTab === "memory" && `${memories.length} memories`}
+                {activeTab === "developer" && `${customTools.length} custom tools`}
+                {activeTab === "multimodal" && `${mediaVault.length} saved items`}
+              </div>
+            </div>
+
+            {/* Toast */}
+            {toast && (
+              <div
+                className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium flex items-center gap-2 ${
+                  toast.tone === "err"
+                    ? "border-rose-500/40 bg-rose-500/10 text-rose-500 dark:text-rose-300"
+                    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                }`}
+              >
+                {toast.tone === "err" ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                <span>{toast.text}</span>
+              </div>
+            )}
           {/* TAB 1: AMAI AGENTS */}
           {activeTab === "agents" && (
             <div className="space-y-5">
@@ -1359,10 +1543,13 @@ export const AgentsAndToolsModal: React.FC<AgentsAndToolsModalProps> = ({
                     </table>
                   </div>
                   {dataAnalysisResult.charts?.[0]?.svgMarkup && (
-                    <div
-                      className="rounded-xl overflow-hidden border border-slate-500/20 bg-[#0b1020] p-2"
-                      dangerouslySetInnerHTML={{ __html: dataAnalysisResult.charts[0].svgMarkup }}
-                    />
+                    <div className="rounded-xl overflow-hidden border border-slate-500/20 bg-[#0b1020] p-2">
+                      <img
+                        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(String(dataAnalysisResult.charts[0].svgMarkup))}`}
+                        alt="Generated data chart"
+                        className="w-full h-auto rounded-lg"
+                      />
+                    </div>
                   )}
                 </div>
               )}
@@ -1632,32 +1819,47 @@ export const AgentsAndToolsModal: React.FC<AgentsAndToolsModalProps> = ({
           {/* TAB 6: MULTIMODAL CAPABILITIES & VAULT */}
           {activeTab === "multimodal" && (
             <div className="space-y-5">
+              {!isSignedInUser && (
+                <div className={`rounded-xl border p-4 text-xs flex items-center gap-2.5 ${
+                  isDarkMode ? "border-amber-500/30 bg-amber-500/10 text-amber-200" : "border-amber-300 bg-amber-50 text-amber-900"
+                }`}>
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>Sign in to save and access generated or uploaded images, videos, audio, and files in your vault.</span>
+                </div>
+              )}
+
               {capabilities && (
-                <div className={`rounded-2xl border p-4 space-y-2 ${cardBg}`}>
+                <div className={`rounded-2xl border p-4 space-y-3 ${cardBg}`}>
                   <div className="text-sm font-semibold">Live Provider Capability Matrix</div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                     <div>
-                      <div className={muted}>Image</div>
-                      <div className="font-semibold">
-                        {capabilities.image?.supported ? "Available" : "Unavailable"}
+                      <div className={muted}>Image Generation</div>
+                      <div className="font-semibold mt-0.5">
+                        {capabilities.image?.textToImage || capabilities.image?.supported ? "Available" : "Unavailable"}
                       </div>
                     </div>
                     <div>
                       <div className={muted}>Video Understanding</div>
-                      <div className="font-semibold">
-                        {capabilities.video?.frameExtraction ? "FFmpeg + Vision Ready" : "Summary Only"}
+                      <div className="font-semibold mt-0.5">
+                        {capabilities.video?.videoFrameExtraction || capabilities.video?.frameExtraction
+                          ? "FFmpeg + Vision Ready"
+                          : "Summary Only"}
                       </div>
                     </div>
                     <div>
                       <div className={muted}>Audio / Speech</div>
-                      <div className="font-semibold">
-                        {capabilities.audio?.supported ? "Available" : "Unavailable"}
+                      <div className="font-semibold mt-0.5">
+                        {capabilities.audio?.textToSpeech || capabilities.audio?.speechToText || capabilities.audio?.supported
+                          ? "Available"
+                          : "Unavailable"}
                       </div>
                     </div>
                     <div>
                       <div className={muted}>Vision Analysis</div>
-                      <div className="font-semibold">
-                        {capabilities.vision?.supported ? "Available" : "Unavailable"}
+                      <div className="font-semibold mt-0.5">
+                        {capabilities.vision?.screenshotUnderstanding || capabilities.vision?.supported
+                          ? "Available"
+                          : "Unavailable"}
                       </div>
                     </div>
                   </div>
@@ -1691,7 +1893,7 @@ export const AgentsAndToolsModal: React.FC<AgentsAndToolsModalProps> = ({
                 )}
               </div>
 
-              <div className="space-y-2.5">
+              <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold">Persistent Server Media Vault ({mediaVault.length})</h3>
                   <button type="button" onClick={loadMultimodal} className={`text-xs flex items-center gap-1 cursor-pointer ${muted}`}>
@@ -1700,38 +1902,63 @@ export const AgentsAndToolsModal: React.FC<AgentsAndToolsModalProps> = ({
                   </button>
                 </div>
                 {mediaVault.length === 0 ? (
-                  <div className={`rounded-xl border p-6 text-center text-xs ${cardBg} ${muted}`}>
-                    Generated images, videos, and audio persisted in your chats appear here across refreshes.
+                  <div className={`rounded-xl border p-8 text-center text-xs ${cardBg} ${muted}`}>
+                    {isSignedInUser
+                      ? "Generated images, videos, and audio saved from your chats will appear here across refreshes."
+                      : "Sign in to start saving media to your persistent vault."}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {mediaVault.map((item) => (
-                      <div key={item.id} className={`rounded-xl border p-3 space-y-2 ${cardBg}`}>
-                        <div className="text-xs font-semibold truncate">{item.prompt || item.kind}</div>
-                        <div className={`text-[11px] font-mono ${muted}`}>
-                          {item.kind} · {new Date(item.createdAt).toLocaleString()}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {mediaVault.map((item) => {
+                      const rawUrl = item.url || item.signedUrl || "";
+                      const resolvedUrl = rawUrl.startsWith("/") ? resolveApiUrl(rawUrl) : rawUrl;
+                      const key = item.mediaId || item.id || resolvedUrl;
+                      return (
+                        <div key={key} className={`rounded-xl border p-3 space-y-2.5 ${cardBg}`}>
+                          {item.kind === "image" && resolvedUrl && (
+                            <img
+                              src={resolvedUrl}
+                              alt={item.prompt || item.fileName || "Saved media"}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-40 object-cover rounded-lg bg-black/20"
+                            />
+                          )}
+                          {item.kind === "video" && resolvedUrl && (
+                            <video
+                              src={resolvedUrl}
+                              controls
+                              className="w-full h-40 object-cover rounded-lg bg-black/30"
+                            />
+                          )}
+                          {item.kind === "audio" && resolvedUrl && (
+                            <audio src={resolvedUrl} controls className="w-full" />
+                          )}
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="text-xs font-semibold truncate">{item.prompt || item.fileName || item.kind}</div>
+                            <div className={`text-[11px] font-mono tabular-nums ${muted}`}>
+                              {item.kind} · {new Date(item.createdAt).toLocaleString()}
+                            </div>
+                          </div>
+                          {resolvedUrl && (
+                            <a
+                              href={resolvedUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-500 hover:underline"
+                            >
+                              <Download className="w-3.5 h-3.5" /> Open Saved Media
+                            </a>
+                          )}
                         </div>
-                        {item.kind === "image" && item.signedUrl && (
-                          <img src={item.signedUrl} alt={item.prompt || "Saved media"} className="w-full h-36 object-cover rounded-lg" />
-                        )}
-                        {item.signedUrl && (
-                          <a
-                            href={item.signedUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-xs text-blue-500 hover:underline"
-                          >
-                            <Download className="w-3.5 h-3.5" /> Open Signed Media
-                          </a>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
             </div>
           )}
-        </div>
+          </div>
+        </main>
       </div>
     </div>
   );

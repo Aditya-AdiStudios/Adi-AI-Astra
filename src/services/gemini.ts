@@ -85,9 +85,15 @@ import type {
 import { parseSSEStream, mergeContinuationText } from "../utils/sseParser";
 import {
   buildSkillOrchestrationPrompt,
+  isPromptOnlyImageRequest,
   routeSkillsForRequest,
   SkillExecutionTracker,
 } from "./skillRouter";
+import {
+  getToolAvailabilityFromReport,
+  resolveRuntimeCapabilities,
+} from "./capabilityResolver";
+import type { SkillCompletionContext } from "./skillCompletionPolicy";
 import {
   loadCustomSkills,
   loadSkillPreferences,
@@ -2699,8 +2705,58 @@ export async function chatWithAdi(
     } catch {}
   }
 
-  // Adi Astra Skills System 1.0 — Automatic Task Routing & Lifecycle Tracking
+  // Adi Astra Skills System 2.0 — Runtime Capability Resolution & Verified Lifecycle Tracking
   const activeUserMsgForSkills = normalizedMessages[normalizedMessages.length - 1];
+  const skillAttachments = activeUserMsgForSkills?.attachments || [];
+  const skillAttachmentNames = skillAttachments
+    .map((a: any) => String(a?.name || ""))
+    .filter(Boolean);
+  const skillAttachmentMimeTypes = skillAttachments
+    .map((a: any) => String(a?.type || a?.mimeType || ""))
+    .filter(Boolean);
+  const hasSkillAttachments = skillAttachments.length > 0;
+  const activeModelIdForSkills =
+    activeEngine === "puter" ? predictedPuterModel : predictedGeminiPrimary;
+  const imageSuppressedForSkills =
+    isCanvasMode || adiType === "codex" || shouldSuppressImageGeneration(lastUserMsg || "", adiType);
+  const promptOnlyImgForSkills = isPromptOnlyImageRequest(lastUserMsg || "");
+
+  const runtimeCapabilityReport = resolveRuntimeCapabilities({
+    engine: activeEngine,
+    modelId: activeModelIdForSkills,
+    webSearchAvailable:
+      activeEngine === "puter"
+        ? availableAuteServerTools.some((t) => /search|research/i.test(t.name)) ||
+          userCreationMode === "deep-research"
+        : true,
+    webSearchConfigured: true,
+    hasAttachments: hasSkillAttachments,
+    attachmentNames: skillAttachmentNames,
+    attachmentMimeTypes: skillAttachmentMimeTypes,
+    fileReaderAvailable: hasSkillAttachments,
+    fileWriteHandlerAvailable: true,
+    codeExecutionHandlerAvailable: availableAuteServerTools.some((t) =>
+      /exec|run_code|sandbox/i.test(t.name)
+    ),
+    imageGenerationHandlerAvailable: !imageSuppressedForSkills,
+    imageGenerationSuppressed: imageSuppressedForSkills,
+    imageEditingHandlerAvailable: !imageSuppressedForSkills && hasSkillAttachments,
+    videoGenerationHandlerAvailable: userCreationMode === "video" || !isCanvasMode,
+    audioGenerationHandlerAvailable: userCreationMode === "music" || !isCanvasMode,
+    threeDHandlerAvailable: !isCanvasMode,
+    hasConnectedPlugins,
+    pluginHandlerAvailable: hasConnectedPlugins,
+    dataAnalysisHandlerAvailable:
+      hasSkillAttachments ||
+      availableAuteServerTools.some((t) => /csv|sheet|data|excel/i.test(t.name)),
+    documentGenerationHandlerAvailable: !isCanvasMode,
+    availableServerToolNames: availableAuteServerTools.map((t) => t.name),
+    isCanvasMode,
+    adiType,
+    userCreationMode,
+    isUnpersonalized,
+  });
+
   let activeSkillsUid: string | null = null;
   try {
     const { auth: fbAuth } = await import("./firebase");
@@ -2710,24 +2766,24 @@ export async function chatWithAdi(
   }
   const skillPreferences = loadSkillPreferences(activeSkillsUid);
   const userCustomSkills = isUnpersonalized ? [] : loadCustomSkills(activeSkillsUid);
+  const recentConversationContextText = normalizedMessages
+    .slice(Math.max(0, normalizedMessages.length - 4), normalizedMessages.length - 1)
+    .map((m) => String(m?.content || "").slice(0, 200))
+    .join(" ");
+
   const skillRoutingPlan = routeSkillsForRequest({
     prompt: lastUserMsg || "",
     preferences: skillPreferences,
     customSkills: userCustomSkills,
     manualSkillIds,
-    hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+    hasAttachments: hasSkillAttachments,
+    attachmentNames: skillAttachmentNames,
+    attachmentMimeTypes: skillAttachmentMimeTypes,
     userCreationMode,
     adiType,
-    toolAvailability: {
-      web_search: true,
-      file_read: true,
-      code_generation: true,
-      image_generation: true,
-      audio_tts: true,
-      three_d: true,
-      plugins: hasConnectedPlugins,
-      none: true,
-    },
+    conversationContextText: recentConversationContextText,
+    capabilityReport: runtimeCapabilityReport,
+    toolAvailability: getToolAvailabilityFromReport(runtimeCapabilityReport),
   });
   const skillTracker = new SkillExecutionTracker(skillRoutingPlan, {
     onUpdate: onSkillEvent,
@@ -2740,19 +2796,20 @@ export async function chatWithAdi(
     if (skillContextPrompt) {
       dynamicInstruction = `${dynamicInstruction}\n\n${skillContextPrompt}`;
     }
+    skillTracker.markActivated();
     skillTracker.markRunning();
   }
   let skillsFinalizedSnapshot: SkillExecutionRecord[] | undefined;
-  const finalizeSkills = (opts: {
-    succeeded: boolean;
-    errorMessage?: string;
-    webSourcesCount?: number;
-    hasGeneratedImages?: boolean;
-    hasAttachments?: boolean;
-  }): SkillExecutionRecord[] | undefined => {
+  const finalizeSkills = (opts: SkillCompletionContext): SkillExecutionRecord[] | undefined => {
     if (!skillTracker.hasSkills()) return undefined;
     if (!skillsFinalizedSnapshot) {
-      skillsFinalizedSnapshot = skillTracker.finalizeAll(opts);
+      skillsFinalizedSnapshot = skillTracker.finalizeAll({
+        ...opts,
+        promptOnlyImageRequest:
+          opts.promptOnlyImageRequest !== undefined
+            ? opts.promptOnlyImageRequest
+            : promptOnlyImgForSkills,
+      });
       if (!isTemporaryChat) {
         recordSkillExecutionHistory(skillsFinalizedSnapshot, activeSkillsUid);
       }
@@ -2818,8 +2875,9 @@ export async function chatWithAdi(
         const drDurationMs = Date.now() - requestStartTime;
         const drSkillResults = finalizeSkills({
           succeeded: true,
+          webSearchExecuted: true,
           webSourcesCount: deepResearchPreloadedSources.length,
-          hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+          hasAttachments: hasSkillAttachments,
         });
         return {
           actualModelUsed: activeEngine === "puter" ? predictedPuterModel : predictedGeminiPrimary,
@@ -3771,9 +3829,15 @@ export async function chatWithAdi(
       const puterDurationMs = Date.now() - requestStartTime;
       const puterSkillResults = finalizeSkills({
         succeeded: true,
+        webSearchExecuted: puterCollectedWebSources.length > 0,
         webSourcesCount: puterCollectedWebSources.length,
         hasGeneratedImages: generatedImagesArr.length > 0,
-        hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+        generatedImagesCount: generatedImagesArr.length,
+        hasGeneratedVideos: generatedVideosArr.length > 0,
+        hasGeneratedAudios: generatedAudiosArr.length > 0,
+        generatedArtifactsCount: generatedArtifactsArr.length,
+        pluginCallsCount: collectedPuterPluginSources.length,
+        hasAttachments: hasSkillAttachments,
       });
       activityManager.completeAll();
       activityManager.addEvent('FINALIZING', 'Response ready', 'completed');
@@ -3798,7 +3862,7 @@ export async function chatWithAdi(
       };
     } catch (err: any) {
       if (abortSignal?.aborted) {
-        finalizeSkills({ succeeded: false, errorMessage: "Request was stopped." });
+        finalizeSkills({ succeeded: false, cancelled: true, errorMessage: "Request was stopped." });
         throw new DOMException('Request was stopped.', 'AbortError');
       }
       console.warn("[Puter Engine Exception, falling back to Gemini Engine]:", err.message);
@@ -6682,9 +6746,15 @@ export async function chatWithAdi(
     const finalDurationMs = Date.now() - requestStartTime;
     const finalSkillResults = finalizeSkills({
       succeeded: true,
+      webSearchExecuted: finalWebSources.length > 0,
       webSourcesCount: finalWebSources.length,
       hasGeneratedImages: generatedImagesArr.length > 0,
-      hasAttachments: Boolean(activeUserMsgForSkills?.attachments?.length),
+      generatedImagesCount: generatedImagesArr.length,
+      hasGeneratedVideos: generatedVideosArr.length > 0,
+      hasGeneratedAudios: generatedAudiosArr.length > 0,
+      generatedArtifactsCount: generatedArtifactsArr.length,
+      pluginCallsCount: collectedPluginSources.length,
+      hasAttachments: hasSkillAttachments,
     });
     return {
       actualModelUsed,
@@ -6842,6 +6912,12 @@ export async function chatWithAdi(
                   emergencyNotice = `${origName} is experiencing high demand this time, So the model was switched to ${fbName}`;
                 }
                 const outerDurationMs = Date.now() - requestStartTime;
+                const outerSkillResults = finalizeSkills({
+                  succeeded: true,
+                  webSearchExecuted: emSources.length > 0,
+                  webSourcesCount: emSources.length,
+                  hasAttachments: hasSkillAttachments,
+                });
                 return {
                   actualModelUsed: emModel,
                   actualThinkingUsed: "standard",
@@ -6852,6 +6928,7 @@ export async function chatWithAdi(
                   responseModelPublicId: emPubId,
                   text: fallbackText,
                   webSources: emSources.length > 0 ? emSources : undefined,
+                  skillExecutions: outerSkillResults,
                 };
               }
             } catch (finalFallbackErr: any) {
@@ -6876,17 +6953,25 @@ export async function chatWithAdi(
             activityManager.completeAll();
             activityManager.addEvent('FINALIZING', 'Response ready', 'completed');
             const puterRescueDurationMs = Date.now() - requestStartTime;
+            const rescueSkillResults = finalizeSkills({
+              succeeded: true,
+              hasAttachments: hasSkillAttachments,
+            });
             return {
               actualModelUsed: puterRes.actualModelUsed || preferredPuterModel,
               actualThinkingUsed: adiType === "codex" || modelType === "codex" ? "high" : "standard",
               responseMode: adiType === "codex" || modelType === "codex" ? "Adi Codex Pro" : resolveAdiResponseMode(modelType, puterRescueDurationMs),
               responseDurationMs: puterRescueDurationMs,
               fallbackTriggered: true,
-              text: puterRes.text
+              text: puterRes.text,
+              skillExecutions: rescueSkillResults,
             };
           }
         } catch (puterRescueErr: any) {
-          if (puterRescueErr?.name === 'AbortError') throw puterRescueErr;
+          if (puterRescueErr?.name === 'AbortError') {
+            finalizeSkills({ succeeded: false, cancelled: true, errorMessage: "Request was stopped." });
+            throw puterRescueErr;
+          }
           console.warn("[Adi AI] Puter continuity rescue notice:", puterRescueErr?.message);
         }
 
@@ -6930,27 +7015,38 @@ export async function chatWithAdi(
         const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanCatchPrompt || "masterpiece image")}?width=1024&height=1024&nologo=true&seed=${seed}`;
         
         if (streamCallback) streamCallback("Here is the image you requested:", [url], undefined);
+        const catchImgSkillResults = finalizeSkills({
+          succeeded: true,
+          hasGeneratedImages: true,
+          generatedImagesCount: 1,
+          hasAttachments: hasSkillAttachments,
+        });
         return { actualModelUsed, actualThinkingUsed, text: "Here is the image you requested:",
            images: [url],
+           skillExecutions: catchImgSkillResults,
         };
     }
     
     if (error?.message && (error.message.includes("429") || error.message.includes("RESOURCE_EXHAUSTED"))) {
         const msg = formatRateLimitMessage("30 seconds");
         if (streamCallback) streamCallback(msg, [], undefined);
-        return { actualModelUsed, actualThinkingUsed, text: msg };
+        const rateLimitSkills = finalizeSkills({ succeeded: false, errorMessage: msg });
+        return { actualModelUsed, actualThinkingUsed, text: msg, skillExecutions: rateLimitSkills };
     }
 
     if (error?.message && (error.message.includes("503") || error.message.includes("high demand") || error.message.includes("UNAVAILABLE"))) {
         const msg = "Adi AI is experiencing temporary high demand. Please try sending your request again in a few moments.";
         if (streamCallback) streamCallback(msg, [], undefined);
-        return { actualModelUsed, actualThinkingUsed, text: msg };
+        const busySkills = finalizeSkills({ succeeded: false, errorMessage: msg });
+        return { actualModelUsed, actualThinkingUsed, text: msg, skillExecutions: busySkills };
     }
 
-    finalizeInlineAttachments("failed", errMsg || "Request failed");
+    const isAbortedCatch = Boolean(abortSignal?.aborted || error?.name === "AbortError");
+    finalizeInlineAttachments("failed", errMsg || (isAbortedCatch ? "Request was cancelled" : "Request failed"));
     finalizeSkills({
       succeeded: false,
-      errorMessage: errMsg || "Request failed",
+      cancelled: isAbortedCatch,
+      errorMessage: errMsg || (isAbortedCatch ? "Request was stopped." : "Request failed"),
     });
     throw error;
   }

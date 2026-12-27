@@ -258,16 +258,28 @@ export function recordSkillExecutionHistory(
   userId?: string | null
 ): void {
   if (!records || records.length === 0 || typeof localStorage === "undefined") return;
-  const completedOrFailed = records.filter(
-    (r) => r.status === "completed" || r.status === "failed" || r.status === "partially_completed"
-  );
-  if (completedOrFailed.length === 0) return;
+  const terminalRecords = records
+    .filter(
+      (r) =>
+        r.status === "completed" ||
+        r.status === "applied" ||
+        r.status === "failed" ||
+        r.status === "partially_completed" ||
+        r.status === "cancelled" ||
+        r.status === "blocked"
+    )
+    .map((r) => ({
+      ...r,
+      // Store only a short non-sensitive excerpt, never full conversation transcripts
+      promptExcerpt: typeof r.promptExcerpt === "string" ? r.promptExcerpt.slice(0, 120) : undefined,
+    }));
+  if (terminalRecords.length === 0) return;
 
   try {
     const existing = loadSkillExecutionHistory(userId);
     const seen = new Set<string>();
     const merged: SkillExecutionRecord[] = [];
-    for (const item of [...completedOrFailed, ...existing]) {
+    for (const item of [...terminalRecords, ...existing]) {
       if (!item?.executionId || seen.has(item.executionId)) continue;
       seen.add(item.executionId);
       merged.push(item);

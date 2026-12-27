@@ -184,7 +184,7 @@ export function getMultimodalCapabilities(): MultimodalCapabilityMatrix {
 export interface PersistentMediaMeta {
   mediaId: string;
   userId: string;
-  kind: "image" | "video" | "audio" | "frame";
+  kind: "image" | "video" | "audio" | "frame" | "file";
   mimeType: string;
   fileName: string;
   sizeBytes: number;
@@ -324,17 +324,29 @@ export function validateDecodedImageInput(input: string, explicitMime?: string):
   };
 }
 
-function extFromMime(mimeType: string): string {
-  const m = mimeType.toLowerCase();
+function extFromMime(mimeType: string, fallbackName?: string): string {
+  const m = (mimeType || "").toLowerCase();
   if (m.includes("png")) return ".png";
   if (m.includes("jpeg") || m.includes("jpg")) return ".jpg";
   if (m.includes("webp")) return ".webp";
   if (m.includes("gif")) return ".gif";
   if (m.includes("mp4")) return ".mp4";
   if (m.includes("webm")) return ".webm";
+  if (m.includes("quicktime")) return ".mov";
   if (m.includes("wav")) return ".wav";
   if (m.includes("mp3") || m.includes("mpeg")) return ".mp3";
   if (m.includes("ogg")) return ".ogg";
+  if (m.includes("m4a")) return ".m4a";
+  if (m.includes("pdf")) return ".pdf";
+  if (m.includes("json")) return ".json";
+  if (m.includes("csv")) return ".csv";
+  if (m.includes("zip")) return ".zip";
+  if (m.includes("text/plain")) return ".txt";
+  if (fallbackName && fallbackName.includes(".")) {
+    const ext = fallbackName.split(".").pop()?.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const blocked = new Set(["exe", "dll", "bat", "cmd", "sh", "vbs", "msi", "scr", "jar", "html", "htm", "svg", "js"]);
+    if (ext && ext.length <= 8 && !blocked.has(ext)) return `.${ext}`;
+  }
   return ".bin";
 }
 
@@ -351,8 +363,8 @@ export function savePersistentMedia(
     model?: string;
   }
 ): PersistentMediaMeta {
-  if (!userId || userId === "anonymous") {
-    throw new Error("Authenticated user required to persist media.");
+  if (!userId || userId === "anonymous" || userId === "guest" || userId === "guest_user") {
+    throw new Error("Signed-in user required to persist media.");
   }
   let buf: Buffer;
   let mimeType = input.mimeType || "application/octet-stream";
@@ -370,10 +382,14 @@ export function savePersistentMedia(
   if (buf.length === 0) throw new Error("Empty media payload.");
   if (buf.length > 60 * 1024 * 1024) throw new Error("Media asset exceeds 60 MB limit.");
 
-  const ext = extFromMime(mimeType);
+  const ext = extFromMime(mimeType, input.fileName);
   const mediaId = `med_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${ext}`;
   const dir = getUserMediaDir(userId);
-  fs.writeFileSync(path.join(dir, mediaId), buf, { mode: 0o600 });
+  const targetPath = path.resolve(dir, mediaId);
+  if (!targetPath.startsWith(path.resolve(dir) + path.sep)) {
+    throw new Error("Invalid target media path.");
+  }
+  fs.writeFileSync(targetPath, buf, { mode: 0o600 });
 
   const kind: PersistentMediaMeta["kind"] =
     input.kind ||
@@ -381,7 +397,9 @@ export function savePersistentMedia(
       ? "video"
       : mimeType.startsWith("audio/")
       ? "audio"
-      : "image");
+      : mimeType.startsWith("image/")
+      ? "image"
+      : "file");
 
   const sig = signMediaAccessToken(userId, mediaId);
   const url = `/api/media/${encodeURIComponent(safeUid(userId))}/${encodeURIComponent(mediaId)}?sig=${encodeURIComponent(sig)}`;
@@ -391,7 +409,7 @@ export function savePersistentMedia(
     userId: safeUid(userId),
     kind,
     mimeType,
-    fileName: input.fileName || mediaId,
+    fileName: input.fileName ? String(input.fileName).replace(/[\\/]/g, "_").slice(0, 180) : mediaId,
     sizeBytes: buf.length,
     prompt: input.prompt ? String(input.prompt).slice(0, 500) : undefined,
     model: input.model ? String(input.model).slice(0, 120) : undefined,
@@ -408,7 +426,7 @@ export function savePersistentMedia(
 }
 
 export function listPersistentMedia(userId: string): PersistentMediaMeta[] {
-  if (!userId || userId === "anonymous") return [];
+  if (!userId || userId === "anonymous" || userId === "guest" || userId === "guest_user") return [];
   return readMediaManifest(userId);
 }
 
@@ -418,7 +436,9 @@ export function resolvePersistentMediaFile(
 ): { filePath: string; meta?: PersistentMediaMeta } | null {
   const cleanUid = safeUid(userId);
   const cleanId = safeMediaId(mediaId);
-  const filePath = path.join(MEDIA_VAULT_DIR, cleanUid, cleanId);
+  const userDir = path.resolve(MEDIA_VAULT_DIR, cleanUid);
+  const filePath = path.resolve(userDir, cleanId);
+  if (!filePath.startsWith(userDir + path.sep)) return null;
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
   const meta = readMediaManifest(cleanUid).find((m) => m.mediaId === cleanId);
   return { filePath, meta };

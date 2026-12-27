@@ -26,6 +26,27 @@ export interface UploadMediaOptions {
 }
 
 /**
+ * Returns true ONLY when a real non-anonymous user is signed in via Firebase Auth.
+ * Guest / signed-out sessions must never persist images, videos, audio, or files.
+ */
+export function isUserSignedInForStorage(): boolean {
+  const u = auth?.currentUser;
+  return Boolean(u && !u.isAnonymous && u.uid);
+}
+
+/**
+ * Resolves a real Firebase ID token for signed-in users, or "" if signed out.
+ */
+export async function getSignedInIdToken(): Promise<string> {
+  if (!isUserSignedInForStorage() || !auth.currentUser) return "";
+  try {
+    return await auth.currentUser.getIdToken();
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Converts a data URL / base64 string to a standard binary Blob.
  */
 export function dataUrlToBlob(dataUrl: string): Blob {
@@ -87,14 +108,20 @@ async function uploadViaBackendProxy(
   blob: Blob,
   fileName: string,
   userId: string,
+  kind?: "image" | "video" | "audio" | "file",
   onProgress?: (pct: number) => void
-): Promise<{ downloadURL: string; storagePath: string }> {
+): Promise<{ downloadURL: string; storagePath: string; mediaId?: string }> {
+  const token = await getSignedInIdToken();
+  if (!token) {
+    throw new Error("Sign in required to save uploaded media.");
+  }
   const dataUrl = await blobToDataUrl(blob);
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", resolveApiUrl("/api/media/upload"));
+    xhr.open("POST", resolveApiUrl("/api/media/save"));
     xhr.setRequestHeader("Content-Type", "application/json");
-    xhr.timeout = 12000; // 12-second timeout to prevent stalling
+    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.timeout = 45000;
 
     if (onProgress && xhr.upload) {
       xhr.upload.onprogress = (event) => {
@@ -109,9 +136,15 @@ async function uploadViaBackendProxy(
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const res = JSON.parse(xhr.responseText);
+          const mediaUrl = res?.media?.url || res?.downloadURL || res?.url || "";
+          if (!mediaUrl) {
+            reject(new Error("Missing media URL in backend response"));
+            return;
+          }
           resolve({
-            downloadURL: res.downloadURL || res.url,
-            storagePath: res.storagePath || `users/${userId}/media/${fileName}`
+            downloadURL: mediaUrl,
+            storagePath: `users/${userId}/media/${res?.media?.mediaId || fileName}`,
+            mediaId: res?.media?.mediaId,
           });
         } catch {
           reject(new Error("Invalid backend media upload response"));
@@ -122,16 +155,16 @@ async function uploadViaBackendProxy(
     };
 
     xhr.ontimeout = () => {
-      reject(new Error("Backend media upload timed out, using instant local memory"));
+      reject(new Error("Backend media upload timed out, using local cache"));
     };
 
     xhr.onerror = () => reject(new Error("Network error during backend media upload"));
 
     xhr.send(JSON.stringify({
-      fileData: dataUrl,
+      dataUrl,
       fileName,
-      mimeType: blob.type,
-      userId
+      mimeType: blob.type || "application/octet-stream",
+      kind,
     }));
   });
 }
@@ -151,7 +184,8 @@ export async function uploadMediaFile(
     throw new Error(validation.error || "File validation failed");
   }
 
-  const uid = options.userId || auth.currentUser?.uid || "guest_user";
+  const isSignedIn = isUserSignedInForStorage();
+  const uid = isSignedIn ? (auth.currentUser?.uid || "") : "";
   const rawMimeType = fileOrBlob.type || validation.normalizedMime || "application/octet-stream";
   const type = options.type || getMediaTypeFromMime(rawMimeType);
 
@@ -178,8 +212,26 @@ export async function uploadMediaFile(
   const mimeType = activeBlob.type || rawMimeType;
   const ext = getExtensionFromMime(mimeType, options.fileName);
 
+  // STRICT PRIVACY RULE: Never store user media/files on disk, IndexedDB, Supabase, or server when signed out.
+  if (!isSignedIn || !uid) {
+    const ephemeralUrl = URL.createObjectURL(activeBlob);
+    if (options.onProgress) options.onProgress(100);
+    return {
+      mediaId: `mem_${crypto.randomUUID()}`,
+      type,
+      mimeType,
+      storagePath: "memory-only",
+      downloadURL: ephemeralUrl,
+      fileName: options.fileName || `ephemeral.${ext}`,
+      size: activeBlob.size,
+      width: finalWidth,
+      height: finalHeight,
+      createdAt: Date.now(),
+    };
+  }
+
   // Report upload initiation
-  if (options.onProgress) options.onProgress(30);
+  if (options.onProgress) options.onProgress(25);
 
   // 1. Compute SHA-256 content hash & store ONCE as a Blob (+ 256px thumbnail) in IndexedDB `media_cache`
   let mediaId: string = crypto.randomUUID();
@@ -198,23 +250,22 @@ export async function uploadMediaFile(
     });
     mediaId = stored.mediaId; // canonical `sha256:<hex>`
     localRef = stored.ref; // lightweight `idb-media:sha256:<hex>`
-    if (options.onProgress) options.onProgress(70);
+    if (options.onProgress) options.onProgress(55);
   } catch (cacheErr) {
     console.warn("[MediaStorage] Local IndexedDB blob cache warning:", cacheErr);
     localRef = URL.createObjectURL(activeBlob);
-    if (options.onProgress) options.onProgress(70);
+    if (options.onProgress) options.onProgress(55);
   }
 
   const shortHash = mediaId.replace("sha256:", "").slice(0, 16);
   const fileName = options.fileName || `${shortHash}.${ext}`;
   const conversationPrefix = options.conversationId ? `${options.conversationId}/` : "";
-  const storagePath = `users/${uid}/media/${conversationPrefix}${shortHash}.${ext}`;
-
-  // Default to lightweight IndexedDB reference (NEVER stuff base64 into chat sessions!)
+  let storagePath = `users/${uid}/media/${conversationPrefix}${shortHash}.${ext}`;
   let downloadURL = localRef;
 
-  // 2. Upload to remote storage when configured (keep ONLY remote URL or `idb-media:` ref locally)
+  // 2. Upload to remote durable storage (Supabase if configured, AND/OR persistent server media vault)
   try {
+    let remoteUploaded = false;
     const { isSupabaseConfigured, uploadMediaToSupabaseStorage } = await import("./supabase");
     if (isSupabaseConfigured()) {
       const supaResult = await uploadMediaToSupabaseStorage(
@@ -232,26 +283,35 @@ export async function uploadMediaFile(
       );
       if (supaResult?.publicUrl) {
         downloadURL = supaResult.publicUrl;
+        storagePath = supaResult.storagePath || storagePath;
+        remoteUploaded = true;
         cacheMediaBlobDeduped(activeBlob, {
           mimeType,
           downloadURL: supaResult.publicUrl,
           skipEviction: true,
         }).catch(() => {});
       }
-    } else if (activeBlob.size < 1500000) {
-      // Backend proxy fallback when Supabase isn't configured; keep localRef immediately
-      uploadViaBackendProxy(activeBlob, fileName, uid).then((res) => {
-        if (res?.downloadURL) {
+    }
+
+    // Persist images, videos, audio, and files (up to 55 MB) to the server media vault so Gallery survives reloads even without Supabase
+    if (!remoteUploaded && activeBlob.size <= 55 * 1024 * 1024) {
+      try {
+        const serverRes = await uploadViaBackendProxy(activeBlob, fileName, uid, type);
+        if (serverRes?.downloadURL) {
+          downloadURL = serverRes.downloadURL;
+          storagePath = serverRes.storagePath || storagePath;
           cacheMediaBlobDeduped(activeBlob, {
             mimeType,
-            downloadURL: res.downloadURL,
+            downloadURL: serverRes.downloadURL,
             skipEviction: true,
           }).catch(() => {});
         }
-      }).catch(() => {});
+      } catch (proxyErr) {
+        console.warn("[MediaStorage] Persistent vault upload fallback to local cache:", proxyErr);
+      }
     }
   } catch (supaErr) {
-    console.warn("[MediaStorage] Supabase storage upload notice:", supaErr);
+    console.warn("[MediaStorage] Storage upload notice:", supaErr);
   }
 
   if (options.onProgress) options.onProgress(100);
@@ -362,6 +422,11 @@ export async function resolveMediaUrl(
       .catch(() => {});
 
     return urlOrMediaId;
+  }
+
+  // Relative server vault URLs (`/api/media/...` or `/api/files/...`)
+  if (urlOrMediaId.startsWith("/api/media/") || urlOrMediaId.startsWith("/api/files/")) {
+    return resolveApiUrl(urlOrMediaId);
   }
 
   return urlOrMediaId;
@@ -478,8 +543,14 @@ export async function migrateSessionMedia(
   session: ChatSession,
   userId?: string
 ): Promise<{ updated: boolean; session: ChatSession }> {
+  if (!isUserSignedInForStorage() || !auth.currentUser?.uid) {
+    return { updated: false, session };
+  }
   let wasUpdated = false;
-  const uid = userId || auth.currentUser?.uid || "guest_user";
+  const uid = auth.currentUser.uid;
+  if (userId && userId !== uid) {
+    return { updated: false, session };
+  }
 
   const updatedMessages: Message[] = [];
 

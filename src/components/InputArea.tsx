@@ -665,9 +665,14 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         origHeight,
       });
 
-      // Run persistent media storage upload & document parsing in background
+      // Run persistent media storage upload ONLY when signed in (never persist guest uploads)
       (async () => {
         try {
+          const { auth } = await import("../services/firebase");
+          const currentUser = auth?.currentUser;
+          if (!currentUser || currentUser.isAnonymous) {
+            return;
+          }
           const meta = await uploadMediaFile(activeFileOrBlob, {
             fileName: file.name,
             width: origWidth,
