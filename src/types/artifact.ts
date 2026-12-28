@@ -1,16 +1,28 @@
-export type ArtifactType = 
-  | 'zip' 
-  | 'pdf' 
-  | 'text' 
-  | 'code' 
-  | 'json' 
-  | 'csv' 
-  | 'html' 
-  | 'markdown' 
-  | 'xml' 
-  | 'yaml' 
-  | 'sql' 
-  | 'svg' 
+export type ArtifactType =
+  | 'zip'
+  | 'pdf'
+  | 'text'
+  | 'code'
+  | 'json'
+  | 'csv'
+  | 'html'
+  | 'markdown'
+  | 'xml'
+  | 'yaml'
+  | 'toml'
+  | 'ini'
+  | 'sql'
+  | 'svg'
+  | 'rtf'
+  | 'odt'
+  | 'ods'
+  | 'odp'
+  | 'epub'
+  | 'srt'
+  | 'vtt'
+  | 'image'
+  | 'audio'
+  | 'video'
   | 'document'
   | 'docx'
   | 'xlsx'
@@ -49,6 +61,12 @@ export interface FileAgentEvent {
   timestamp: number;
 }
 
+export interface ArtifactProgressStep {
+  id: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'failed';
+}
+
 export interface ArtifactFile {
   path: string;
   content: string;
@@ -64,15 +82,25 @@ export interface FileArtifact {
   size: number;
   formattedSize: string;
   downloadUrl?: string;
+  signedDownloadUrl?: string;
+  expiresAt?: number;
   previewUrl?: string;
   createdAt: number;
   fileType: ArtifactType;
   filesCount?: number;
+  pageCount?: number;
+  sheetCount?: number;
+  slideCount?: number;
+  version?: number;
+  parentFileId?: string;
+  serverFileId?: string;
+  promptOrigin?: string;
   files?: ArtifactFile[];
   content?: string;
   language?: string;
   error?: string;
   isGenerating?: boolean;
+  progressSteps?: ArtifactProgressStep[];
 }
 
 export interface FileManifest {

@@ -10,19 +10,20 @@ import { promisify } from 'util';
 
 import { createBoundedCache } from '../core/boundedCache.js';
 import { getPersistentDataDir } from '../storage/persistentStore.js';
+import { inferMimeTypeFromRegistry, isTextBasedFormat } from '../../shared/fileFormatRegistry.js';
+import { renderEpubBuffer, renderOdtBuffer, renderRtfContent, renderStyledDocxBuffer, renderStyledHtml, renderStyledPdfBuffer, renderSubtitles, type DocumentColorTheme, type DocumentTemplateKind } from './documentRenderer.js';
+import { inspectZipSafety, sanitizeSafeFilename } from './fileSecurityService.js';
+import { renderOdpBuffer, renderPresentationPdfBuffer, renderStyledPptxBuffer, type SlideSpec, type SlideThemeName } from './presentationEngine.js';
+import { parseXlsxForPreview, renderOdsBuffer, renderStyledXlsxBuffer, summarizeSheetStatistics, type SheetSpec } from './spreadsheetEngine.js';
 
 let excelJsLoader: Promise<any> | null = null;
 let mammothLoader: Promise<any> | null = null;
 function loadExcelJS() {
-  if (!excelJsLoader) {
-    excelJsLoader = import('exceljs').then((m: any) => m.default || m);
-  }
+  if (!excelJsLoader) excelJsLoader = import('exceljs').then((m: any) => m.default || m);
   return excelJsLoader;
 }
 function loadMammoth() {
-  if (!mammothLoader) {
-    mammothLoader = import('mammoth').then((m: any) => m.default || m);
-  }
+  if (!mammothLoader) mammothLoader = import('mammoth').then((m: any) => m.default || m);
   return mammothLoader;
 }
 
@@ -133,44 +134,24 @@ function saveUserIndex(userId: string, records: StoredFileRecord[]) {
 export function detectFileFormat(filename: string, mimeType = ''): SupportedFileFormat {
   const ext = path.extname(filename).toLowerCase().replace('.', '');
   if (ext === 'pdf' || mimeType === 'application/pdf') return 'pdf';
-  if (ext === 'docx' || mimeType.includes('wordprocessingml')) return 'docx';
-  if (ext === 'xlsx' || ext === 'xls' || mimeType.includes('spreadsheetml')) return 'xlsx';
+  if (ext === 'docx' || ext === 'doc' || mimeType.includes('wordprocessingml')) return 'docx';
+  if (ext === 'xlsx' || ext === 'xls' || ext === 'ods' || mimeType.includes('spreadsheetml')) return 'xlsx';
   if (ext === 'csv' || ext === 'tsv' || mimeType === 'text/csv') return 'csv';
-  if (ext === 'txt' || ext === 'log') return 'txt';
-  if (ext === 'json') return 'json';
-  if (ext === 'xml' || ext === 'svg') return 'xml';
+  if (['txt', 'log', 'rtf', 'srt', 'vtt'].includes(ext)) return 'txt';
+  if (ext === 'json' || ext === 'webmanifest' || ext === 'geojson') return 'json';
+  if (ext === 'xml' || ext === 'svg' || ext === 'html' || ext === 'htm') return 'xml';
   if (ext === 'md' || ext === 'markdown') return 'md';
-  if (ext === 'pptx' || mimeType.includes('presentationml')) return 'pptx';
-  if (ext === 'zip') return 'zip';
+  if (ext === 'pptx' || ext === 'ppt' || ext === 'odp' || mimeType.includes('presentationml')) return 'pptx';
+  if (ext === 'zip' || ext === 'epub' || ext === 'odt') return 'zip';
   if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext) || mimeType.startsWith('image/')) return 'image';
   if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'].includes(ext) || mimeType.startsWith('audio/')) return 'audio';
   if (['mp4', 'webm', 'mov', 'mkv', 'avi'].includes(ext) || mimeType.startsWith('video/')) return 'video';
+  if (isTextBasedFormat(filename)) return 'txt';
   return 'other';
 }
 
 function inferMimeType(filename: string, provided?: string): string {
-  if (provided && provided !== 'application/octet-stream') return provided;
-  const ext = path.extname(filename).toLowerCase();
-  const map: Record<string, string> = {
-    '.pdf': 'application/pdf',
-    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    '.csv': 'text/csv',
-    '.txt': 'text/plain',
-    '.json': 'application/json',
-    '.xml': 'application/xml',
-    '.md': 'text/markdown',
-    '.zip': 'application/zip',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.webp': 'image/webp',
-    '.mp3': 'audio/mpeg',
-    '.wav': 'audio/wav',
-    '.mp4': 'video/mp4',
-  };
-  return map[ext] || 'application/octet-stream';
+  return inferMimeTypeFromRegistry(filename, provided);
 }
 
 export function listUserFiles(userId: string): StoredFileRecord[] {
@@ -190,11 +171,22 @@ export function deleteUserFile(userId: string, fileId: string): boolean {
   if (!target) return false;
   const abs = resolveUserPath(userId, target.relativePath);
   if (fs.existsSync(abs)) fs.unlinkSync(abs);
-  saveUserIndex(
-    userId,
-    index.filter((f) => f.id !== fileId)
-  );
+  saveUserIndex(userId, index.filter((f) => f.id !== fileId));
   return true;
+}
+
+export function renameUserFile(userId: string, fileId: string, newFilename: string): StoredFileRecord | null {
+  const index = loadUserIndex(userId);
+  const idx = index.findIndex((f) => f.id === fileId && f.userId === userId);
+  if (idx === -1) return null;
+  const current = index[idx];
+  const safeNew = sanitizeSafeFilename(newFilename, current.filename);
+  const finalName = path.extname(safeNew) ? safeNew : `${safeNew}${current.ext}`;
+  const mime = inferMimeType(finalName);
+  const updated: StoredFileRecord = { ...current, filename: finalName, ext: path.extname(finalName).toLowerCase(), format: detectFileFormat(finalName, mime), mimeType: mime, updatedAt: Date.now() };
+  index[idx] = updated;
+  saveUserIndex(userId, index);
+  return updated;
 }
 
 export function saveUserFileBuffer(
@@ -560,17 +552,10 @@ export async function readFilePaginated(
   }
 
   if (record.format === 'zip') {
-    const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
-    const entries = Object.values(zip.files).map((f) => ({ name: f.name, dir: f.dir }));
-    return {
-      record,
-      text: entries.map((e) => `${e.dir ? '[DIR] ' : ''}${e.name}`).join('\n'),
-      entries,
-      page: 1,
-      pageSize: entries.length,
-      totalItems: entries.length,
-      totalPages: 1,
-    };
+    const buf = fs.readFileSync(absPath);
+    const zip = await JSZip.loadAsync(buf);
+    const safety = inspectZipSafety(zip, buf.length);
+    return { record, text: safety.entries.map((e) => `${e.dir ? '[DIR] ' : ''}${e.name}`).join('\n'), entries: safety.entries, page: 1, pageSize: safety.entries.length, totalItems: safety.entries.length, totalPages: 1 };
   }
 
   if (record.format === 'image') {
@@ -694,177 +679,135 @@ export async function compareDocuments(userId: string, fileIdA: string, fileIdB:
 export async function generateDocumentFile(
   userId: string,
   params: {
-    format: 'docx' | 'xlsx' | 'pptx' | 'pdf' | 'csv' | 'md' | 'txt' | 'json' | 'xml';
-    filename: string;
-    title?: string;
-    content?: string;
-    sheets?: Array<{ name?: string; headers: string[]; rows: any[][] }>;
-    slides?: Array<{ title: string; bullets: string[] }>;
+    format: string; filename: string; title?: string; subtitle?: string; author?: string; content?: string;
+    sheets?: SheetSpec[]; slides?: SlideSpec[]; template?: DocumentTemplateKind; theme?: DocumentColorTheme;
+    slideTheme?: SlideThemeName; aspectRatio?: '16:9' | '4:3'; includeCoverPage?: boolean; includeToc?: boolean;
+    includePageNumbers?: boolean; includeSummarySheet?: boolean; headerText?: string; footerText?: string;
+    bibliography?: string[]; pageSize?: 'a4' | 'letter'; presentationPdf?: boolean;
   }
 ): Promise<StoredFileRecord> {
-  const ext = params.format.startsWith('.') ? params.format : `.${params.format}`;
-  const baseName = params.filename.toLowerCase().endsWith(ext) ? params.filename : `${params.filename}${ext}`;
+  const fmt = String(params.format || 'txt').toLowerCase().replace(/^\./, '');
+  if (fmt === 'doc' || fmt === 'xls' || fmt === 'ppt') throw new Error(`Legacy binary ".${fmt}" files cannot be created directly. Use ".${fmt}x" instead.`);
+  const ext = `.${fmt}`;
+  const rawBase = sanitizeSafeFilename(params.filename || `document${ext}`, `document${ext}`);
+  const baseName = rawBase.toLowerCase().endsWith(ext) ? rawBase : `${rawBase}${ext}`;
+  const docInput = { title: params.title, subtitle: params.subtitle, author: params.author, content: params.content, template: params.template, theme: params.theme, includeCoverPage: params.includeCoverPage, includeToc: params.includeToc, includePageNumbers: params.includePageNumbers, headerText: params.headerText, footerText: params.footerText, bibliography: params.bibliography, pageSize: params.pageSize };
 
-  if (params.format === 'xlsx') {
-    const ExcelJS = await loadExcelJS();
-    const wb = new ExcelJS.Workbook();
-    wb.creator = 'Adi AI';
-    wb.created = new Date();
-    const sheets = params.sheets && params.sheets.length > 0 ? params.sheets : [{ name: 'Sheet1', headers: ['Content'], rows: [[params.content || '']] }];
-    for (const s of sheets) {
-      const ws = wb.addWorksheet(s.name || 'Sheet1');
-      if (Array.isArray(s.headers) && s.headers.length > 0) {
-        const hdr = ws.addRow(s.headers);
-        hdr.font = { bold: true };
-      }
-      for (const r of s.rows || []) {
-        ws.addRow(Array.isArray(r) ? r : [r]);
-      }
-      ws.columns.forEach((c) => {
-        c.width = 20;
-      });
-    }
-    const buf = Buffer.from(await wb.xlsx.writeBuffer());
+  if (fmt === 'xlsx') {
+    const sheets: SheetSpec[] = params.sheets?.length ? params.sheets : [{ name: 'Sheet1', headers: ['Content'], rows: [[params.content || '']] }];
+    return saveUserFileBuffer(userId, baseName, await renderStyledXlsxBuffer({ title: params.title, creator: params.author || 'Adi AI', sheets, includeSummarySheet: params.includeSummarySheet }));
+  }
+  if (fmt === 'ods') {
+    const sheets: SheetSpec[] = params.sheets?.length ? params.sheets : [{ name: 'Sheet1', headers: ['Content'], rows: [[params.content || '']] }];
+    return saveUserFileBuffer(userId, baseName, await renderOdsBuffer(sheets));
+  }
+  if (fmt === 'docx') return saveUserFileBuffer(userId, baseName, await renderStyledDocxBuffer(docInput));
+  if (fmt === 'odt') return saveUserFileBuffer(userId, baseName, await renderOdtBuffer(docInput));
+  if (fmt === 'epub') return saveUserFileBuffer(userId, baseName, await renderEpubBuffer(docInput));
+  if (fmt === 'rtf') return saveUserFileBuffer(userId, baseName, Buffer.from(renderRtfContent(docInput), 'utf8'));
+  if (fmt === 'html' || fmt === 'htm') {
+    const rawContent = String(params.content || '');
+    return saveUserFileBuffer(userId, baseName, Buffer.from(/^\s*<!doctype html|<html/i.test(rawContent) ? rawContent : renderStyledHtml(docInput), 'utf8'));
+  }
+  if (fmt === 'pptx') {
+    const slides: SlideSpec[] = params.slides?.length ? params.slides : [{ title: params.title || 'Presentation', subtitle: params.subtitle, bullets: String(params.content || 'Generated by Adi AI').split('\n').filter(Boolean) }];
+    return saveUserFileBuffer(userId, baseName, await renderStyledPptxBuffer({ title: params.title, subtitle: params.subtitle, author: params.author, theme: params.slideTheme || 'indigo', aspectRatio: params.aspectRatio || '16:9', slides }));
+  }
+  if (fmt === 'odp') {
+    const slides: SlideSpec[] = params.slides?.length ? params.slides : [{ title: params.title || 'Presentation', bullets: String(params.content || '').split('\n').filter(Boolean) }];
+    return saveUserFileBuffer(userId, baseName, await renderOdpBuffer({ title: params.title, slides }));
+  }
+  if (fmt === 'pdf') {
+    const buf = params.presentationPdf && params.slides?.length ? renderPresentationPdfBuffer({ title: params.title, subtitle: params.subtitle, theme: params.slideTheme || 'indigo', slides: params.slides }) : renderStyledPdfBuffer(docInput);
     return saveUserFileBuffer(userId, baseName, buf);
   }
-
-  if (params.format === 'docx') {
-    const zip = new JSZip();
-    const paragraphs = String(params.content || params.title || '')
-      .split('\n')
-      .map((line) => `<w:p><w:r><w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r></w:p>`)
-      .join('');
-    zip.file(
-      '[Content_Types].xml',
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
-    );
-    zip.file(
-      '_rels/.rels',
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
-    );
-    zip.file(
-      'word/document.xml',
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${
-        params.title
-          ? `<w:p><w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>${escapeXml(params.title)}</w:t></w:r></w:p>`
-          : ''
-      }${paragraphs}<w:sectPr/></w:body></w:document>`
-    );
-    const buf = await zip.generateAsync({ type: 'nodebuffer' });
-    return saveUserFileBuffer(userId, baseName, buf);
-  }
-
-  if (params.format === 'pptx') {
-    const zip = new JSZip();
-    const slides =
-      params.slides && params.slides.length > 0
-        ? params.slides
-        : [
-            {
-              title: params.title || 'Presentation',
-              bullets: String(params.content || 'Generated by Adi AI').split('\n').filter(Boolean),
-            },
-          ];
-
-    const slideOverrides = slides
-      .map(
-        (_, i) =>
-          `<Override PartName="/ppt/slides/slide${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`
-      )
-      .join('');
-    zip.file(
-      '[Content_Types].xml',
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>${slideOverrides}</Types>`
-    );
-    zip.file(
-      '_rels/.rels',
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`
-    );
-    const sldIds = slides.map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 1}"/>`).join('');
-    zip.file(
-      'ppt/presentation.xml',
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>${sldIds}</p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>`
-    );
-    const presRels = slides
-      .map(
-        (_, i) =>
-          `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`
-      )
-      .join('');
-    zip.file(
-      'ppt/_rels/presentation.xml.rels',
-      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels}</Relationships>`
-    );
-
-    slides.forEach((s, i) => {
-      const bulletXml = (s.bullets || [])
-        .map((b) => `<a:p><a:r><a:t>• ${escapeXml(b)}</a:t></a:r></a:p>`)
-        .join('');
-      zip.file(
-        `ppt/slides/slide${i + 1}.xml`,
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="457200"/><a:ext cx="8229600" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr b="1" sz="2800"/><a:t>${escapeXml(s.title)}</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="4572000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>${bulletXml}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>`
-      );
-    });
-    const buf = await zip.generateAsync({ type: 'nodebuffer' });
-    return saveUserFileBuffer(userId, baseName, buf);
-  }
-
-  if (params.format === 'pdf') {
-    const doc = new jsPDF({ unit: 'pt', format: 'letter' });
-    let y = 50;
-    if (params.title) {
-      doc.setFontSize(16);
-      doc.text(params.title, 45, y);
-      y += 28;
-    }
-    doc.setFontSize(11);
-    const wrapped = doc.splitTextToSize(String(params.content || ''), 520);
-    for (const line of wrapped) {
-      if (y > 740) {
-        doc.addPage();
-        y = 50;
-      }
-      doc.text(String(line), 45, y);
-      y += 16;
-    }
-    const buf = Buffer.from(doc.output('arraybuffer'));
-    return saveUserFileBuffer(userId, baseName, buf);
-  }
-
-  if (params.format === 'csv' && params.sheets?.[0]) {
+  if (fmt === 'srt' || fmt === 'vtt') return saveUserFileBuffer(userId, baseName, Buffer.from(renderSubtitles(String(params.content || ''), fmt), 'utf8'));
+  if (fmt === 'csv' && params.sheets?.[0]) {
     const s = params.sheets[0];
-    const allRows = [s.headers, ...(s.rows || [])];
-    const csv = allRows
-      .map((r) => r.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(','))
-      .join('\n');
-    return saveUserFileBuffer(userId, baseName, Buffer.from(csv, 'utf8'));
+    return saveUserFileBuffer(userId, baseName, Buffer.from([s.headers, ...(s.rows || [])].map((r) => r.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n'), 'utf8'));
   }
-
   return saveUserFileBuffer(userId, baseName, Buffer.from(String(params.content || ''), 'utf8'));
 }
 
-export async function convertUserFile(
-  userId: string,
-  fileId: string,
-  targetFormat: 'txt' | 'md' | 'json' | 'csv' | 'xlsx' | 'docx' | 'pdf' | 'pptx'
-): Promise<StoredFileRecord> {
+function extractMarkdownTablesFromText(text: string): SheetSpec[] {
+  const lines = String(text || '').split('\n');
+  const sheets: SheetSpec[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].includes('|') && i + 1 < lines.length && /^\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1].trim())) {
+      const splitRow = (r: string) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      const headers = splitRow(lines[i]); i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim().length > 0) { rows.push(splitRow(lines[i])); i++; }
+      if (headers.length > 0) sheets.push({ name: `Table${sheets.length + 1}`, headers, rows, includeTotalsRow: true });
+      continue;
+    }
+    i++;
+  }
+  return sheets;
+}
+
+export async function convertUserFile(userId: string, fileId: string, targetFormat: string): Promise<StoredFileRecord> {
   const record = getUserFileRecord(userId, fileId);
   if (!record) throw new Error('Source file not found or access denied.');
+  const tgt = String(targetFormat || '').toLowerCase().replace(/^\./, '');
+  if (tgt === 'doc' || tgt === 'xls' || tgt === 'ppt') throw new Error(`Cannot export to legacy binary ".${tgt}". Export to ".${tgt}x" instead.`);
   const base = path.basename(record.filename, record.ext);
   const readRes = await readFilePaginated(userId, fileId, { page: 1, pageSize: 200 });
-  const text = await extractFullDocumentText(userId, fileId, 100_000);
+  const text = await extractFullDocumentText(userId, fileId, 120_000);
 
-  if (targetFormat === 'json') {
-    const payload = readRes.tables?.length ? { tables: readRes.tables } : { filename: record.filename, text };
-    return generateDocumentFile(userId, { format: 'json', filename: `${base}.json`, content: JSON.stringify(payload, null, 2) });
+  if (tgt === 'json') return generateDocumentFile(userId, { format: 'json', filename: `${base}.json`, content: JSON.stringify(readRes.tables?.length ? { tables: readRes.tables } : { filename: record.filename, text }, null, 2) });
+  if (tgt === 'xlsx' || tgt === 'ods') {
+    const detected = readRes.tables?.length ? readRes.tables : extractMarkdownTablesFromText(text);
+    const sheets: SheetSpec[] = detected.length > 0 ? detected.map((t: any, idx: number) => ({ name: t.name || `Sheet${idx + 1}`, headers: t.headers || ['Content'], rows: t.rows || [] })) : [{ name: 'Extracted', headers: ['Line', 'Content'], rows: text.split('\n').filter((l) => l.trim().length > 0).slice(0, 500).map((l, idx) => [idx + 1, l.trim()]) }];
+    return generateDocumentFile(userId, { format: tgt, filename: `${base}.${tgt}`, sheets });
   }
-  if (targetFormat === 'xlsx' && readRes.tables?.length) {
-    return generateDocumentFile(userId, { format: 'xlsx', filename: `${base}.xlsx`, sheets: readRes.tables });
+  if (tgt === 'csv' && readRes.tables?.length) return generateDocumentFile(userId, { format: 'csv', filename: `${base}.csv`, sheets: readRes.tables });
+  if (tgt === 'pptx' || tgt === 'odp') {
+    const sections = text.split(/(?:\n#{1,2}\s+|\n--- Slide |\n--- Page )/i).filter((s) => s.trim().length > 0);
+    const slides: SlideSpec[] = sections.slice(0, 25).map((sec, idx) => { const lines = sec.split('\n').map((l) => l.trim()).filter(Boolean); return { title: (lines[0] || `Slide ${idx + 1}`).replace(/^-+\s*/, '').replace(/\s*-+$/, '').slice(0, 80), bullets: lines.slice(1, 8).map((l) => l.replace(/^[-*•]\s*/, '')) }; });
+    return generateDocumentFile(userId, { format: tgt, filename: `${base}.${tgt}`, title: base, slides });
   }
-  if (targetFormat === 'csv' && readRes.tables?.length) {
-    return generateDocumentFile(userId, { format: 'csv', filename: `${base}.csv`, sheets: readRes.tables });
+  return generateDocumentFile(userId, { format: tgt, filename: `${base}.${tgt}`, title: base, content: text });
+}
+
+export async function buildStructuredFilePreview(userId: string, fileId: string) {
+  const record = getUserFileRecord(userId, fileId);
+  if (!record) throw new Error('File not found or access denied.');
+  const absPath = resolveUserFilePath(userId, record.relativePath);
+  const ext = record.ext.toLowerCase();
+  if (ext === '.xlsx') {
+    const sheets = await parseXlsxForPreview(absPath);
+    return { kind: 'spreadsheet', record, sheetCount: sheets.length, sheets, stats: sheets.map((s) => ({ name: s.name, rowCount: s.rows.length, formulas: s.formulas, columns: summarizeSheetStatistics(s) })) };
   }
-  return generateDocumentFile(userId, { format: targetFormat, filename: `${base}.${targetFormat}`, title: base, content: text });
+  if (ext === '.docx') {
+    const mammoth = await loadMammoth();
+    const buf = fs.readFileSync(absPath);
+    const htmlRes = await mammoth.convertToHtml({ buffer: buf });
+    const rawRes = await mammoth.extractRawText({ buffer: buf });
+    return { kind: 'docx', record, html: htmlRes.value || '', text: rawRes.value || '', wordCount: (rawRes.value || '').split(/\s+/).filter(Boolean).length };
+  }
+  if (ext === '.pptx') {
+    const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
+    const slideNames = Object.keys(zip.files).filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const slides: Array<{ index: number; title: string; body: string[]; notes?: string }> = [];
+    for (let i = 0; i < slideNames.length; i++) {
+      const lines = stripXmlTags(await zip.file(slideNames[i])!.async('string')).split('\n').map((l) => l.trim()).filter(Boolean);
+      const notePath = `ppt/notesSlides/notesSlide${i + 1}.xml`;
+      slides.push({ index: i + 1, title: lines[0] || `Slide ${i + 1}`, body: lines.slice(1), notes: zip.file(notePath) ? stripXmlTags(await zip.file(notePath)!.async('string')) || undefined : undefined });
+    }
+    return { kind: 'presentation', record, slideCount: slides.length, slides };
+  }
+  if (ext === '.pdf') {
+    const paged = await readFilePaginated(userId, fileId, { page: 1, pageSize: 10 });
+    return { kind: 'pdf', record, pageCount: paged.totalItems, text: paged.text };
+  }
+  if (['.zip', '.epub', '.odt', '.ods', '.odp'].includes(ext)) {
+    const buf = fs.readFileSync(absPath);
+    const safety = inspectZipSafety(await JSZip.loadAsync(buf), buf.length);
+    return { kind: 'archive', record, entries: safety.entries, totalUncompressed: safety.totalUncompressed };
+  }
+  return { kind: 'text', record, ...(await readFilePaginated(userId, fileId, { page: 1, pageSize: 200 })) };
 }
 
 export async function createZipArchiveFromUserFiles(

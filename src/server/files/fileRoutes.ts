@@ -1,141 +1,85 @@
 import express, { Router } from 'express';
+import { listRegisteredFormats } from '../../shared/fileFormatRegistry.js';
 import { requireAuthenticatedCaller } from '../security/firebaseAuth.js';
-import {
-  appendUploadChunk,
-  compareDocuments,
-  convertUserFile,
-  createZipArchiveFromUserFiles,
-  deleteUserFile,
-  enqueueFileJob,
-  extractFullDocumentText,
-  generateDocumentFile,
-  getFileJob,
-  getUserFileRecord,
-  getUserFileStream,
-  listUserFiles,
-  readFilePaginated,
-  saveUserFileBuffer,
-  searchInsideDocument,
-} from './fileIntelligenceEngine.js';
 import { emitBackendNotificationSafe } from '../notifications/notificationService.js';
+import { buildProjectZipBuffer } from './codeFileEngine.js';
+import { annotatePdfFile, compressPdfFile, editUserFile, mergePdfFiles, splitPdfFile } from './fileEditingService.js';
+import {
+  appendUploadChunk, buildStructuredFilePreview, compareDocuments, convertUserFile, createZipArchiveFromUserFiles,
+  deleteUserFile, enqueueFileJob, extractFullDocumentText, generateDocumentFile, getFileJob, getUserFileRecord,
+  getUserFileStream, listUserFiles, readFilePaginated, renameUserFile, saveUserFileBuffer, searchInsideDocument,
+} from './fileIntelligenceEngine.js';
+import { buildContentDisposition, mintSignedDownloadToken, validateUploadedFile, verifySignedDownloadToken } from './fileSecurityService.js';
+import { cleanupExpiredTempFiles, listFileVersions, recordFileVersion } from './fileVersionService.js';
 
-export interface FileRoutesOptions {
-  authAdmin?: any;
+export interface FileRoutesOptions { authAdmin?: any; }
+
+function attachDownloadMeta(file: any, userId: string) {
+  const { token, expiresAt } = mintSignedDownloadToken(userId, file.id);
+  return { ...file, downloadUrl: `/api/files/${file.id}/download`, signedDownloadUrl: `/api/files/${file.id}/download?token=${encodeURIComponent(token)}`, expiresAt };
 }
 
 export function createFileRoutes(options: FileRoutesOptions = {}): Router {
   const router = Router();
   const authAdmin = options.authAdmin;
 
+  router.get('/api/files/formats', (_req, res) => { res.json({ formats: listRegisteredFormats() }); });
+
   router.get('/api/files', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
-    if (caller.authType !== 'firebase') {
-      return res.status(401).json({ error: 'Sign in required to access saved files.' });
-    }
+    if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to access saved files.' });
     res.json({ files: listUserFiles(caller.userId) });
   });
 
-  // Upload via JSON base64 or UTF-8 text OR chunked upload parameters
   router.post('/api/files/upload', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
-    if (caller.authType !== 'firebase') {
-      return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
-    }
+    if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
     try {
       const body = req.body || {};
       const filename = body.filename || body.fileName;
-      const content = body.content;
-      const contentBase64 = body.contentBase64 || body.base64;
-      const mimeType = body.mimeType;
-      const folder = body.folder;
-      const uploadId = body.uploadId;
-      const isFinal = body.isFinal;
-      if (!filename || typeof filename !== 'string') {
-        return res.status(400).json({ error: 'filename is required' });
+      if (!filename || typeof filename !== 'string') return res.status(400).json({ error: 'filename is required' });
+      const buffer = (body.contentBase64 || body.base64)
+        ? Buffer.from(String(body.contentBase64 || body.base64).replace(/^data:[^;]+;base64,/, ''), 'base64')
+        : Buffer.from(String(body.content ?? ''), 'utf8');
+      const validated = validateUploadedFile(filename, buffer.length);
+      if (body.uploadId) {
+        const chunkRes = appendUploadChunk(caller.userId, String(body.uploadId), validated.safeFilename, buffer, body.isFinal !== false, body.mimeType || validated.mimeType);
+        return res.json({ success: true, ...chunkRes, ...(chunkRes.record ? { file: attachDownloadMeta(chunkRes.record, caller.userId) } : {}) });
       }
-      const buffer = contentBase64
-        ? Buffer.from(String(contentBase64).replace(/^data:[^;]+;base64,/, ''), 'base64')
-        : Buffer.from(String(content ?? ''), 'utf8');
-
-      if (uploadId) {
-        const chunkRes = appendUploadChunk(
-          caller.userId,
-          String(uploadId),
-          filename,
-          buffer,
-          isFinal !== false,
-          mimeType
-        );
-        return res.json({
-          success: true,
-          ...chunkRes,
-          ...(chunkRes.record ? { file: { ...chunkRes.record, downloadUrl: `/api/files/${chunkRes.record.id}/download` } } : {}),
-        });
-      }
-
-      const record = saveUserFileBuffer(caller.userId, filename, buffer, { mimeType, folder });
-      emitBackendNotificationSafe({
-        userId: caller.userId,
-        eventId: `file_up_${record.id}`,
-        category: 'library',
-        eventType: 'upload_completed',
-        title: 'File uploaded',
-        body: `${record.filename} is ready in your Library.`,
-        deepLink: '/?view=gallery',
-        metadata: { fileId: record.id },
-      });
-      return res.status(201).json({
-        success: true,
-        file: { ...record, downloadUrl: `/api/files/${record.id}/download` },
-      });
-    } catch (err: any) {
-      return res.status(400).json({ error: err?.message || 'File upload failed' });
-    }
+      const record = saveUserFileBuffer(caller.userId, validated.safeFilename, buffer, { mimeType: body.mimeType || validated.mimeType, folder: body.folder });
+      emitBackendNotificationSafe({ userId: caller.userId, eventId: `file_up_${record.id}`, category: 'library', eventType: 'upload_completed', title: 'File uploaded', body: `${record.filename} is ready in your Library.`, deepLink: '/?view=gallery', metadata: { fileId: record.id } });
+      return res.status(201).json({ success: true, file: attachDownloadMeta(record, caller.userId) });
+    } catch (err: any) { return res.status(400).json({ error: err?.message || 'File upload failed' }); }
   });
 
-  // Raw binary streaming upload endpoint
-  router.post(
-    '/api/files/upload-stream',
-    express.raw({ type: '*/*', limit: '50mb' }),
-    async (req, res) => {
-      const caller = await requireAuthenticatedCaller(req, res, authAdmin);
-      if (!caller) return;
-      if (caller.authType !== 'firebase') {
-        return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
-      }
-      try {
-        const filename = String(req.headers['x-file-name'] || 'upload.bin');
-        const mimeType = String(req.headers['x-file-mime'] || req.headers['content-type'] || 'application/octet-stream');
-        const uploadId = String(req.headers['x-upload-id'] || '');
-        const isFinal = req.headers['x-upload-final'] !== 'false';
-        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+  router.post('/api/files/upload-stream', express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
+    try {
+      const validated = validateUploadedFile(String(req.headers['x-file-name'] || 'upload.bin'), Buffer.isBuffer(req.body) ? req.body.length : Buffer.byteLength(req.body || ''));
+      const mimeType = String(req.headers['x-file-mime'] || req.headers['content-type'] || validated.mimeType);
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      const uploadId = String(req.headers['x-upload-id'] || '');
+      if (uploadId) return res.json({ success: true, ...appendUploadChunk(caller.userId, uploadId, validated.safeFilename, buf, req.headers['x-upload-final'] !== 'false', mimeType) });
+      return res.status(201).json({ success: true, file: attachDownloadMeta(saveUserFileBuffer(caller.userId, validated.safeFilename, buf, { mimeType }), caller.userId) });
+    } catch (err: any) { return res.status(400).json({ error: err?.message || 'Streaming upload failed' }); }
+  });
 
-        if (uploadId) {
-          const chunkRes = appendUploadChunk(caller.userId, uploadId, filename, buf, isFinal, mimeType);
-          return res.json({ success: true, ...chunkRes });
-        }
-        const record = saveUserFileBuffer(caller.userId, filename, buf, { mimeType });
-        return res.status(201).json({ success: true, file: record });
-      } catch (err: any) {
-        return res.status(400).json({ error: err?.message || 'Streaming upload failed' });
-      }
-    }
-  );
+  router.post('/api/files/:fileId/preview', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    try { res.json(await buildStructuredFilePreview(caller.userId, req.params.fileId)); }
+    catch (err: any) { res.status(404).json({ error: err?.message || 'Preview failed' }); }
+  });
 
   router.get('/api/files/:fileId/read', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
-    try {
-      const page = Number(req.query.page || 1);
-      const pageSize = Number(req.query.pageSize || 50);
-      const extractImages = req.query.extractImages === 'true';
-      const result = await readFilePaginated(caller.userId, req.params.fileId, { page, pageSize, extractImages });
-      res.json(result);
-    } catch (err: any) {
-      res.status(404).json({ error: err?.message || 'Failed to read file' });
-    }
+    try { res.json(await readFilePaginated(caller.userId, req.params.fileId, { page: Number(req.query.page || 1), pageSize: Number(req.query.pageSize || 50), extractImages: req.query.extractImages === 'true' })); }
+    catch (err: any) { res.status(404).json({ error: err?.message || 'Failed to read file' }); }
   });
 
   router.post('/api/files/:fileId/extract', async (req, res) => {
@@ -146,28 +90,16 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
       if (!rec) return res.status(404).json({ error: 'File not found or access denied.' });
       const offset = typeof req.body?.offset === 'number' ? req.body.offset : 0;
       const limit = typeof req.body?.limit === 'number' ? req.body.limit : 50;
-      const page = Math.floor(Math.max(0, offset) / Math.max(1, limit)) + 1;
-      const extracted = await readFilePaginated(caller.userId, req.params.fileId, {
-        page,
-        pageSize: limit,
-        extractImages: Boolean(req.body?.extractImages),
-      });
+      const extracted = await readFilePaginated(caller.userId, req.params.fileId, { page: Math.floor(Math.max(0, offset) / Math.max(1, limit)) + 1, pageSize: limit, extractImages: Boolean(req.body?.extractImages) });
       res.json({ file: rec, extracted });
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Extraction failed' });
-    }
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'Extraction failed' }); }
   });
 
   router.post('/api/files/:fileId/search', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
-    try {
-      const { query, maxMatches } = req.body || {};
-      const result = await searchInsideDocument(caller.userId, req.params.fileId, String(query || ''), maxMatches);
-      res.json(result);
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Search failed' });
-    }
+    try { res.json(await searchInsideDocument(caller.userId, req.params.fileId, String(req.body?.query || ''), req.body?.maxMatches)); }
+    catch (err: any) { res.status(400).json({ error: err?.message || 'Search failed' }); }
   });
 
   router.post('/api/files/:fileId/summarize', async (req, res) => {
@@ -178,20 +110,8 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
       if (!rec) return res.status(404).json({ error: 'File not found' });
       const text = await extractFullDocumentText(caller.userId, req.params.fileId, 60_000);
       const lines = text.split('\n').filter((l) => l.trim().length > 0);
-      const words = text.split(/\s+/).filter(Boolean).length;
-      const preview = lines.slice(0, 12).join('\n');
-      res.json({
-        fileId: rec.id,
-        filename: rec.filename,
-        format: rec.format,
-        size: rec.size,
-        lineCount: lines.length,
-        wordCount: words,
-        excerpt: preview,
-      });
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Summarization failed' });
-    }
+      res.json({ fileId: rec.id, filename: rec.filename, format: rec.format, size: rec.size, lineCount: lines.length, wordCount: text.split(/\s+/).filter(Boolean).length, excerpt: lines.slice(0, 12).join('\n') });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'Summarization failed' }); }
   });
 
   router.post('/api/files/compare', async (req, res) => {
@@ -200,11 +120,8 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     try {
       const { fileIdA, fileIdB } = req.body || {};
       if (!fileIdA || !fileIdB) return res.status(400).json({ error: 'fileIdA and fileIdB are required' });
-      const diff = await compareDocuments(caller.userId, String(fileIdA), String(fileIdB));
-      res.json(diff);
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Comparison failed' });
-    }
+      res.json(await compareDocuments(caller.userId, String(fileIdA), String(fileIdB)));
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'Comparison failed' }); }
   });
 
   router.post('/api/files/generate', async (req, res) => {
@@ -212,31 +129,26 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     if (!caller) return;
     try {
       const body = req.body || {};
-      const format = body.format;
       const filename = body.filename || body.fileName;
-      const { title, content, sheets, slides, asyncJob } = body;
-      if (!format || !filename) return res.status(400).json({ error: 'format and filename are required' });
-      if (asyncJob) {
-        const job = enqueueFileJob(caller.userId, 'convert', () =>
-          generateDocumentFile(caller.userId, { format, filename, title, content, sheets, slides })
-        );
-        return res.status(202).json({ job });
-      }
-      const file = await generateDocumentFile(caller.userId, { format, filename, title, content, sheets, slides });
-      emitBackendNotificationSafe({
-        userId: caller.userId,
-        eventId: `file_gen_${file.id}`,
-        category: 'library',
-        eventType: 'document_generated',
-        title: 'Document ready',
-        body: `${file.filename} has been generated.`,
-        deepLink: '/?view=gallery',
-        metadata: { fileId: file.id, format },
-      });
-      res.status(201).json({ success: true, file: { ...file, downloadUrl: `/api/files/${file.id}/download` } });
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Document generation failed' });
-    }
+      if (!body.format || !filename) return res.status(400).json({ error: 'format and filename are required' });
+      const genParams = { ...body, format: String(body.format), filename: String(filename) };
+      if (body.asyncJob) return res.status(202).json({ job: enqueueFileJob(caller.userId, 'convert', () => generateDocumentFile(caller.userId, genParams)) });
+      const file = await generateDocumentFile(caller.userId, genParams);
+      emitBackendNotificationSafe({ userId: caller.userId, eventId: `file_gen_${file.id}`, category: 'library', eventType: 'document_generated', title: 'Document ready', body: `${file.filename} has been generated.`, deepLink: '/?view=gallery', metadata: { fileId: file.id, format: body.format } });
+      res.status(201).json({ success: true, file: attachDownloadMeta(file, caller.userId) });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'Document generation failed' }); }
+  });
+
+  router.post('/api/files/project', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    try {
+      const { projectName, files, description, includeReadme } = req.body || {};
+      if (!projectName || !Array.isArray(files)) return res.status(400).json({ error: 'projectName and files array are required' });
+      const built = await buildProjectZipBuffer(String(projectName), files, { description, includeReadme });
+      const record = saveUserFileBuffer(caller.userId, String(projectName).toLowerCase().endsWith('.zip') ? String(projectName) : `${projectName}.zip`, built.buffer, { mimeType: 'application/zip' });
+      res.status(201).json({ success: true, file: attachDownloadMeta(record, caller.userId), fileCount: built.fileCount, filePaths: built.filePaths, validationIssues: built.validationIssues });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'Project packaging failed' }); }
   });
 
   router.post('/api/files/convert', async (req, res) => {
@@ -245,20 +157,77 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     try {
       const { fileId, targetFormat, asyncJob } = req.body || {};
       if (!fileId || !targetFormat) return res.status(400).json({ error: 'fileId and targetFormat are required' });
-      if (asyncJob) {
-        const job = enqueueFileJob(
-          caller.userId,
-          'convert',
-          () => convertUserFile(caller.userId, String(fileId), targetFormat),
-          String(fileId)
-        );
-        return res.status(202).json({ job });
-      }
+      if (asyncJob) return res.status(202).json({ job: enqueueFileJob(caller.userId, 'convert', () => convertUserFile(caller.userId, String(fileId), targetFormat), String(fileId)) });
       const file = await convertUserFile(caller.userId, String(fileId), targetFormat);
-      res.status(201).json({ success: true, file: { ...file, downloadUrl: `/api/files/${file.id}/download` } });
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'Conversion failed' });
-    }
+      recordFileVersion(caller.userId, { fileId: file.id, parentFileId: String(fileId), filename: file.filename, changeSummary: `Converted to ${String(targetFormat).toUpperCase()}` });
+      res.status(201).json({ success: true, file: attachDownloadMeta(file, caller.userId) });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'Conversion failed' }); }
+  });
+
+  router.post('/api/files/:fileId/edit', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    try {
+      const edited = await editUserFile(caller.userId, req.params.fileId, req.body || {});
+      const version = recordFileVersion(caller.userId, { fileId: edited.file.id, parentFileId: edited.parentFileId, filename: edited.file.filename, changeSummary: edited.summary, promptOrigin: typeof req.body?.instruction === 'string' ? req.body.instruction : undefined });
+      res.status(201).json({ success: true, file: attachDownloadMeta(edited.file, caller.userId), summary: edited.summary, version });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'File edit failed' }); }
+  });
+
+  router.patch('/api/files/:fileId', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    const newFilename = String(req.body?.filename || req.body?.name || '').trim();
+    if (!newFilename) return res.status(400).json({ error: 'filename is required' });
+    const updated = renameUserFile(caller.userId, req.params.fileId, newFilename);
+    if (!updated) return res.status(404).json({ error: 'File not found' });
+    res.json({ success: true, file: attachDownloadMeta(updated, caller.userId) });
+  });
+
+  router.get('/api/files/:fileId/versions', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    if (!getUserFileRecord(caller.userId, req.params.fileId)) return res.status(404).json({ error: 'File not found' });
+    res.json({ versions: listFileVersions(caller.userId, req.params.fileId) });
+  });
+
+  router.post('/api/files/pdf/merge', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    try {
+      const result = await mergePdfFiles(caller.userId, Array.isArray(req.body?.fileIds) ? req.body.fileIds.map(String) : [], req.body?.outputFilename);
+      res.status(201).json({ success: true, file: attachDownloadMeta(result.file, caller.userId), pageCount: result.pageCount, sourceCount: result.sourceCount });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF merge failed' }); }
+  });
+
+  router.post('/api/files/pdf/split', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    try {
+      if (!req.body?.fileId) return res.status(400).json({ error: 'fileId is required' });
+      const result = await splitPdfFile(caller.userId, String(req.body.fileId), String(req.body.ranges || ''));
+      res.status(201).json({ success: true, files: result.files.map((f) => attachDownloadMeta(f, caller.userId)), originalPageCount: result.originalPageCount });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF split failed' }); }
+  });
+
+  router.post('/api/files/pdf/compress', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    try {
+      if (!req.body?.fileId) return res.status(400).json({ error: 'fileId is required' });
+      const result = await compressPdfFile(caller.userId, String(req.body.fileId));
+      res.status(201).json({ success: true, file: attachDownloadMeta(result.file, caller.userId), originalBytes: result.originalBytes, compressedBytes: result.compressedBytes, savedBytes: result.savedBytes, savedPct: result.savedPct });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF compression failed' }); }
+  });
+
+  router.post('/api/files/pdf/annotate', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    try {
+      if (!req.body?.fileId) return res.status(400).json({ error: 'fileId is required' });
+      const result = await annotatePdfFile(caller.userId, String(req.body.fileId), req.body);
+      res.status(201).json({ success: true, file: attachDownloadMeta(result.file, caller.userId), pageCount: result.pageCount, summary: result.summary });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF annotation failed' }); }
   });
 
   router.post('/api/files/zip', async (req, res) => {
@@ -266,14 +235,24 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     if (!caller) return;
     try {
       const { archiveName, fileIds } = req.body || {};
-      if (!archiveName || !Array.isArray(fileIds)) {
-        return res.status(400).json({ error: 'archiveName and fileIds array are required' });
-      }
-      const file = await createZipArchiveFromUserFiles(caller.userId, String(archiveName), fileIds.map(String));
-      res.status(201).json({ success: true, file: { ...file, downloadUrl: `/api/files/${file.id}/download` } });
-    } catch (err: any) {
-      res.status(400).json({ error: err?.message || 'ZIP creation failed' });
-    }
+      if (!archiveName || !Array.isArray(fileIds)) return res.status(400).json({ error: 'archiveName and fileIds array are required' });
+      res.status(201).json({ success: true, file: attachDownloadMeta(await createZipArchiveFromUserFiles(caller.userId, String(archiveName), fileIds.map(String)), caller.userId) });
+    } catch (err: any) { res.status(400).json({ error: err?.message || 'ZIP creation failed' }); }
+  });
+
+  router.post('/api/files/:fileId/signed-url', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    const rec = getUserFileRecord(caller.userId, req.params.fileId);
+    if (!rec) return res.status(404).json({ error: 'File not found or access denied.' });
+    const { token, expiresAt } = mintSignedDownloadToken(caller.userId, rec.id, typeof req.body?.ttlMs === 'number' ? req.body.ttlMs : undefined);
+    res.json({ success: true, url: `/api/files/${rec.id}/download?token=${encodeURIComponent(token)}`, expiresAt });
+  });
+
+  router.post('/api/files/cleanup', async (req, res) => {
+    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+    if (!caller) return;
+    res.json({ success: true, ...cleanupExpiredTempFiles(caller.userId, typeof req.body?.maxAgeMs === 'number' ? req.body.maxAgeMs : undefined) });
   });
 
   router.get('/api/files/jobs/:jobId', async (req, res) => {
@@ -285,26 +264,33 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
   });
 
   router.get('/api/files/:fileId/download', async (req, res) => {
-    const caller = await requireAuthenticatedCaller(req, res, authAdmin);
-    if (!caller) return;
-    if (caller.authType !== 'firebase') {
-      return res.status(401).json({ error: 'Sign in required to download saved files.' });
+    const tokenParam = typeof req.query.token === 'string' ? req.query.token : '';
+    let ownerUserId: string | null = null;
+    if (tokenParam) {
+      const verified = verifySignedDownloadToken(tokenParam, req.params.fileId);
+      if (!verified) return res.status(403).json({ error: 'Download link is invalid or has expired.' });
+      ownerUserId = verified.uid;
+    } else {
+      const caller = await requireAuthenticatedCaller(req, res, authAdmin);
+      if (!caller) return;
+      if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to download saved files.' });
+      ownerUserId = caller.userId;
     }
     try {
-      const { record, stream } = getUserFileStream(caller.userId, req.params.fileId);
+      const { record, stream } = getUserFileStream(ownerUserId, req.params.fileId);
+      const inline = req.query.inline === '1' || req.query.inline === 'true';
       res.setHeader('Content-Type', record.mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${record.filename.replace(/"/g, '')}"`);
+      res.setHeader('Content-Disposition', buildContentDisposition(record.filename, inline ? 'inline' : 'attachment'));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
       stream.pipe(res);
-    } catch (err: any) {
-      res.status(404).json({ error: err?.message || 'Download failed' });
-    }
+    } catch (err: any) { res.status(404).json({ error: err?.message || 'Download failed' }); }
   });
 
   router.delete('/api/files/:fileId', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
-    const deleted = deleteUserFile(caller.userId, req.params.fileId);
-    if (!deleted) return res.status(404).json({ error: 'File not found' });
+    if (!deleteUserFile(caller.userId, req.params.fileId)) return res.status(404).json({ error: 'File not found' });
     res.json({ success: true });
   });
 

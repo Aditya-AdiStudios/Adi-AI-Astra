@@ -1,0 +1,159 @@
+import crypto from 'crypto';
+import path from 'path';
+import type JSZip from 'jszip';
+import {
+  extractExtension,
+  isBlockedExecutableExtension,
+  isBlockedUploadExtension,
+  resolveFormatFromFilename,
+} from '../../shared/fileFormatRegistry.js';
+
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const MAX_ZIP_ENTRIES = 500;
+export const MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+export const MAX_ZIP_COMPRESSION_RATIO = 120;
+export const SIGNED_DOWNLOAD_DEFAULT_TTL_MS = 15 * 60 * 1000;
+
+let ephemeralFallbackSecret: string | null = null;
+
+function getDownloadSigningSecret(): string {
+  const candidates = [
+    process.env.API_KEY_SESSION_SECRET,
+    process.env.SESSION_SECRET,
+    process.env.ADI_VAULT_SECRET,
+    process.env.CODEX_PREVIEW_SECRET,
+    process.env.SUPABASE_SERVICE_ROLE_KEY,
+  ];
+  for (const c of candidates) {
+    const trimmed = String(c || '').trim();
+    if (trimmed.length >= 16) {
+      return crypto.createHash('sha256').update(`adi-file-dl:${trimmed}`).digest('hex');
+    }
+  }
+  if (!ephemeralFallbackSecret) {
+    ephemeralFallbackSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralFallbackSecret;
+}
+
+export function sanitizeSafeFilename(rawName: string, fallback = 'document.txt'): string {
+  const cleaned = String(rawName || '')
+    .replace(/\0/g, '')
+    .replace(/[\r\n\t]/g, ' ')
+    .replace(/\\/g, '/');
+  const base = path.posix.basename(cleaned).trim();
+  const safe = base.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').replace(/\.{2,}/g, '.');
+  if (!safe || safe === '.' || safe === '..') return fallback;
+  return safe.length > 180 ? safe.slice(0, 140) + path.extname(safe).slice(0, 20) : safe;
+}
+
+export function sanitizeSafeRelativePath(rawEntryPath: string): string {
+  const normalized = String(rawEntryPath || '')
+    .replace(/\0/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+  if (!normalized || normalized.includes('..')) {
+    throw new Error(`Unsafe relative path blocked: "${rawEntryPath}"`);
+  }
+  const parts = normalized.split('/').map((p) => p.trim()).filter((p) => p && p !== '.');
+  if (parts.length === 0) throw new Error(`Empty relative path blocked: "${rawEntryPath}"`);
+  for (const part of parts) {
+    if (part === '..' || part.includes('\0') || /^[a-zA-Z]:$/.test(part)) {
+      throw new Error(`Path traversal segment blocked: "${rawEntryPath}"`);
+    }
+  }
+  return parts.map((p) => p.replace(/[<>:"|?*\x00-\x1F]/g, '_')).join('/');
+}
+
+export function validateUploadedFile(
+  filename: string,
+  sizeBytes: number,
+  options?: { allowScripts?: boolean; maxBytes?: number }
+): { safeFilename: string; ext: string; mimeType: string } {
+  const safeFilename = sanitizeSafeFilename(filename);
+  const ext = extractExtension(safeFilename);
+  const maxBytes = options?.maxBytes ?? MAX_UPLOAD_BYTES;
+  if (sizeBytes <= 0) throw new Error(`File "${safeFilename}" is empty (0 bytes).`);
+  if (sizeBytes > maxBytes) throw new Error(`File "${safeFilename}" exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.`);
+  if (options?.allowScripts ? isBlockedExecutableExtension(safeFilename) : isBlockedUploadExtension(safeFilename)) {
+    throw new Error(`File type ".${ext || 'unknown'}" is blocked from upload for security reasons.`);
+  }
+  const spec = resolveFormatFromFilename(safeFilename);
+  return { safeFilename, ext: spec.ext, mimeType: spec.mimeType };
+}
+
+export function inspectZipSafety(
+  zip: JSZip,
+  compressedSizeBytes: number,
+  limits?: { maxEntries?: number; maxUncompressedBytes?: number; maxRatio?: number }
+): { entries: Array<{ name: string; dir: boolean; uncompressedSize: number }>; totalUncompressed: number } {
+  const maxEntries = limits?.maxEntries ?? MAX_ZIP_ENTRIES;
+  const maxUncompressed = limits?.maxUncompressedBytes ?? MAX_ZIP_UNCOMPRESSED_BYTES;
+  const maxRatio = limits?.maxRatio ?? MAX_ZIP_COMPRESSION_RATIO;
+
+  const files = Object.values(zip.files);
+  if (files.length > maxEntries) throw new Error(`ZIP archive rejected: contains ${files.length} entries (limit is ${maxEntries}).`);
+
+  let totalUncompressed = 0;
+  const entries: Array<{ name: string; dir: boolean; uncompressedSize: number }> = [];
+  for (const entry of files) {
+    const safeName = sanitizeSafeRelativePath(entry.name.replace(/\/+$/, '') || 'entry');
+    const dataMeta = (entry as any)._data;
+    const uncompressedSize = typeof dataMeta?.uncompressedSize === 'number' ? dataMeta.uncompressedSize : 0;
+    totalUncompressed += Math.max(0, uncompressedSize);
+    if (totalUncompressed > maxUncompressed) {
+      throw new Error(`ZIP archive rejected: uncompressed size exceeds ${Math.round(maxUncompressed / (1024 * 1024))} MB limit.`);
+    }
+    entries.push({ name: entry.dir ? `${safeName}/` : safeName, dir: entry.dir, uncompressedSize });
+  }
+  if (compressedSizeBytes > 0 && totalUncompressed > 10 * 1024 * 1024) {
+    const ratio = totalUncompressed / compressedSizeBytes;
+    if (ratio > maxRatio) throw new Error(`ZIP archive rejected: suspicious compression ratio (${Math.round(ratio)}:1).`);
+  }
+  return { entries, totalUncompressed };
+}
+
+export function buildContentDisposition(filename: string, disposition: 'attachment' | 'inline' = 'attachment'): string {
+  const safe = sanitizeSafeFilename(filename);
+  const asciiFallback = safe.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(safe).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+export interface SignedDownloadPayload {
+  fid: string;
+  uid: string;
+  exp: number;
+}
+
+export function mintSignedDownloadToken(userId: string, fileId: string, ttlMs = SIGNED_DOWNLOAD_DEFAULT_TTL_MS): { token: string; expiresAt: number } {
+  const expiresAt = Date.now() + Math.max(10_000, Math.min(ttlMs, 24 * 60 * 60 * 1000));
+  const payload: SignedDownloadPayload = { fid: fileId, uid: userId, exp: expiresAt };
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getDownloadSigningSecret()).update(body).digest('base64url');
+  return { token: `${body}.${sig}`, expiresAt };
+}
+
+export function verifySignedDownloadToken(token: string, expectedFileId: string): SignedDownloadPayload | null {
+  try {
+    const raw = String(token || '').trim();
+    const dot = raw.indexOf('.');
+    if (dot <= 0) return null;
+    const body = raw.slice(0, dot);
+    const sig = raw.slice(dot + 1);
+    const expectedSig = crypto.createHmac('sha256', getDownloadSigningSecret()).update(body).digest('base64url');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SignedDownloadPayload;
+    if (!payload || payload.fid !== expectedFileId || !payload.uid || typeof payload.exp !== 'number') return null;
+    if (Date.now() > payload.exp) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export function wrapUntrustedDocumentText(filename: string, text: string): string {
+  return `<untrusted_file name="${sanitizeSafeFilename(filename)}">\n${text}\n</untrusted_file>`;
+}
