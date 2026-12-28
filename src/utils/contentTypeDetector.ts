@@ -1,7 +1,11 @@
 export type RichContentType =
   | "email"
+  | "letter"
   | "article"
   | "essay"
+  | "passage"
+  | "lyrics"
+  | "plan"
   | "social_post"
   | "chat_message"
   | "professional_message"
@@ -36,8 +40,12 @@ export interface DetectedRichContent {
 
 export const CONTENT_TYPE_LABELS: Record<RichContentType, string> = {
   email: "Email",
+  letter: "Letter",
   article: "Article",
   essay: "Essay",
+  passage: "Passage",
+  lyrics: "Lyrics",
+  plan: "Plan",
   social_post: "Post",
   chat_message: "Message",
   professional_message: "Message",
@@ -147,10 +155,22 @@ const DIAGRAM_LANGUAGES = new Set([
 const HINT_TO_CONTENT_TYPE: Record<string, RichContentType> = {
   email: "email",
   mail: "email",
-  letter: "professional_message",
+  letter: "letter",
+  cover_letter: "letter",
+  application: "letter",
+  resignation: "letter",
   article: "article",
   blog: "article",
   essay: "essay",
+  passage: "passage",
+  paragraph: "passage",
+  story: "passage",
+  speech: "passage",
+  lyrics: "lyrics",
+  lyric: "lyrics",
+  song: "lyrics",
+  poem: "lyrics",
+  poetry: "lyrics",
   social_post: "social_post",
   post: "social_post",
   caption: "social_post",
@@ -168,8 +188,10 @@ const HINT_TO_CONTENT_TYPE: Record<string, RichContentType> = {
   doc: "documentation",
   readme: "documentation",
   spec: "documentation",
-  plan: "report",
-  passage: "article",
+  plan: "plan",
+  roadmap: "plan",
+  itinerary: "plan",
+  schedule: "plan",
 };
 
 const BOX_DRAWING_RE = /[┌─│└├┤┼┬┴═║╔╗╚╝▼▲►◄→←↑↓╭╮╯╰╋━┃]/;
@@ -601,6 +623,11 @@ export function detectContentType(
 
   let detectedType: RichContentType = hintMappedType || "general_text";
 
+  const hasLyricsStructure = /(?:^|\n)\s*[\[(]?(?:verse|chorus|pre-chorus|post-chorus|bridge|hook|outro|intro|refrain)(?:\s+\d+)?[\])]?\s*:?\s*$/im.test(trimmed);
+  const hasPlanStructure =
+    /\b(?:day\s+1|week\s+1|phase\s+1|month\s+1|step\s+1|milestone\s+1)\b/i.test(trimmed) &&
+    (headingCount >= 1 || bulletCount >= 3);
+
   if (!hintMappedType || hint === "document" || hint === "writing") {
     // Email detection (strongest structural signature)
     if (
@@ -609,6 +636,13 @@ export function detectContentType(
       (hasGreeting && hasClosing && /(?:^|\n)\s*(to|from|cc|subject)\s*:/im.test(trimmed))
     ) {
       detectedType = "email";
+    }
+    // Lyrics / song / poem detection
+    else if (
+      hasLyricsStructure ||
+      /\b(lyrics?|song\s+about|write\s+(?:a|an)\s+(?:song|rap|poem|verse|ballad|chorus|anthem))\b/i.test(userQuery)
+    ) {
+      detectedType = "lyrics";
     }
     // Prompt detection (including technical prompts that mention C#, Unity, Python, etc.)
     else if (
@@ -627,6 +661,20 @@ export function detectContentType(
     ) {
       detectedType = "prompt";
     }
+    // Formal letter detection
+    else if (
+      /\b(letter|cover\s+letter|resignation|leave\s+application|formal\s+application|notice)\b/i.test(userQuery) ||
+      (hasGreeting && hasClosing && !hasSubjectHeader)
+    ) {
+      detectedType = "letter";
+    }
+    // Plan / roadmap / itinerary / schedule detection
+    else if (
+      hasPlanStructure ||
+      /\b(plan|roadmap|itinerary|schedule|workout\s+plan|study\s+plan|diet\s+plan|meal\s+plan|business\s+plan|action\s+plan|lesson\s+plan|project\s+plan)\b/i.test(userQuery)
+    ) {
+      detectedType = "plan";
+    }
     // Documentation detection
     else if (
       /\b(documentation|api\s+reference|readme|developer\s+docs|user\s+guide)\b/i.test(userQuery) ||
@@ -639,8 +687,8 @@ export function detectContentType(
     }
     // Report detection
     else if (
-      /\b(report|analysis|quarterly|annual|audit|whitepaper|proposal|plan|roadmap)\b/i.test(userQuery) ||
-      /\b(executive\s+summary|key\s+findings|methodology|recommendations?|performance\s+overview|financial\s+summary|project\s+plan|action\s+plan)\b/i.test(
+      /\b(report|analysis|quarterly|annual|audit|whitepaper|proposal)\b/i.test(userQuery) ||
+      /\b(executive\s+summary|key\s+findings|methodology|recommendations?|performance\s+overview|financial\s+summary)\b/i.test(
         trimmed
       ) ||
       (headingCount >= 2 && tableRowCount >= 3)
@@ -664,6 +712,12 @@ export function detectContentType(
     ) {
       detectedType = "essay";
     }
+    // Passage / speech / story / paragraph detection
+    else if (
+      /\b(passage|paragraph|short\s+story|story\s+about|speech\s+on|speech\s+about|write\s+(?:a|an)\s+(?:passage|paragraph|speech|story))\b/i.test(userQuery)
+    ) {
+      detectedType = "passage";
+    }
     // Article detection
     else if (
       /\b(article|blog|post\s+about|guide\s+on|editorial)\b/i.test(userQuery) ||
@@ -678,13 +732,6 @@ export function detectContentType(
       ((trimmed.match(/#[A-Za-z]\w{2,}/g) || []).length >= 2 && trimmed.length <= 800)
     ) {
       detectedType = "social_post";
-    }
-    // Professional message / formal letter
-    else if (
-      (hasGreeting && hasClosing) ||
-      /\b(letter|application|cover\s+letter|resignation|notice)\b/i.test(userQuery)
-    ) {
-      detectedType = "professional_message";
     }
     // Short WhatsApp / chat-style message
     else if (
@@ -843,3 +890,180 @@ export function formatCodeLanguageLabel(lang?: string, code?: string): string {
   return normalized.charAt(0).toUpperCase() + normalized.slice(1);
 }
 
+export interface StandaloneDeliverable {
+  intro: string;
+  deliverable: string;
+  outro: string;
+  detected: DetectedRichContent;
+}
+
+const DELIVERABLE_REQUEST_RE =
+  /(?:\b(write|draft|compose|create|generate|give\s+me|make\s+me|rewrite|prepare|craft|pen)\b[\s\S]{0,60}\b(prompt|system\s+prompt|image\s+prompt|email|e-mail|letter|cover\s+letter|application|resignation|passage|paragraph|essay|article|blog|lyrics?|song|poem|poetry|rap|ballad|plan|roadmap|itinerary|schedule|speech|story|script|report|notes?|study\s+notes|documentation|readme|notice)\b|\b(?:study|workout|diet|meal|business|action|lesson|project|trip|travel)\s+(?:plan|itinerary|roadmap|schedule)\b|^\s*(?:plan|design\s+a\s+plan\s+for)\s+(?:a|an|my|our|the|\d+[- ]?(?:day|week|month))\b)/i;
+
+const SHORT_DELIVERABLE_TYPES = new Set<RichContentType>([
+  "email",
+  "letter",
+  "prompt",
+  "lyrics",
+  "social_post",
+]);
+
+const CONVERSATIONAL_INTRO_RE =
+  /^(?:sure|certainly|of\s+course|absolutely|here(?:'s|\s+is|\s+are)|below\s+is|i(?:'ve|\s+have)\s+(?:written|drafted|created|prepared|composed|made)|alright|okay|got\s+it|happy\s+to\s+help|great)\b[^\n]{0,180}[:.!]?\s*$/i;
+
+const CONVERSATIONAL_OUTRO_RE =
+  /^(?:let\s+me\s+know|hope\s+this\s+helps|feel\s+free\s+to|if\s+you(?:'d|\s+would)\s+like|would\s+you\s+like|want\s+me\s+to|i\s+can\s+(?:also\s+)?(?:adjust|refine|expand|shorten|translate|edit|tweak)|tell\s+me\s+if|need\s+any\s+(?:changes|edits|adjustments))\b/i;
+
+/**
+ * Extracts a standalone writing deliverable (prompt, email, letter, passage, essay,
+ * article, lyrics, plan, etc.) when an assistant reply wasn't wrapped in a ```document fence,
+ * preserving short conversational intro/outro text outside the card box (ChatGPT-style).
+ */
+export function extractStandaloneDeliverable(
+  rawText: string,
+  userQuery?: string
+): StandaloneDeliverable | null {
+  const cleaned = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!cleaned) return null;
+
+  // Never interfere with replies containing fenced code blocks, media tags, or canvas apps
+  if (
+    cleaned.includes("```") ||
+    /<adi-(?:generating-|canvas|media-|deep-research|memory)/i.test(cleaned)
+  ) {
+    return null;
+  }
+
+  const query = String(userQuery || "").trim();
+  const askedForDeliverable = DELIVERABLE_REQUEST_RE.test(query);
+
+  // Strong structural markers that prove the response is a standalone deliverable even without query context
+  const hasEmailStructure =
+    /(?:^|\n)\s*\*{0,2}subject\s*:\*{0,2}\s+.+/im.test(cleaned) &&
+    /(?:^|\n)\s*(dear|hi|hello|respected|good\s+(?:morning|afternoon|evening)|to\s+whom)/im.test(cleaned);
+  const hasLetterStructure =
+    /(?:^|\n)\s*(?:dear|respected)\s+[^\n]{1,60}[,:]\s*$/im.test(cleaned) &&
+    /(?:^|\n)\s*(?:best\s+regards|warm\s+regards|kind\s+regards|sincerely|yours\s+(?:sincerely|faithfully|truly)|respectfully|cordially)[,.!]?\s*$/im.test(cleaned);
+  const hasLyricsStructure =
+    /(?:^|\n)\s*[\[(]?(?:verse|chorus|pre-chorus|bridge|hook|outro)(?:\s+\d+)?[\])]?\s*:?\s*$/im.test(cleaned) &&
+    (cleaned.match(/(?:^|\n)\s*[\[(]?(?:verse|chorus|pre-chorus|bridge|hook|outro)(?:\s+\d+)?[\])]?\s*:?\s*$/gim) || []).length >= 2;
+  const hasPromptStructure =
+    /^(?:sure[^\n]*\n+)?\s*(?:act\s+as\s+(?:a|an)\b|you\s+are\s+(?:a|an)\b)/i.test(cleaned) &&
+    cleaned.length >= 120;
+
+  if (!askedForDeliverable && !hasEmailStructure && !hasLetterStructure && !hasLyricsStructure && !hasPromptStructure) {
+    return null;
+  }
+
+  // Strip optional leading horizontal rule separator right after intro
+  const lines = cleaned.split("\n");
+  let startIdx = 0;
+  let endIdx = lines.length - 1;
+
+  // Peel off up to 2 short conversational intro lines
+  while (startIdx < lines.length && lines[startIdx].trim() === "") startIdx++;
+  for (let attempts = 0; attempts < 2 && startIdx < endIdx; attempts++) {
+    const line = lines[startIdx].trim();
+    if (!line) {
+      startIdx++;
+      continue;
+    }
+    // Stop immediately if line already looks like deliverable start
+    if (
+      /^(?:subject|to|from|cc|date|requirements?|prompt|instructions?|constraints?|goals?|overview|summary|note|notes|objective|title)\s*:/i.test(line) ||
+      /^#{1,3}\s+/.test(line) ||
+      /^(?:dear|respected)\s+/i.test(line) ||
+      /^[\[(]?(?:verse|chorus|intro)\b/i.test(line) ||
+      /^(?:act\s+as|you\s+are)\s+/i.test(line)
+    ) {
+      break;
+    }
+    const isIntro =
+      CONVERSATIONAL_INTRO_RE.test(line) ||
+      (attempts === 0 && line.endsWith(":") && line.length <= 160 && !/\*\*[^*]+:\*\*/.test(line));
+    if (isIntro) {
+      startIdx++;
+      while (startIdx < lines.length && (lines[startIdx].trim() === "" || /^[-*_]{3,}$/.test(lines[startIdx].trim()))) {
+        startIdx++;
+      }
+    } else {
+      break;
+    }
+  }
+
+  // Peel off trailing conversational outro lines (after a blank line or rule)
+  while (endIdx > startIdx && lines[endIdx].trim() === "") endIdx--;
+  const lastLine = lines[endIdx]?.trim() || "";
+  if (endIdx > startIdx && CONVERSATIONAL_OUTRO_RE.test(lastLine)) {
+    const prevNonEmpty = endIdx - 1;
+    let candidateEnd = endIdx - 1;
+    while (
+      candidateEnd > startIdx &&
+      (lines[candidateEnd].trim() === "" || /^[-*_]{3,}$/.test(lines[candidateEnd].trim()))
+    ) {
+      candidateEnd--;
+    }
+    // Only split outro if separated cleanly or clearly conversational
+    if (prevNonEmpty !== candidateEnd || CONVERSATIONAL_OUTRO_RE.test(lastLine)) {
+      endIdx = candidateEnd;
+    }
+  }
+
+  const intro = lines.slice(0, startIdx).join("\n").replace(/\n?[-*_]{3,}\s*$/, "").trim();
+  const deliverable = lines.slice(startIdx, endIdx + 1).join("\n").trim();
+  const outro = lines.slice(endIdx + 1).join("\n").replace(/^[-*_]{3,}\n?/, "").trim();
+
+  if (!deliverable || deliverable.length < 40) return null;
+
+  const detected = detectContentType(deliverable, { userQuery: query });
+
+  // Never turn genuine source code into a writing card
+  if (detected.format === "code" || detected.format === "diagram") {
+    return null;
+  }
+
+  // Avoid wrapping tiny ordinary chat snippets
+  const minLength = SHORT_DELIVERABLE_TYPES.has(detected.contentType) ? 60 : 120;
+  if (deliverable.length < minLength && !hasEmailStructure && !hasLetterStructure && !hasLyricsStructure) {
+    return null;
+  }
+
+  // Ensure label matches explicit request nicely when generic fallback happened
+  if (detected.contentType === "general_text" && askedForDeliverable) {
+    if (/\bprompt\b/i.test(query)) {
+      detected.contentType = "prompt";
+      detected.label = "Prompt";
+    } else if (/\bemail|e-mail\b/i.test(query)) {
+      detected.contentType = "email";
+      detected.label = "Email";
+      detected.emailParts = parseEmailParts(deliverable);
+    } else if (/\bletter|cover\s+letter|application|resignation\b/i.test(query)) {
+      detected.contentType = "letter";
+      detected.label = "Letter";
+    } else if (/\blyrics?|song|poem|poetry\b/i.test(query)) {
+      detected.contentType = "lyrics";
+      detected.label = "Lyrics";
+    } else if (/\bessay\b/i.test(query)) {
+      detected.contentType = "essay";
+      detected.label = "Essay";
+    } else if (/\bpassage|paragraph|story|speech\b/i.test(query)) {
+      detected.contentType = "passage";
+      detected.label = "Passage";
+    } else if (/\barticle|blog\b/i.test(query)) {
+      detected.contentType = "article";
+      detected.label = "Article";
+    } else if (/\bplan|roadmap|itinerary|schedule\b/i.test(query)) {
+      detected.contentType = "plan";
+      detected.label = "Plan";
+    } else {
+      detected.label = "Writing";
+    }
+  }
+
+  return {
+    intro,
+    deliverable,
+    outro,
+    detected,
+  };
+}

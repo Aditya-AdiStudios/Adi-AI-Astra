@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -118,19 +119,28 @@ const KV_USAGE_PREFIX = "adi-sys:au:";
 
 let supabaseAdminSingleton: SupabaseClient | null = null;
 let sessionSecretRuntimeFallback: string | null = null;
+let loggedMissingSessionSecret = false;
+let loggedEphemeralStoreWarning = false;
 
 type StorageBackendMode = "dedicated" | "user_settings_kv" | "local_file";
+export type PublicApiKeyStoreMode = "supabase" | "local_file";
 let detectedBackendMode: StorageBackendMode | null = null;
 let lastSchemaProbeAt = 0;
 let legacyMigrationPromise: Promise<void> | null = null;
+let localFileMigrationPromise: Promise<void> | null = null;
 let kvToDedicatedMigrationDone = false;
 
 const LOCAL_API_KEY_STORE_DIR = path.resolve(getPersistentDataDir(), ".adi_api_keys");
 const LOCAL_API_KEY_STORE_FILE = path.join(LOCAL_API_KEY_STORE_DIR, "store.json");
 
+const MISSING_SESSION_SECRET_ERROR =
+  "[api-keys] no stable session secret configured; local session tokens will be invalidated on every restart. Set API_KEY_SESSION_SECRET.";
+
 interface LocalApiKeyStoreData {
   keys: StoredApiKey[];
   usage: StoredApiUsage[];
+  migratedToSupabaseAt?: number;
+  migratedMode?: StorageBackendMode;
 }
 
 function readLocalKeyStore(): LocalApiKeyStoreData {
@@ -143,6 +153,10 @@ function readLocalKeyStore(): LocalApiKeyStoreData {
     return {
       keys: Array.isArray(parsed?.keys) ? parsed.keys : [],
       usage: Array.isArray(parsed?.usage) ? parsed.usage : [],
+      ...(typeof parsed?.migratedToSupabaseAt === "number"
+        ? { migratedToSupabaseAt: parsed.migratedToSupabaseAt }
+        : {}),
+      ...(parsed?.migratedMode ? { migratedMode: parsed.migratedMode } : {}),
     };
   } catch {
     return { keys: [], usage: [] };
@@ -154,6 +168,56 @@ function writeLocalKeyStore(data: LocalApiKeyStoreData): void {
   const tmpFile = `${LOCAL_API_KEY_STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), "utf8");
   fs.renameSync(tmpFile, LOCAL_API_KEY_STORE_FILE);
+}
+
+function hasSupabaseApiKeyConfig(): boolean {
+  const rawUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || "").trim();
+  const cleanUrl = rawUrl.replace(/\/rest\/v1\/?$/, "").replace(/\/+$/, "");
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  return Boolean(cleanUrl && serviceKey);
+}
+
+function isLocalStorePathEphemeral(filePath: string): boolean {
+  const resolved = path.resolve(filePath);
+  const cwd = path.resolve(process.cwd());
+  const tmpDir = path.resolve(os.tmpdir());
+  const isInTmp =
+    resolved === tmpDir ||
+    resolved.startsWith(tmpDir + path.sep) ||
+    resolved.startsWith("/tmp" + path.sep);
+  const isInCwd = resolved === cwd || resolved.startsWith(cwd + path.sep);
+  const isVercel = Boolean(process.env.VERCEL === "1" || process.env.VERCEL_ENV);
+  const isRender = Boolean(
+    process.env.RENDER === "true" ||
+      process.env.RENDER_SERVICE_ID ||
+      process.env.RENDER_EXTERNAL_URL
+  );
+  const hasCustomPersistentDir = Boolean((process.env.ADI_PERSISTENT_DATA_DIR || "").trim());
+
+  if (isVercel) return true;
+  if (isRender && (isInCwd || isInTmp || !hasCustomPersistentDir)) return true;
+  if (isInTmp) return true;
+  if (!hasCustomPersistentDir) return true;
+  return false;
+}
+
+export function isApiKeyStoreDurable(): boolean {
+  if (hasSupabaseApiKeyConfig()) return true;
+  return !isLocalStorePathEphemeral(LOCAL_API_KEY_STORE_FILE);
+}
+
+export function getApiKeyStoreMode(): PublicApiKeyStoreMode {
+  return hasSupabaseApiKeyConfig() ? "supabase" : "local_file";
+}
+
+function logEphemeralStoreWarningOnce(): void {
+  if (loggedEphemeralStoreWarning) return;
+  if (hasSupabaseApiKeyConfig()) return;
+  if (!isLocalStorePathEphemeral(LOCAL_API_KEY_STORE_FILE)) return;
+  loggedEphemeralStoreWarning = true;
+  console.warn(
+    `[api-keys] Local API key store path "${LOCAL_API_KEY_STORE_FILE}" is on an ephemeral filesystem; API keys will be lost on redeploy. Configure SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY or a persistent ADI_PERSISTENT_DATA_DIR.`
+  );
 }
 
 function getSupabaseAdminClientOrNull(): SupabaseClient | null {
@@ -262,7 +326,7 @@ function kvUsageUserRangeEnd(userId: string): string {
   return `${KV_USAGE_PREFIX}${toHex(userId)}:z`;
 }
 
-function getSessionSecret(): string {
+function deriveStableSessionSecret(): string | null {
   const envSecret = (
     process.env.API_KEY_SESSION_SECRET ||
     process.env.SESSION_SECRET ||
@@ -276,6 +340,65 @@ function getSessionSecret(): string {
       .createHmac("sha256", serviceRole)
       .update("adi-api-keys-session-secret-v1")
       .digest("hex");
+  }
+
+  const vaultSecret = (process.env.ADI_VAULT_SECRET || "").trim();
+  if (vaultSecret) {
+    return crypto
+      .createHmac("sha256", vaultSecret)
+      .update("adi-api-keys-session-secret-v1")
+      .digest("hex");
+  }
+
+  const codexPreviewSecret = (process.env.CODEX_PREVIEW_SECRET || "").trim();
+  if (codexPreviewSecret) {
+    return crypto
+      .createHmac("sha256", codexPreviewSecret)
+      .update("adi-api-keys-session-secret-v1")
+      .digest("hex");
+  }
+
+  return null;
+}
+
+export function isSessionSecretStable(): boolean {
+  return deriveStableSessionSecret() !== null;
+}
+
+function logMissingSessionSecretOnce(): void {
+  if (loggedMissingSessionSecret) return;
+  if (isSessionSecretStable()) return;
+  loggedMissingSessionSecret = true;
+  console.error(MISSING_SESSION_SECRET_ERROR);
+}
+
+export function logApiKeyStartupDiagnostics(): void {
+  logMissingSessionSecretOnce();
+  logEphemeralStoreWarningOnce();
+}
+
+export interface ApiKeyHealthStatus {
+  storeMode: PublicApiKeyStoreMode;
+  durable: boolean;
+  sessionSecretStable: boolean;
+}
+
+export function getApiKeyHealthStatus(): ApiKeyHealthStatus {
+  return {
+    storeMode: getApiKeyStoreMode(),
+    durable: isApiKeyStoreDurable(),
+    sessionSecretStable: isSessionSecretStable(),
+  };
+}
+
+function getSessionSecret(): string {
+  const stable = deriveStableSessionSecret();
+  if (stable) return stable;
+
+  logMissingSessionSecretOnce();
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(MISSING_SESSION_SECRET_ERROR);
   }
 
   if (!sessionSecretRuntimeFallback) {
@@ -938,14 +1061,85 @@ async function ensureLegacyStoreMigrated(admin: SupabaseClient, mode: StorageBac
   await legacyMigrationPromise;
 }
 
+async function ensureLocalFileStoreMigrated(
+  admin: SupabaseClient,
+  mode: StorageBackendMode
+): Promise<void> {
+  if (!localFileMigrationPromise) {
+    localFileMigrationPromise = (async () => {
+      let failed = false;
+      try {
+        if (!fs.existsSync(LOCAL_API_KEY_STORE_FILE)) return;
+        const localData = readLocalKeyStore();
+        if (localData.migratedToSupabaseAt) return;
+
+        let migratedKeys = 0;
+        for (const k of localData.keys) {
+          if (!k?.id || !k?.user_id || !k?.key_hash) continue;
+          const existing = await dbGetKeyById(admin, mode, k.id);
+          if (!existing) {
+            await dbUpsertKey(admin, mode, toStoredKeyFromDbRow(k));
+            migratedKeys += 1;
+          }
+        }
+
+        for (const u of localData.usage) {
+          if (!u?.id || !u?.user_id || !u?.api_key_id) continue;
+          try {
+            await dbInsertUsage(admin, mode, toStoredUsageFromDbRow(u));
+          } catch {
+            // Ignore duplicate primary key on idempotent replay
+          }
+        }
+
+        // Mark local store as migrated in place without deleting the file
+        writeLocalKeyStore({
+          ...localData,
+          migratedToSupabaseAt: Date.now(),
+          migratedMode: mode,
+        });
+        console.log(
+          `[api-keys] Migrated ${migratedKeys} local API key(s) from "${LOCAL_API_KEY_STORE_FILE}" to Supabase (${mode}); local file marked as migrated.`
+        );
+      } catch (err: any) {
+        failed = true;
+        console.warn("[apiKeyService] Local file -> Supabase migration note:", err?.message || err);
+      } finally {
+        if (failed) {
+          localFileMigrationPromise = null;
+        }
+      }
+    })();
+  }
+  await localFileMigrationPromise;
+}
+
 async function getDbContext(): Promise<{ admin: SupabaseClient | null; mode: StorageBackendMode }> {
   const admin = getSupabaseAdminClientOrNull();
   if (!admin) {
+    logEphemeralStoreWarningOnce();
     return { admin: null, mode: "local_file" };
   }
   const mode = await resolveStorageBackend(admin);
   await ensureLegacyStoreMigrated(admin, mode);
+  await ensureLocalFileStoreMigrated(admin, mode);
   return { admin, mode };
+}
+
+export async function getApiKeySelfCheck(userId: string): Promise<{
+  storeMode: PublicApiKeyStoreMode;
+  durable: boolean;
+  keyCount: number;
+  sessionSecretStable: boolean;
+}> {
+  const { admin, mode } = await getDbContext();
+  const keys = await dbListKeysForUser(admin, mode, userId);
+  return {
+    storeMode: mode === "local_file" ? "local_file" : "supabase",
+    durable: isApiKeyStoreDurable(),
+    keyCount: keys.length,
+    sessionSecretStable: isSessionSecretStable(),
+  };
 }
 
 // =========================================================================
@@ -966,8 +1160,14 @@ export function verifyLocalSessionToken(token: string): { uid: string } | null {
   const parts = body.split(".");
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
+  let secret: string;
+  try {
+    secret = getSessionSecret();
+  } catch {
+    return null;
+  }
   const expectedSig = crypto
-    .createHmac("sha256", getSessionSecret())
+    .createHmac("sha256", secret)
     .update(payload)
     .digest("base64url");
   const sigBuf = Buffer.from(sig);

@@ -144,6 +144,7 @@ import { type WritingDocumentKind } from "../utils/writingIntent";
 import { RichDocumentCard } from "./RichDocumentCard";
 import {
   detectContentType,
+  extractStandaloneDeliverable,
   formatCodeLanguageLabel,
   type RichContentType,
 } from "../utils/contentTypeDetector";
@@ -2665,11 +2666,25 @@ const MessageBubble = ({
           "email",
           "mail",
           "passage",
+          "paragraph",
+          "story",
+          "speech",
           "article",
           "blog",
           "essay",
           "letter",
+          "cover_letter",
+          "application",
+          "resignation",
+          "lyrics",
+          "lyric",
+          "song",
+          "poem",
+          "poetry",
           "plan",
+          "roadmap",
+          "itinerary",
+          "schedule",
           "notes",
           "note",
           "study",
@@ -2709,9 +2724,13 @@ const MessageBubble = ({
               return "article";
             case "report":
             case "documentation":
+            case "plan":
               return "plan";
+            case "letter":
             case "professional_message":
               return "letter";
+            case "passage":
+            case "lyrics":
             case "notes":
               return "passage";
             case "code":
@@ -2878,12 +2897,12 @@ const MessageBubble = ({
               </div>
             </div>
             <div className="text-[13.5px] font-mono leading-relaxed overflow-x-auto custom-scrollbar w-full max-w-full min-w-0">
-              {!isCodeLanguage || isActivelyStreamingRef.current ? (
+              {!isCodeLanguage || codeString.length > 30000 ? (
                 <pre
                   style={{
                     margin: 0,
                     padding: '1rem',
-                    background: isDarkMode ? '#0d0d1f' : '#f8fafc',
+                    background: isDarkMode ? '#0d1117' : '#f8fafc',
                     color: isDarkMode ? '#e2e8f0' : '#0f172a',
                     borderRadius: '0 0 12px 12px',
                     whiteSpace: 'pre',
@@ -2898,31 +2917,21 @@ const MessageBubble = ({
                 </pre>
               ) : (
                 <SyntaxHighlighter
-                  language={language}
-                  style={{
-                    ...(isDarkMode ? vscDarkPlus : vs),
-                    'code[class*="language-"]': {
-                        ...(isDarkMode ? vscDarkPlus : vs)['code[class*="language-"]'],
-                        color: isDarkMode ? 'white' : 'black',
-                    },
-                    'pre[class*="language-"]': {
-                        ...(isDarkMode ? vscDarkPlus : vs)['pre[class*="language-"]'],
-                        color: isDarkMode ? 'white' : 'black',
-                    },
-                    keyword: { color: "blue" },
-                    string: { color: "red" },
-                    function: { color: "blue" },
-                    property: { color: "blue" },
-                    number: { color: "red" },
-                    operator: { color: isDarkMode ? 'white' : 'black' },
-                    punctuation: { color: isDarkMode ? 'white' : 'black' },
-                    boolean: { color: "red" }
-                  }}
+                  language={normalizedLang === "unity" ? "csharp" : (language || "text")}
+                  style={isDarkMode ? vscDarkPlus : vs}
                   PreTag="div"
                   showLineNumbers={true}
-                  wrapLines={true}
+                  wrapLines={codeString.length < 15000}
                   lineNumberStyle={{ minWidth: '2.5em', paddingRight: '1em', color: '#64748b', textAlign: 'right', userSelect: 'none' }}
-                  customStyle={{ margin: 0, padding: '1rem', background: isDarkMode ? '#0d0d1f' : '#f8fafc', border: 'none', borderRadius: '0 0 12px 12px' }}
+                  customStyle={{
+                    margin: 0,
+                    padding: '1rem',
+                    background: isDarkMode ? '#0d1117' : '#f8fafc',
+                    border: 'none',
+                    borderRadius: '0 0 12px 12px',
+                    fontSize: '13.5px',
+                    lineHeight: 1.55,
+                  }}
                   renderer={({ rows, stylesheet, useInlineStyles }: any) => {
                     return (
                       <>
@@ -2988,6 +2997,12 @@ const MessageBubble = ({
     if (has3D && threeDMatch) cleanText += `\n\n${threeDMatch[1]}\n\n`;
     return cleanText + ((isTyping || isCatchingUp) && displayText ? " ⚆_⚆" : "");
   }, [isUser, displayText, message.generatedImages, message.webSources, Boolean(canvasAppInfo), isTyping, isCatchingUp]);
+
+  const standaloneDoc = React.useMemo(() => {
+    if (isUser || !preparedMarkdownText || canvasAppInfo) return null;
+    const rawWithoutCursor = preparedMarkdownText.replace(/\s*⚆_⚆\s*$/, "");
+    return extractStandaloneDeliverable(rawWithoutCursor, userQuery);
+  }, [isUser, preparedMarkdownText, canvasAppInfo, userQuery]);
 
   return (
     <>
@@ -3450,22 +3465,89 @@ const MessageBubble = ({
                           )}
                         </div>
                       )}
-                      <ReactMarkdown
-                        urlTransform={(value) => value}
-                        remarkPlugins={REMARK_PLUGINS}
-                        rehypePlugins={
-                          isActivelyStreaming
-                            ? (!preparedMarkdownText.includes("$") &&
-                               !preparedMarkdownText.includes("\\(") &&
-                               !preparedMarkdownText.includes("<adi-")
-                                ? (REHYPE_PLUGINS_TYPING_FAST as any)
-                                : (REHYPE_PLUGINS_TYPING as any))
-                            : REHYPE_PLUGINS_IDLE
-                        }
-                        components={markdownComponents}
-                      >
-                        {preparedMarkdownText}
-                      </ReactMarkdown>
+                      {standaloneDoc ? (
+                        <>
+                          {standaloneDoc.intro && (
+                            <ReactMarkdown
+                              urlTransform={(value) => value}
+                              remarkPlugins={REMARK_PLUGINS}
+                              rehypePlugins={REHYPE_PLUGINS_IDLE}
+                              components={markdownComponents}
+                            >
+                              {standaloneDoc.intro}
+                            </ReactMarkdown>
+                          )}
+                          <RichDocumentCard
+                            detected={standaloneDoc.detected}
+                            rawText={standaloneDoc.deliverable}
+                            isDarkMode={Boolean(isDarkMode)}
+                            isStreaming={Boolean(isTyping || isCatchingUp)}
+                            messageId={message.id}
+                            cursorNode={<SparkCursor />}
+                            onCopy={handleCopyCode}
+                            onShare={handleShareCode}
+                            copiedValue={copiedCode}
+                            sanitizeMathFn={sanitizeMath}
+                            onExpand={
+                              onOpenWritingCanvas && !(isTyping || isCatchingUp)
+                                ? () => {
+                                    const kindMap: Record<RichContentType, WritingDocumentKind> = {
+                                      email: "email",
+                                      prompt: "prompt",
+                                      article: "article",
+                                      essay: "article",
+                                      report: "plan",
+                                      documentation: "plan",
+                                      plan: "plan",
+                                      letter: "letter",
+                                      professional_message: "letter",
+                                      passage: "passage",
+                                      lyrics: "passage",
+                                      notes: "passage",
+                                      code: "code",
+                                      social_post: "none",
+                                      chat_message: "none",
+                                      general_text: "none",
+                                    };
+                                    onOpenWritingCanvas(latestMessageRef.current, latestUserQueryRef.current, {
+                                      content: standaloneDoc.deliverable,
+                                      kind: kindMap[standaloneDoc.detected.contentType] || "none",
+                                      title: standaloneDoc.detected.title || standaloneDoc.detected.label,
+                                      fenceLanguage: standaloneDoc.detected.contentType,
+                                    });
+                                  }
+                                : undefined
+                            }
+                          />
+                          {standaloneDoc.outro && (
+                            <ReactMarkdown
+                              urlTransform={(value) => value}
+                              remarkPlugins={REMARK_PLUGINS}
+                              rehypePlugins={REHYPE_PLUGINS_IDLE}
+                              components={markdownComponents}
+                            >
+                              {standaloneDoc.outro}
+                            </ReactMarkdown>
+                          )}
+                        </>
+                      ) : (
+                        <ReactMarkdown
+                          urlTransform={(value) => value}
+                          remarkPlugins={REMARK_PLUGINS}
+                          rehypePlugins={
+                            isActivelyStreaming
+                              ? (!preparedMarkdownText.includes("$") &&
+                                 !preparedMarkdownText.includes("\\(") &&
+                                 !preparedMarkdownText.includes("<adi-")
+                                  ? (REHYPE_PLUGINS_TYPING_FAST as any)
+                                  : (REHYPE_PLUGINS_TYPING as any))
+                              : REHYPE_PLUGINS_IDLE
+                          }
+                          components={markdownComponents}
+                        >
+                          {preparedMarkdownText}
+                        </ReactMarkdown>
+                      )}
                       {canvasAppInfo && (
                         <CanvasAppCard
                           appName={canvasAppInfo.appName}

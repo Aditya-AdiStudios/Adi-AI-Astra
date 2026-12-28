@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   detectContentType,
   extractSectionText,
+  extractStandaloneDeliverable,
   parseEmailParts,
   parseStructuredContentEnvelope,
   safeMarkdownUrlTransform,
@@ -211,6 +212,115 @@ public class DroneController : MonoBehaviour
       // TXT export strips markdown syntax
       const plain = stripMarkdownToPlain("# Hello\n\nThis is **bold** and `code` with [link](https://example.com).");
       assert.equal(plain, "Hello\n\nThis is bold and code with link (https://example.com).");
+    },
+  },
+  {
+    name: "11. Unfenced standalone email peels off intro/outro cleanly",
+    run: () => {
+      const reply = `Sure, here is a polished email for you:
+
+Subject: Leave Request for Friday
+To: manager@example.com
+
+Dear Priya,
+
+I would like to request leave this Friday for a family commitment. All sprint tasks are up to date and documented.
+
+Best regards,
+Aditya
+
+Let me know if you'd like me to adjust the tone.`;
+      const extracted = extractStandaloneDeliverable(reply, "Write an email requesting leave");
+      assert.ok(extracted);
+      assert.equal(extracted!.detected.contentType, "email");
+      assert.equal(extracted!.detected.label, "Email");
+      assert.ok(extracted!.intro.startsWith("Sure"));
+      assert.ok(extracted!.outro.startsWith("Let me know"));
+      assert.ok(extracted!.deliverable.startsWith("Subject:"));
+    },
+  },
+  {
+    name: "12. Unfenced standalone letter, lyrics, prompt, passage, essay, article, and plan",
+    run: () => {
+      const letter = `Dear Principal,
+
+I am writing to formally request permission to organize the annual robotics showcase in the school auditorium next month.
+
+Sincerely,
+Aditya`;
+      const resLetter = extractStandaloneDeliverable(letter, "Write a letter to the principal");
+      assert.ok(resLetter);
+      assert.equal(resLetter!.detected.contentType, "letter");
+      assert.equal(resLetter!.detected.label, "Letter");
+
+      const lyrics = `[Verse 1]
+Walking under city lights
+Chasing echoes through the night
+
+[Chorus]
+We rise up high beyond the sky
+No more waiting for the tide`;
+      const resLyrics = extractStandaloneDeliverable(lyrics, "Write song lyrics about hope");
+      assert.ok(resLyrics);
+      assert.equal(resLyrics!.detected.contentType, "lyrics");
+      assert.equal(resLyrics!.detected.label, "Lyrics");
+
+      const prompt = `Here is your prompt:
+
+Act as a senior Unity physics engineer. Build a modular drone flight controller prompt with strict constraints:
+- Realistic lift, drag, and angular damping
+- Clear Inspector parameters for tuning`;
+      const resPrompt = extractStandaloneDeliverable(prompt, "Give me a prompt for Unity drone physics");
+      assert.ok(resPrompt);
+      assert.equal(resPrompt!.detected.contentType, "prompt");
+      assert.equal(resPrompt!.detected.label, "Prompt");
+
+      const passage = `The morning mist clung quietly to the terraced hills as the first bell echoed across the valley. Farmers rolled back the shutters of their timber cottages, greeting the cool amber light with familiar smiles and steaming cups of spiced tea.`;
+      const resPassage = extractStandaloneDeliverable(passage, "Write a passage about morning in the hills");
+      assert.ok(resPassage);
+      assert.equal(resPassage!.detected.contentType, "passage");
+      assert.equal(resPassage!.detected.label, "Passage");
+
+      const essay = `Technology has reshaped nearly every aspect of modern education, bridging distant classrooms and giving students instant access to global knowledge. Furthermore, interactive tools help learners grasp complex concepts at their own pace while fostering curiosity and creativity. In conclusion, balanced adoption of technology prepares students for an evolving future.`;
+      const resEssay = extractStandaloneDeliverable(essay, "Write an essay on technology in education");
+      assert.ok(resEssay);
+      assert.equal(resEssay!.detected.contentType, "essay");
+      assert.equal(resEssay!.detected.label, "Essay");
+
+      const article = `# Why Local-First Apps Feel Instant
+
+## Introduction
+Local-first software keeps data responsive even when connectivity drops.
+
+## Key Benefits
+- Zero spinner latency
+- Offline resilience
+- Seamless background sync`;
+      const resArticle = extractStandaloneDeliverable(article, "Write an article about local-first apps");
+      assert.ok(resArticle);
+      assert.equal(resArticle!.detected.contentType, "article");
+      assert.equal(resArticle!.detected.label, "Article");
+
+      const plan = `## Day 1: Tokyo Arrival
+- Check into Shinjuku hotel and explore Omoide Yokocho.
+
+## Day 2: Shibuya & Harajuku
+- Visit Meiji Shrine in the morning and Shibuya Crossing at dusk.
+
+## Day 3: Asakusa & Akihabara
+- Walk Senso-ji temple grounds and browse electronics shops.`;
+      const resPlan = extractStandaloneDeliverable(plan, "Plan a 3-day trip to Japan");
+      assert.ok(resPlan);
+      assert.equal(resPlan!.detected.contentType, "plan");
+      assert.equal(resPlan!.detected.label, "Plan");
+    },
+  },
+  {
+    name: "13. Negative guards: ordinary Q&A, fenced code, and media tags return null",
+    run: () => {
+      assert.equal(extractStandaloneDeliverable("Paris is the capital of France.", "What is the capital of France?"), null);
+      assert.equal(extractStandaloneDeliverable("```python\nprint('hi')\n```", "Write a python script"), null);
+      assert.equal(extractStandaloneDeliverable("<adi-generating-image>sunset</adi-generating-image>", "Create an image"), null);
     },
   },
 ];

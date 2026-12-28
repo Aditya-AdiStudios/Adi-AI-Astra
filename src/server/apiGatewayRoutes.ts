@@ -10,10 +10,12 @@ import {
 import {
   createApiKey,
   deleteApiKey,
+  getApiKeySelfCheck,
   getUsageAnalytics,
   isApiKeyAuthError,
   issueLocalSessionToken,
   listApiKeysForUser,
+  logApiKeyStartupDiagnostics,
   recordApiUsage,
   regenerateApiKey,
   revokeApiKey,
@@ -96,6 +98,7 @@ function sendGatewayError(
 
 export function createApiGatewayRouter(deps: ApiGatewayDeps) {
   const router = express.Router();
+  logApiKeyStartupDiagnostics();
 
   // Verify dashboard / management user (Firebase ID token OR server-issued signed local session token)
   const verifyManagementUser = async (
@@ -207,8 +210,27 @@ export function createApiGatewayRouter(deps: ApiGatewayDeps) {
   // 1. LOCAL FALLBACK SESSION HANDSHAKE (ONLY WHEN FIREBASE AUTH UNAVAILABLE)
   // =========================================================================
   router.post("/api/v1/keys/session", (_req, res) => {
-    const { token, uid } = issueLocalSessionToken();
-    res.json({ token, sessionToken: token, uid });
+    try {
+      const { token, uid } = issueLocalSessionToken();
+      res.json({ token, sessionToken: token, uid });
+    } catch (err: any) {
+      res.status(503).json({
+        error:
+          err?.message ||
+          "Local session token signing is unavailable because no stable session secret is configured.",
+      });
+    }
+  });
+
+  router.get("/api/v1/keys/selfcheck", verifyManagementUser, async (req: any, res: express.Response) => {
+    try {
+      const report = await getApiKeySelfCheck(req.user.uid);
+      return res.json(report);
+    } catch (err: any) {
+      return res.status(err?.statusCode || 500).json({
+        error: err?.message || "Failed to run API keys self-check.",
+      });
+    }
   });
 
   // =========================================================================

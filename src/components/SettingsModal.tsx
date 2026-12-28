@@ -38,8 +38,11 @@ import {
   EyeOff,
   ArrowUp,
   Bell,
+  AudioLines,
+  Settings as SettingsIcon,
 } from "lucide-react";
 import { NotificationsSettingsPage } from "./NotificationsSettingsPage";
+import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
 import { getBrowserNotificationPermissionState } from "../services/notificationsClient";
 import { motion, AnimatePresence } from "motion/react";
 import { apiFetch } from "../config/api";
@@ -905,8 +908,16 @@ export default function SettingsModal({
   const [langSearch, setLangSearch] = useState("");
   const [inIndianSubmenu, setInIndianSubmenu] = useState(false);
   const [indianLangSearch, setIndianLangSearch] = useState("");
+  const [settingsSearch, setSettingsSearch] = useState("");
 
   const [isFullScreen, setIsFullScreen] = useState(false);
+
+  const isDarkResolved =
+    currentTheme === "dark" ||
+    (currentTheme === "system" &&
+      typeof window !== "undefined" &&
+      (document.documentElement.classList.contains("dark") ||
+        window.matchMedia?.("(prefers-color-scheme: dark)").matches));
   const [userGeminiKeys, setUserGeminiKeys] = useState<string[]>(() => getUserGeminiApiKeys());
   const [isAddingGeminiKey, setIsAddingGeminiKey] = useState(false);
   const [newGeminiKeyInput, setNewGeminiKeyInput] = useState("");
@@ -989,20 +1000,124 @@ export default function SettingsModal({
   const nonAdiModelBadge =
     selectedModel === "flash" ? "lite" : selectedModel === "standard" ? "flux" : selectedModel;
 
-  const SETTINGS_NAV = [
-    { id: "engine", label: "Adi Engine", icon: Cpu, badge: adiEngine === "puter" ? "Puter" : adiEngine === "adi_ai" ? "Adi AI" : "Gemini" },
-    { id: "accent", label: "Accent Color", icon: Palette, badge: currentAccent },
-    { id: "appearance", label: "Appearance", icon: currentTheme === "light" ? Sun : currentTheme === "dark" ? Moon : Monitor, badge: currentTheme === "system" ? "System" : currentTheme },
-    { id: "lang", label: "Language", icon: Globe, badge: (language || "Auto").slice(0, 10) },
-    { id: "voice", label: "Voices", icon: Mic, badge: normalizeVoiceId(voice) },
-    { id: "model", label: "Models & Thinking", icon: Brain, badge: adiEngine === "adi_ai" ? (adiAstraModel || "auto") : nonAdiModelBadge },
-    { id: "imageapi", label: "Image Generation", icon: ImageIcon, badge: imageApiModel },
-    { id: "videoapi", label: "Video Generation", icon: Zap, badge: videoApiModel },
-    { id: "notifications", label: "Notifications", icon: Bell, badge: (() => { const s = getBrowserNotificationPermissionState(); return s === "enabled" ? "On" : s === "denied" ? "Blocked" : s === "unsupported" ? "N/A" : "Off"; })() },
-    { id: "supabase", label: "Database & Backend", icon: Database, badge: "Cloud" },
-    { id: "about", label: "About Adi AI & Studios", icon: Info, badge: "Adi Studios" },
-    { id: "help", label: "Help & Instructions", icon: HelpCircle, badge: "FAQ" },
+  const SETTINGS_NAV: Array<{
+    id: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: string;
+    keywords: string;
+    action?: () => void;
+  }> = [
+    {
+      id: "engine",
+      label: "General",
+      icon: SettingsIcon,
+      badge: adiEngine === "puter" ? "Puter" : adiEngine === "adi_ai" ? "Adi AI" : "Gemini",
+      keywords: "general engine adi astra gemini puter api key memory default",
+    },
+    {
+      id: "appearance",
+      label: "Appearance",
+      icon: currentTheme === "light" ? Sun : currentTheme === "dark" ? Moon : Monitor,
+      badge: currentTheme === "system" ? "System" : currentTheme === "dark" ? "Dark" : "Light",
+      keywords: "appearance theme light dark system text color mode",
+    },
+    {
+      id: "accent",
+      label: "Accent color",
+      icon: Palette,
+      badge: currentAccent,
+      keywords: "accent color palette tint theme",
+    },
+    {
+      id: "lang",
+      label: "Language",
+      icon: Globe,
+      badge: (language || "Auto").slice(0, 14),
+      keywords: "language hindi tamil telugu bengali marathi english auto detect indian",
+    },
+    {
+      id: "voice",
+      label: "Voice",
+      icon: AudioLines,
+      badge: normalizeVoiceId(voice),
+      keywords: "voice voices orb live call speech tts nova luna sol zypher kairo iris",
+    },
+    {
+      id: "model",
+      label: "Models and thinking",
+      icon: Brain,
+      badge: adiEngine === "adi_ai" ? (adiAstraModel || "Auto") : nonAdiModelBadge,
+      keywords: "model models thinking reasoning lite flux pro astra puter",
+    },
+    {
+      id: "imageapi",
+      label: "Image generation",
+      icon: ImageIcon,
+      badge: imageApiModel,
+      keywords: "image picture art generation model api",
+    },
+    {
+      id: "videoapi",
+      label: "Video generation",
+      icon: Zap,
+      badge: videoApiModel,
+      keywords: "video animation generation model api",
+    },
+    {
+      id: "notifications",
+      label: "Notifications",
+      icon: Bell,
+      badge: (() => {
+        const s = getBrowserNotificationPermissionState();
+        return s === "enabled" ? "On" : s === "denied" ? "Blocked" : s === "unsupported" ? "N/A" : "Off";
+      })(),
+      keywords: "notifications push alerts bell permissions",
+    },
+    {
+      id: "supabase",
+      label: "Storage and data",
+      icon: Database,
+      badge: "Cloud",
+      keywords: "storage data database backend cloud firebase memory privacy sync",
+    },
+    ...(onOpenPlugins
+      ? [
+          {
+            id: "plugins",
+            label: "Connectors and plugins",
+            icon: Plug,
+            keywords: "connectors plugins integrations tools extensions",
+            action: () => {
+              onClose();
+              onOpenPlugins();
+            },
+          },
+        ]
+      : []),
+    {
+      id: "about",
+      label: "About Adi AI",
+      icon: Info,
+      keywords: "about adi ai studios version release changelog astra",
+    },
+    {
+      id: "help",
+      label: "Help and instructions",
+      icon: HelpCircle,
+      keywords: "help faq instructions support guide how to use",
+    },
   ];
+
+  const normalizedSearch = settingsSearch.trim().toLowerCase();
+  const filteredSettingsNav = normalizedSearch
+    ? SETTINGS_NAV.filter(
+        (item) =>
+          item.label.toLowerCase().includes(normalizedSearch) ||
+          item.keywords.includes(normalizedSearch) ||
+          (item.badge || "").toLowerCase().includes(normalizedSearch)
+      )
+    : SETTINGS_NAV;
 
   const getSectionTitle = (sec: string | null) => {
     const found = SETTINGS_NAV.find((n) => n.id === sec);
@@ -1023,74 +1138,77 @@ export default function SettingsModal({
   return (
     <AnimatePresence>
       {isOpen && (
-        <div className={`fixed inset-0 z-[100] flex items-center justify-center ${isEffectiveFullScreen ? "p-0" : "p-0 md:p-4"}`}>
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-0 md:p-4">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.14 }}
             onClick={onClose}
-            className="absolute inset-0 bg-black/80 md:backdrop-blur-md"
+            className="absolute inset-0 bg-black/55 md:backdrop-blur-md"
           />
           <motion.div
-            initial={{ opacity: 0, scale: 0.98, y: 12 }}
+            initial={{ opacity: 0, scale: 0.985, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.98, y: 12 }}
-            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            exit={{ opacity: 0, scale: 0.985, y: 10 }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
             className={`relative w-full ${
               isEffectiveFullScreen
-                ? "h-full max-w-none max-h-none rounded-none md:rounded-none md:border-0"
-                : "h-full md:h-auto md:max-w-xl md:max-h-[85vh] md:rounded-[24px] md:border md:border-premium-border"
-            } bg-premium-dark md:bg-premium-surface shadow-2xl flex flex-col overflow-hidden`}
+                ? "h-full max-w-none max-h-none rounded-none border-0"
+                : "h-full md:h-[min(86vh,760px)] md:max-w-[520px] md:rounded-[32px] md:border md:border-black/[0.08] md:dark:border-white/[0.09]"
+            } bg-[#f4f4f6] dark:bg-[#0d0e12] text-slate-900 dark:text-zinc-100 shadow-2xl flex flex-col overflow-hidden`}
           >
-            {/* Header */}
-            <div className="p-4 border-b border-premium-border flex items-center justify-between bg-premium-surface/50 shrink-0">
-              <div className="flex items-center gap-2.5">
-                {expandedSection !== null && (
+            {/* ChatGPT-style top header with circular Back and Info/Close controls */}
+            <div className="relative shrink-0 px-4 sm:px-5 pt-4 pb-3 flex items-center justify-between bg-[#f4f4f6]/90 dark:bg-[#0d0e12]/90 backdrop-blur-md z-10">
+              <button
+                type="button"
+                onClick={() => {
+                  if (expandedSection !== null) {
+                    setExpandedSection(null);
+                  } else {
+                    onClose();
+                  }
+                }}
+                className="w-11 h-11 rounded-full bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.09] shadow-[0_2px_10px_rgba(0,0,0,0.05)] hover:bg-slate-50 dark:hover:bg-[#1f222b] flex items-center justify-center text-slate-900 dark:text-zinc-100 transition-colors cursor-pointer shrink-0"
+                title={expandedSection !== null ? "Back to Settings" : "Close Settings"}
+                aria-label={expandedSection !== null ? "Back to Settings" : "Close Settings"}
+              >
+                <ArrowLeft className="w-[19px] h-[19px]" strokeWidth={2} />
+              </button>
+
+              <h2 className="text-[17px] sm:text-[18px] font-semibold tracking-tight text-slate-900 dark:text-white truncate px-3 text-center">
+                {expandedSection ? getSectionTitle(expandedSection) : "Settings"}
+              </h2>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {expandedSection === null ? (
                   <button
                     type="button"
-                    onClick={() => setExpandedSection(null)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-premium-border/40 hover:bg-premium-border text-premium-text text-xs sm:text-sm font-semibold transition-colors cursor-pointer mr-1"
-                    title="Back to Settings"
+                    onClick={() => toggleSection("about")}
+                    className="w-11 h-11 rounded-full bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.09] shadow-[0_2px_10px_rgba(0,0,0,0.05)] hover:bg-slate-50 dark:hover:bg-[#1f222b] flex items-center justify-center text-slate-900 dark:text-zinc-100 transition-colors cursor-pointer"
+                    title="About Adi AI"
+                    aria-label="About Adi AI"
                   >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>Settings</span>
+                    <Info className="w-[19px] h-[19px]" strokeWidth={1.9} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="w-11 h-11 rounded-full bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.09] shadow-[0_2px_10px_rgba(0,0,0,0.05)] hover:bg-slate-50 dark:hover:bg-[#1f222b] flex items-center justify-center text-slate-900 dark:text-zinc-100 transition-colors cursor-pointer"
+                    title="Close Settings"
+                    aria-label="Close Settings"
+                  >
+                    <X className="w-[19px] h-[19px]" strokeWidth={1.9} />
                   </button>
                 )}
-                <div className="flex items-center gap-2">
-                  <h2 className="text-lg sm:text-xl font-bold text-premium-text">
-                    {expandedSection ? getSectionTitle(expandedSection) : "Settings"}
-                  </h2>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setIsFullScreen((prev) => !prev)}
-                  className="p-2 hover:bg-premium-border/50 rounded-full transition-colors text-premium-text cursor-pointer"
-                  title={isEffectiveFullScreen ? "Restore window" : "Full screen"}
-                >
-                  {isEffectiveFullScreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="p-2 hover:bg-premium-border/50 rounded-full transition-colors text-premium-text cursor-pointer"
-                  title="Close"
-                >
-                  <X className="w-5 h-5" />
-                </button>
               </div>
             </div>
 
-            {/* Split layout: Optional Left Sidebar on desktop when an option is open, plus Main Content Pane */}
+            {/* Split layout: sleek left sidebar on desktop when a sub-page is open */}
             <div className="flex-1 flex overflow-hidden w-full">
               {expandedSection !== null && (
-                <div className="hidden md:flex w-72 shrink-0 border-r border-premium-border/50 flex-col p-3 space-y-1 overflow-y-auto chat-scroll bg-premium-surface/30">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-premium-text-dim px-2 py-1">
-                    Settings Categories
-                  </div>
+                <div className="hidden md:flex w-[264px] shrink-0 border-r border-black/[0.06] dark:border-white/[0.07] flex-col p-3.5 gap-1 overflow-y-auto chat-scroll bg-white/50 dark:bg-[#12141a]/70">
                   {SETTINGS_NAV.map((nav) => {
                     const IconComp = nav.icon;
                     const isActive = expandedSection === nav.id;
@@ -1098,92 +1216,99 @@ export default function SettingsModal({
                       <button
                         key={nav.id}
                         type="button"
-                        onClick={() => setExpandedSection(nav.id)}
-                        className={`w-full flex items-center justify-between p-2.5 rounded-xl text-left transition-all cursor-pointer ${
+                        onClick={() => {
+                          if (nav.action) {
+                            nav.action();
+                          } else {
+                            setExpandedSection(nav.id);
+                          }
+                        }}
+                        className={`w-full flex items-center justify-between px-3 py-2.5 rounded-2xl text-left transition-all cursor-pointer ${
                           isActive
-                            ? "bg-blue-500/15 border border-blue-500/40 text-blue-400 font-semibold shadow-sm"
-                            : "hover:bg-premium-border/40 text-premium-text-dim hover:text-premium-text border border-transparent"
+                            ? "bg-slate-900 text-white dark:bg-white dark:text-slate-950 font-semibold shadow-sm"
+                            : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06] text-slate-700 dark:text-zinc-300"
                         }`}
                       >
-                        <div className="flex items-center gap-2.5">
-                          <IconComp className={`w-4 h-4 ${isActive ? "text-blue-400" : "text-premium-text-dim"}`} />
-                          <span className="text-xs truncate">{nav.label}</span>
+                        <div className="flex items-center gap-3 min-w-0">
+                          <IconComp
+                            className={`w-[18px] h-[18px] shrink-0 ${
+                              isActive ? "text-white dark:text-slate-950" : "text-slate-600 dark:text-zinc-400"
+                            }`}
+                          />
+                          <span className="text-[14px] truncate">{nav.label}</span>
                         </div>
                         {nav.badge && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-premium-border/60 text-premium-text-dim capitalize shrink-0 ml-1">
+                          <span
+                            className={`text-[11px] truncate max-w-[74px] capitalize shrink-0 ml-2 ${
+                              isActive ? "text-white/75 dark:text-slate-950/70" : "text-slate-400 dark:text-zinc-500"
+                            }`}
+                          >
                             {nav.badge}
                           </span>
                         )}
                       </button>
                     );
                   })}
-                  {onOpenPlugins && (
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto chat-scroll px-4 sm:px-5 pt-2 pb-24 w-full">
+                <div className={`${expandedSection !== null ? "max-w-2xl" : "max-w-xl"} mx-auto w-full space-y-4`}>
+                  {/* Main ChatGPT-style grouped settings card */}
+                  {expandedSection === null && (
+                    <>
+                      <div className="rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] divide-y divide-black/[0.055] dark:divide-white/[0.06]">
+                        {filteredSettingsNav.length > 0 ? (
+                          filteredSettingsNav.map((nav) => {
+                            const IconComp = nav.icon;
+                            return (
+                              <button
+                                key={nav.id}
+                                type="button"
+                                onClick={() => {
+                                  if (nav.action) {
+                                    nav.action();
+                                  } else {
+                                    toggleSection(nav.id);
+                                  }
+                                }}
+                                className="w-full flex items-center justify-between px-5 py-[16px] hover:bg-black/[0.025] dark:hover:bg-white/[0.04] active:bg-black/[0.045] dark:active:bg-white/[0.07] transition-colors cursor-pointer text-left"
+                              >
+                                <div className="flex items-center gap-4 min-w-0">
+                                  <IconComp className="w-[21px] h-[21px] text-slate-900 dark:text-zinc-100 shrink-0" />
+                                  <span className="text-[16px] font-normal text-slate-900 dark:text-zinc-100 truncate">
+                                    {nav.label}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0 ml-3">
+                                  {nav.badge && (
+                                    <span className="text-[13px] text-slate-400 dark:text-zinc-500 capitalize max-w-[110px] truncate hidden sm:inline">
+                                      {nav.badge}
+                                    </span>
+                                  )}
+                                  <ChevronRight className="w-[18px] h-[18px] text-slate-400/80 dark:text-zinc-500" />
+                                </div>
+                              </button>
+                            );
+                          })
+                        ) : (
+                          <div className="px-5 py-10 text-center text-[14px] text-slate-500 dark:text-zinc-400">
+                            No settings found for "{settingsSearch}"
+                          </div>
+                        )}
+                      </div>
+
+                      <PWAInstallButton variant="settings" />
+                    </>
+                  )}
+
+                  {/* General / Adi Engine Option */}
+                  <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'engine' ? 'block' : 'hidden'}`}>
                     <button
                       type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenPlugins();
-                      }}
-                      className="w-full flex items-center justify-between p-2.5 rounded-xl text-left hover:bg-blue-500/10 text-premium-text-dim hover:text-blue-400 transition-all cursor-pointer border border-transparent mt-2"
+                      onClick={() => toggleSection('engine')}
+                      className="hidden"
                     >
-                      <div className="flex items-center gap-2.5">
-                        <Plug className="w-4 h-4 text-blue-400" />
-                        <span className="text-xs">Connectors & Plugins</span>
-                      </div>
-                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-blue-500/20 text-blue-300">
-                        New
-                      </span>
-                    </button>
-                  )}
-                </div>
-              )}
-
-              <div className="flex-1 overflow-y-auto chat-scroll p-4 sm:p-6 w-full">
-                <div className={`${expandedSection !== null ? "max-w-3xl" : "max-w-4xl"} mx-auto w-full space-y-4`}>
-              {expandedSection === null && <PWAInstallButton variant="settings" />}
-
-              {/* Adi Plugins Entry Point */}
-              {expandedSection === null && onOpenPlugins && (
-                <div className="bg-gradient-to-r from-blue-900/30 to-indigo-900/30 border border-blue-500/40 rounded-xl overflow-hidden shadow-sm">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenPlugins();
-                    }}
-                    className="w-full flex items-center justify-between p-4 hover:bg-blue-500/10 text-premium-text transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-lg bg-blue-600/30 border border-blue-500/40 flex items-center justify-center text-blue-400 shrink-0">
-                        <Plug className="w-5 h-5" />
-                      </div>
-                      <div className="text-left">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-[15px] block text-premium-text">Connectors & Plugins</span>
-                          <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                            New
-                          </span>
-                        </div>
-                        <span className="text-xs text-premium-text-dim">
-                          Connect GitHub, Gmail, Drive, Slack, Notion & MCP tools
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1 text-xs text-blue-400 font-semibold shrink-0">
-                      <span>Open</span>
-                      <ChevronRight className="w-4 h-4" />
-                    </div>
-                  </button>
-                </div>
-              )}
-
-              {/* Adi Engine Option */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'engine' ? 'hidden' : 'block'}`}>
-                <button 
-                  type="button"
-                  onClick={() => toggleSection('engine')} 
-                  className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer transition-colors"
-                >
                   <div className="flex items-center gap-3">
                     <div className="w-8 h-8 rounded-lg bg-premium-blue/15 border border-premium-blue/30 flex items-center justify-center text-premium-blue">
                       <Cpu className="w-4 h-4" />
@@ -1512,8 +1637,8 @@ export default function SettingsModal({
               </div>
 
               {/* 1. Accent Color */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'accent' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('accent')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'accent' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('accent')} className="hidden">
                   <div className="flex items-center gap-3">
                     <Palette className="w-5 h-5 text-premium-blue" />
                     <span className="font-medium text-[15px]">1. Accent Color</span>
@@ -1591,12 +1716,12 @@ export default function SettingsModal({
                 )}
               </div>
 
-              {/* 2. Appearance (Light, Dark, System Default + Text Color) */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'appearance' ? 'hidden' : 'block'}`}>
+              {/* Appearance (Light, Dark, System Default + Text Color) */}
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'appearance' ? 'block' : 'hidden'}`}>
                 <button
                   type="button"
                   onClick={() => toggleSection('appearance')}
-                  className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer transition-colors"
+                  className="hidden"
                 >
                   <div className="flex items-center gap-3">
                     {currentTheme === "light" ? (
@@ -1693,11 +1818,12 @@ export default function SettingsModal({
                 )}
               </div>
 
-              {/* 3. Language */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'lang' ? 'hidden' : 'block'}`}>
+              {/* Language */}
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'lang' ? 'block' : 'hidden'}`}>
                 <button
+                  type="button"
                   onClick={() => toggleSection('lang')}
-                  className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text transition-colors cursor-pointer"
+                  className="hidden"
                 >
                   <div className="flex items-center gap-3">
                     <Globe className="w-5 h-5 text-premium-blue" />
@@ -1935,52 +2061,19 @@ export default function SettingsModal({
                 )}
               </div>
 
-              {/* 4. Voice */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'voice' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('voice')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
-                  <div className="flex items-center gap-3">
-                    <Mic className="w-5 h-5 text-premium-blue" />
-                    <span className="font-medium text-[15px]">4. Voice</span>
-                  </div>
-                  <ChevronDown className={`w-5 h-5 transition-transform ${expandedSection === 'voice' ? 'rotate-180' : ''}`} />
-                </button>
-                {expandedSection === 'voice' && (
-                  <div className="p-4 pt-0 flex flex-col gap-2">
-                    <p className="text-xs text-premium-text-dim mb-1">
-                      Applies to both Chat read-aloud and Live Calls:
-                    </p>
-                    {VOICE_OPTIONS.map((v) => {
-                      const activeVoice = normalizeVoiceId(voice);
-                      const isActive = activeVoice === v.id;
-                      return (
-                        <button
-                          key={v.id}
-                          onClick={() => onVoiceChange(v.id)}
-                          className={`text-left px-3 py-2.5 rounded-lg text-sm flex flex-col gap-1 transition-colors relative overflow-hidden cursor-pointer ${isActive ? 'bg-premium-blue/10 border border-premium-blue' : 'hover:bg-premium-border/50 border border-transparent'}`}
-                        >
-                          <div className="flex items-center justify-between w-full">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className={`font-bold ${isActive ? 'text-premium-blue' : 'text-premium-text'}`}>{v.name}</span>
-                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-premium-blue/10 text-premium-blue">
-                                {v.personality}
-                              </span>
-                              <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-premium-border/60 text-premium-text-dim">
-                                {v.gender}
-                              </span>
-                            </div>
-                            {isActive && <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">Active</span>}
-                          </div>
-                          <span className="text-xs text-premium-text-dim">{v.desc}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              {/* 4. Voice — ChatGPT-style Live Orb Voice Picker */}
+              {expandedSection === 'voice' && (
+                <VoiceSettingsPanel
+                  voice={voice}
+                  language={language}
+                  isDarkMode={isDarkResolved}
+                  onVoiceChange={onVoiceChange}
+                />
+              )}
 
               {/* 5. Adi AI Models */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'model' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('model')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'model' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('model')} className="hidden">
                   <div className="flex items-center gap-3">
                     <Brain className="w-5 h-5 text-premium-blue" />
                     <span className="font-medium text-[15px]">5. Adi AI Models</span>
@@ -2087,8 +2180,8 @@ export default function SettingsModal({
               </div>
 
               {/* 6. Image API */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'imageapi' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('imageapi')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'imageapi' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('imageapi')} className="hidden">
                   <div className="flex items-center gap-3">
                     <ImageIcon className="w-5 h-5 text-premium-blue" />
                     <span className="font-medium text-[15px]">6. Image API</span>
@@ -2199,8 +2292,8 @@ export default function SettingsModal({
               </div>
 
               {/* 8. Video API */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'videoapi' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('videoapi')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'videoapi' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('videoapi')} className="hidden">
                   <div className="flex items-center gap-3">
                     <ImageIcon className="w-5 h-5 text-premium-blue" />
                     <span className="font-medium text-[15px]">7. Video API</span>
@@ -2290,8 +2383,8 @@ export default function SettingsModal({
 
 
               {/* Notifications & Web Push */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'notifications' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('notifications')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'notifications' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('notifications')} className="hidden">
                   <div className="flex items-center gap-3">
                     <Bell className="w-5 h-5 text-premium-blue" />
                     <span className="font-medium text-[15px]">Notifications</span>
@@ -2306,8 +2399,8 @@ export default function SettingsModal({
               </div>
 
               {/* Supabase Cloud Backend & Storage */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'supabase' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('supabase')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'supabase' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('supabase')} className="hidden">
                   <div className="flex items-center gap-3">
                     <Database className="w-5 h-5 text-emerald-400" />
                     <span className="font-medium text-[15px]">Supabase Backend & Storage</span>
@@ -2320,8 +2413,8 @@ export default function SettingsModal({
                   </div>
                 )}
               </div>
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'about' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('about')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'about' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('about')} className="hidden">
                   <div className="flex items-center gap-3">
                     <Info className="w-5 h-5 text-premium-blue" />
                     <span className="font-medium text-[15px]">8. About</span>
@@ -2472,8 +2565,8 @@ export default function SettingsModal({
               </div>
 
               {/* 9. Help */}
-              <div className={`bg-premium-surface border border-premium-border/60 rounded-xl overflow-hidden shadow-sm ${expandedSection !== null && expandedSection !== 'help' ? 'hidden' : 'block'}`}>
-                <button onClick={() => toggleSection('help')} className="w-full flex items-center justify-between p-4 hover:bg-premium-border/50 text-premium-text cursor-pointer">
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'help' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('help')} className="hidden">
                   <div className="flex items-center gap-3">
                     <HelpCircle className="w-5 h-5 text-premium-blue" />
                     <span className="font-medium text-[15px]">9. Help Option</span>
@@ -2494,6 +2587,25 @@ export default function SettingsModal({
                 </div>
               </div>
             </div>
+
+            {/* Bottom pinned ChatGPT-style Search settings pill */}
+            {expandedSection === null && (
+              <div className="shrink-0 px-4 sm:px-6 pt-2 pb-4 bg-gradient-to-t from-[#f4f4f6] via-[#f4f4f6]/95 to-transparent dark:from-[#0d0e12] dark:via-[#0d0e12]/95 pointer-events-none">
+                <div className="max-w-xl mx-auto pointer-events-auto">
+                  <div className="relative flex items-center">
+                    <Search className="w-[18px] h-[18px] text-slate-400 dark:text-zinc-500 absolute left-4 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={settingsSearch}
+                      onChange={(e) => setSettingsSearch(e.target.value)}
+                      placeholder="Search settings"
+                      aria-label="Search settings"
+                      className="w-full h-12 pl-11 pr-4 rounded-full bg-white dark:bg-[#171920] border border-black/[0.07] dark:border-white/10 shadow-[0_4px_20px_rgba(0,0,0,0.06)] text-[15px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 outline-none focus:border-slate-400 dark:focus:border-white/25 transition-colors"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </motion.div>
         </div>
       )}

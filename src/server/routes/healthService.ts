@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { getPublicReleasePayload, type PublicReleasePayload } from "../../shared/releaseInfo.js";
 import { hasGeminiApiKey } from "../core/aiClients.js";
+import { getApiKeyHealthStatus, type ApiKeyHealthStatus } from "../apiKeyService.js";
 import {
   ensureFirebaseAdminInitialized,
   getAuthAdmin,
@@ -61,6 +62,7 @@ export interface BackendHealthSummary {
     heapUsedMb: number;
     heapTotalMb: number;
   };
+  apiKeys: ApiKeyHealthStatus;
   checks: {
     supabase: SupabaseHealthReport;
     firebase: FirebaseHealthReport;
@@ -432,6 +434,7 @@ export async function runFullHealthCheck(): Promise<BackendHealthSummary> {
       heapUsedMb: Math.round(mem.heapUsed / 1048576),
       heapTotalMb: Math.round(mem.heapTotal / 1048576),
     },
+    apiKeys: getApiKeyHealthStatus(),
     checks: {
       supabase,
       firebase,
