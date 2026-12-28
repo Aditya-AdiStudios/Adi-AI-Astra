@@ -99,6 +99,7 @@ import {
   loadSkillPreferences,
   recordSkillExecutionHistory,
 } from "./skillStorage";
+import { selectAssetsForUserRequest, type DocumentImageAsset } from "../lib/documentEngine";
 import type { SkillExecutionRecord } from "../types/skills";
 
 function unwrapTargetUrl(rawUrl: string): string {
@@ -1757,12 +1758,133 @@ export async function buildAdiSystemInstruction(options: {
   return instruction;
 }
 
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|heic|heif|avif|tiff?|svg)(?:$|[?#])/i;
+
+function isLikelyImageAttachmentRef(ref: string): boolean {
+  const s = (ref || "").trim();
+  if (!s) return false;
+  if (s.startsWith("data:image/")) return true;
+  if (s.startsWith("idb-img:") || s.startsWith("idb-media:")) return true;
+  if (IMAGE_EXT_RE.test(s)) return true;
+  if (s.startsWith("blob:") || s.startsWith("/api/files/") || s.startsWith("/api/media/")) return true;
+  return false;
+}
+
+function collectMessageImageAssets(
+  messages: Message[],
+  userQuery: string
+): DocumentImageAsset[] {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+
+  const extractFromMessage = (msg: Message): DocumentImageAsset[] => {
+    const found: DocumentImageAsset[] = [];
+    const seen = new Set<string>();
+    const addAsset = (asset: DocumentImageAsset) => {
+      const key = (asset.url || "").trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      found.push(asset);
+    };
+
+    if (Array.isArray(msg.mediaItems)) {
+      for (const meta of msg.mediaItems) {
+        if (!meta) continue;
+        const isImage = meta.type === "image" || (meta.mimeType && meta.mimeType.startsWith("image/"));
+        if (!isImage) continue;
+        const url = (meta.downloadURL || meta.storagePath || "").trim();
+        if (!url) continue;
+        addAsset({
+          id: meta.mediaId || undefined,
+          label: meta.fileName || `Image ${found.length + 1}`,
+          fileName: meta.fileName,
+          url,
+          mimeType: meta.mimeType,
+          width: meta.width,
+          height: meta.height,
+        });
+      }
+    }
+
+    if (Array.isArray(msg.attachments)) {
+      for (const ref of msg.attachments) {
+        if (typeof ref !== "string") continue;
+        const trimmed = ref.trim();
+        if (!isLikelyImageAttachmentRef(trimmed)) continue;
+        addAsset({
+          label: `Image ${found.length + 1}`,
+          url: trimmed,
+        });
+      }
+    }
+
+    return found;
+  };
+
+  // Prefer the latest user message; fall back to recent user messages if it has no images
+  const userMessages = messages.filter((m) => m && m.role === "user");
+  for (let i = userMessages.length - 1; i >= 0; i--) {
+    const candidate = extractFromMessage(userMessages[i]);
+    if (candidate.length > 0) {
+      return selectAssetsForUserRequest(userQuery, candidate);
+    }
+    // Only fall back to earlier user turns if the prompt references prior images/uploads
+    if (i === userMessages.length - 1 && !/\b(?:image|photo|pic|picture|upload|attached|attachment|above|previous|earlier|them|those)\b/i.test(userQuery || "")) {
+      break;
+    }
+    if (userMessages.length - 1 - i >= 3) break;
+  }
+
+  return [];
+}
+
+function htmlToMarkdownPreservingImages(html: string): string {
+  if (!html) return "";
+  let out = html;
+
+  // Convert <img> tags to standard Markdown images preserving src, alt, and title
+  out = out.replace(/<img\b[^>]*>/gi, (tag) => {
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? "").trim();
+    if (!src) return "";
+    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const titleMatch = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
+    const alt = (altMatch?.[1] ?? altMatch?.[2] ?? "Image").trim().replace(/[\[\]]/g, "");
+    const title = (titleMatch?.[1] ?? titleMatch?.[2] ?? "").trim().replace(/"/g, "'");
+    return title ? `\n\n![${alt}](${src} "${title}")\n\n` : `\n\n![${alt}](${src})\n\n`;
+  });
+
+  // Convert common structural tags to Markdown
+  out = out.replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, "\n\n# $1\n\n");
+  out = out.replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, "\n\n## $1\n\n");
+  out = out.replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, "\n\n### $1\n\n");
+  out = out.replace(/<h[4-6][^>]*>([\s\S]*?)<\/h[4-6]>/gi, "\n\n#### $1\n\n");
+  out = out.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, "\n- $1");
+  out = out.replace(/<br\s*\/?>/gi, "\n");
+  out = out.replace(/<\/(?:p|div|section|article|header|footer|tr|blockquote|ul|ol)>/gi, "\n\n");
+  out = out.replace(/<strong[^>]*>([\s\S]*?)<\/strong>/gi, "**$1**");
+  out = out.replace(/<b[^>]*>([\s\S]*?)<\/b>/gi, "**$1**");
+  out = out.replace(/<em[^>]*>([\s\S]*?)<\/em>/gi, "*$1*");
+  out = out.replace(/<i[^>]*>([\s\S]*?)<\/i>/gi, "*$1*");
+  out = out.replace(/<[^>]+>/g, "");
+
+  return out
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 async function extractArtifactsFromResponseText(options: {
   fullText: string;
   lastUserPrompt: string;
   generatedArtifactsArr: FileArtifact[];
+  sourceImages?: DocumentImageAsset[];
 }): Promise<void> {
-  const { fullText, lastUserPrompt, generatedArtifactsArr } = options;
+  const { fullText, lastUserPrompt, generatedArtifactsArr, sourceImages } = options;
   const userWantsDownload = hasDownloadOrFileIntent(lastUserPrompt);
 
   // 1. Check if text has ```file-manifest ... ``` ONLY when user requested a downloadable file / ZIP / lk!
@@ -1772,7 +1894,7 @@ async function extractArtifactsFromResponseText(options: {
       try {
         const parsed = JSON.parse(manifestMatch[1]);
         const { processFileManifest } = await import('./artifactService');
-        const artifact = await processFileManifest(parsed);
+        const artifact = await processFileManifest(parsed, undefined, sourceImages);
         if (!generatedArtifactsArr.some(a => a.name === artifact.name)) {
           generatedArtifactsArr.push(artifact);
         }
@@ -1792,7 +1914,9 @@ async function extractArtifactsFromResponseText(options: {
         const docHtml = pdfMatch[2];
         if (!generatedArtifactsArr.some(a => a.name.toLowerCase().includes(docTitle.toLowerCase().replace(/[^a-z0-9]/g, '')))) {
           const { createPdfArtifact } = await import('./artifactService');
-          const pdfArt = await createPdfArtifact(docTitle, docHtml.replace(/<[^>]*>/g, ' '), docHtml);
+          const mdBody = htmlToMarkdownPreservingImages(docHtml);
+          const strictImages = Boolean(sourceImages && sourceImages.length > 0);
+          const pdfArt = await createPdfArtifact(docTitle, mdBody, docHtml, sourceImages, strictImages);
           generatedArtifactsArr.push(pdfArt);
         }
       } catch (e) {
@@ -3797,6 +3921,7 @@ export async function chatWithAdi(
         fullText: finalResponseText,
         lastUserPrompt: currentLastUserMsg,
         generatedArtifactsArr,
+        sourceImages: collectMessageImageAssets(messages, currentLastUserMsg),
       });
 
       if (generatedArtifactsArr.length > 0 && !finalResponseText.trim()) {
@@ -5127,6 +5252,7 @@ export async function chatWithAdi(
               artifactPromises.push((async () => {
                 try {
                   const { processFileManifest } = await import('./artifactService');
+                  const toolImages = collectMessageImageAssets(messages, lastUserMsg);
                   let lastFileEvId = `file_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
                   const artifact = await processFileManifest({
                     type: args.type,
@@ -5152,17 +5278,17 @@ export async function chatWithAdi(
                     );
                     if (streamCallback) {
                       streamCallback(
-                        fullText, 
-                        generatedImagesArr, 
-                        generatedVideosArr, 
-                        generatedAudiosArr, 
-                        originalImageForEdit, 
-                        collectedWebSources.length > 0 ? collectedWebSources : undefined, 
-                        collectedPluginSources.length > 0 ? collectedPluginSources : undefined, 
+                        fullText,
+                        generatedImagesArr,
+                        generatedVideosArr,
+                        generatedAudiosArr,
+                        originalImageForEdit,
+                        collectedWebSources.length > 0 ? collectedWebSources : undefined,
+                        collectedPluginSources.length > 0 ? collectedPluginSources : undefined,
                         generatedArtifactsArr
                       );
                     }
-                  });
+                  }, toolImages);
 
                   activityManager.updateEvent(lastFileEvId, 'completed', `Created ${artifact.name}`, {
                     handlerExecuted: true,
@@ -6679,6 +6805,7 @@ export async function chatWithAdi(
       fullText,
       lastUserPrompt: lastUserPrompt,
       generatedArtifactsArr,
+      sourceImages: collectMessageImageAssets(messages, lastUserPrompt),
     });
 
     if (generatedArtifactsArr.length > 0 && !fullText.trim()) {

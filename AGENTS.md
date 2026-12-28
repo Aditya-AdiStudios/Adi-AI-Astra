@@ -417,3 +417,36 @@ Output a short meaningful title that describes WHAT THE CONVERSATION IS ABOUT.
 - **Build Heap Ceiling (`NODE_BUILD_HEAP`)**: The build heap ceiling must sit BELOW free container memory. AI Studio has ~2 GB free (4096 MB container with 0 swap, ~1.8–2.2 GB held by dev server/system), so the default in `package.json` is `NODE_BUILD_HEAP=2048` (`${NODE_BUILD_HEAP:-2048}`). Render and Vercel build machines have more RAM, so set `NODE_BUILD_HEAP=4096` there.
 - **Runtime Heap Ceiling (`--max-old-space-size`)**: Set the runtime V8 heap ceiling below the container RAM limit so pressure triggers normal garbage collection instead of an instant kernel OOM kill (`512 MB → --max-old-space-size=384; 2 GB → --max-old-space-size=1536`).
 
+---
+
+# BREVO EMAIL SYSTEM
+
+- **Modules**: `src/server/email/emailService.ts`, `src/server/routes/mailRoutes.ts`, `src/services/loginNotify.ts` (invoked on Google, GitHub, and Email sign-in/sign-up in `src/services/firebase.ts`).
+- **Environment variables** (server-side only; never expose to client):
+  - `BREVO_API_KEY`: Brevo transactional SMTP API key (`POST https://api.brevo.com/v3/smtp/email`). When unset, sending logs a warning and skips cleanly without crashing.
+  - `EMAIL_FROM`: Verified sender address (e.g. `Adi AI <noreply@yourdomain.com>` or `noreply@yourdomain.com`). Sender display name is always `"Adi AI"`.
+  - `EMAIL_ADMIN_SECRET`: Shared secret required in header `x-admin-secret` for `POST /api/admin/broadcast` and used as the HMAC-SHA256 signing key for unsubscribe tokens (`base64url(uid).<hmac>`).
+- **Endpoints**:
+  - `POST /api/auth/login-notify` — verifies Firebase `idToken` via `authAdmin`, sends one-time welcome email (`welcome_sent:<uid>` in persistent store), and sends a rate-limited (1 per 10 min) sign-in alert with App, Time (IST), and approximate IP location (`ipwho.is`, fallback `"Unknown location"`).
+  - `POST /api/admin/broadcast` — protected by `x-admin-secret`; supports `testOnly: true` with `to`, or sends to all known users minus unsubscribed UIDs in batches of 50 (throttled to max 10/sec). Always includes an unsubscribe link.
+  - `GET /api/email/unsubscribe?token=...` — verifies HMAC token (`400` on invalid token), persists `unsubscribed:<uid>` (affects announcements only; transactional emails are unaffected).
+
+## Sample Broadcast JSON — Introducing Adi Astra 3.5 Pro
+
+```json
+{
+  "subject": "Introducing Adi Astra 3.5 Pro",
+  "heading": "Introducing Adi Astra 3.5 Pro",
+  "intro": "Our most capable Adi Astra model is now available across Adi AI — engineered by Adi Studios for deeper reasoning, faster coding, and richer multilingual writing.",
+  "bullets": [
+    "Deeper multi-step reasoning for complex research, math, and system design.",
+    "Upgraded Codex Studio performance for generating, debugging, and shipping full apps.",
+    "Cleaner long-form writing and document export across PDF, DOCX, and Markdown.",
+    "Stronger fluency across 22 Indian languages with natural voice conversations."
+  ],
+  "ctaLabel": "Try Adi Astra 3.5 Pro",
+  "ctaUrl": "https://adi-ai.vercel.app",
+  "testOnly": true,
+  "to": "you@example.com"
+}
+```

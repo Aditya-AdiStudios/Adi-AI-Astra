@@ -12,7 +12,13 @@ import {
   toIdbMediaRef,
 } from "./mediaHash";
 import { MediaMetadata, Message, ChatSession } from "../types";
-import { validateFile, compressAndOptimizeImage, formatFileSize } from "../utils/fileValidation";
+import {
+  validateFile,
+  compressAndOptimizeImage,
+  convertHeicToBrowserBlob,
+  isHeicFile,
+  formatFileSize,
+} from "../utils/fileValidation";
 import { resolveApiUrl } from "../config/api";
 
 export interface UploadMediaOptions {
@@ -199,7 +205,11 @@ export async function uploadMediaFile(
 
   if (type === "image" && !rawMimeType.includes("svg")) {
     try {
-      const opt = await downscaleImageToBlob(fileOrBlob, {
+      if (await isHeicFile(activeBlob)) {
+        const conv = await convertHeicToBrowserBlob(activeBlob, { toType: "image/jpeg", quality: 0.92 });
+        activeBlob = conv.blob;
+      }
+      const opt = await downscaleImageToBlob(activeBlob, {
         maxEdge: DEFAULT_IMAGE_MAX_EDGE,
         quality: DEFAULT_IMAGE_QUALITY,
         targetMaxBytes: DEFAULT_TARGET_MAX_BYTES,

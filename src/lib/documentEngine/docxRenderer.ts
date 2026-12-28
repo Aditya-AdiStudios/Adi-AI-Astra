@@ -15,6 +15,14 @@ import type {
 } from "./astParser";
 import { parseDocumentAst, sanitizeFileBaseName } from "./astParser";
 import { mathAstToUnicode, type MathNode } from "./mathParser";
+import {
+  inspectZipMediaEntries,
+  logImageEmbeddingDiagnostics,
+  resolveDocumentImageAsset,
+  type DocumentImageAsset,
+  type DocumentValidationReport,
+  type ImageEmbeddingDiagnostics,
+} from "./imageAssets";
 
 export type DocumentPageSize = "a4" | "letter";
 
@@ -22,6 +30,9 @@ export interface DocxRenderOptions {
   title?: string;
   pageSize?: DocumentPageSize;
   onProgress?: (percent: number, stage: string) => void;
+  images?: DocumentImageAsset[];
+  strictImages?: boolean;
+  appendUnreferencedImages?: boolean;
 }
 
 export interface GeneratedDocxResult {
@@ -29,6 +40,14 @@ export interface GeneratedDocxResult {
   size: number;
   filename: string;
   title: string;
+  imageDiagnostics?: ImageEmbeddingDiagnostics;
+  validation?: DocumentValidationReport;
+}
+
+interface DocxImageContext {
+  assets: DocumentImageAsset[];
+  usedAssets: Set<DocumentImageAsset>;
+  diagnostics: ImageEmbeddingDiagnostics;
 }
 
 // Color palette — dark blue → blue → pink → light yellow (clean contrast on white paper)
@@ -417,7 +436,8 @@ async function buildBlockParagraphs(
   docx: typeof import("docx"),
   block: BlockNode,
   contentWidthTwips: number,
-  orderedRefCounter: { next: number }
+  orderedRefCounter: { next: number },
+  imgCtx: DocxImageContext
 ): Promise<any[]> {
   const {
     AlignmentType,
@@ -636,7 +656,7 @@ async function buildBlockParagraphs(
           );
         } else {
           innerNodes.push(
-            ...(await buildBlockParagraphs(docx, sub, contentWidthTwips - 400, orderedRefCounter))
+            ...(await buildBlockParagraphs(docx, sub, contentWidthTwips - 400, orderedRefCounter, imgCtx))
           );
         }
       }
@@ -754,29 +774,47 @@ async function buildBlockParagraphs(
     }
 
     case "image": {
-      const img = await fetchImageData(block.src);
-      if (img) {
+      imgCtx.diagnostics.requested++;
+      const resolved = await resolveDocumentImageAsset(
+        block.assetRef || block.src,
+        block.alt,
+        imgCtx.assets,
+        block.assetIndex
+      );
+      if (resolved.data) {
+        if (resolved.resolvedAsset) {
+          imgCtx.usedAssets.add(resolved.resolvedAsset);
+        }
+        const img = resolved.data;
+        const maxW = 480;
+        const scale = img.widthPx > maxW ? maxW / img.widthPx : 1;
+        const drawW = Math.max(40, Math.round(img.widthPx * scale));
+        const drawH = Math.max(30, Math.round(img.heightPx * scale));
+        const captionText = block.caption || block.alt;
+        imgCtx.diagnostics.embedded++;
+        imgCtx.diagnostics.sources.push(img.sourceLabel);
+
         return [
           new Paragraph({
             alignment: AlignmentType.CENTER,
             spacing: { before: 120, after: 60 },
-            keepNext: Boolean(block.alt),
+            keepNext: Boolean(captionText),
             children: [
               new ImageRun({
-                data: img.data,
-                transformation: { width: img.width, height: img.height },
-                type: img.type,
+                data: img.bytes,
+                transformation: { width: drawW, height: drawH },
+                type: img.docxType,
               }),
             ],
           }),
-          ...(block.alt
+          ...(captionText
             ? [
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
                   spacing: { before: 0, after: 140 },
                   children: [
                     new TextRun({
-                      text: sanitizeXmlText(block.alt),
+                      text: sanitizeXmlText(captionText),
                       italics: true,
                       size: 18,
                       color: COLORS.muted,
@@ -788,13 +826,20 @@ async function buildBlockParagraphs(
             : []),
         ];
       }
+
+      imgCtx.diagnostics.failed++;
+      imgCtx.diagnostics.failures.push({
+        ref: block.assetRef || block.src,
+        alt: block.alt || "Image",
+        reason: resolved.error || "Unable to load image bytes.",
+      });
       return [
         new Paragraph({
           alignment: AlignmentType.CENTER,
           spacing: { before: 80, after: 100 },
           children: [
             new TextRun({
-              text: `[Image: ${sanitizeXmlText(block.alt || "Embedded media")}]`,
+              text: `[Missing image: ${sanitizeXmlText(block.alt || "Embedded media")}]`,
               italics: true,
               size: 19,
               color: COLORS.muted,
@@ -980,9 +1025,59 @@ export async function generateAdiDocx(
   const children: any[] = [...buildBrandingHeader(docx, ast)];
   const orderedRefCounter = { next: 1 };
 
+  const { images = [], strictImages = false, appendUnreferencedImages = false } = options;
+  const imgCtx: DocxImageContext = {
+    assets: images,
+    usedAssets: new Set<DocumentImageAsset>(),
+    diagnostics: {
+      context: "docx",
+      requested: 0,
+      embedded: 0,
+      failed: 0,
+      autoAppended: 0,
+      sources: [],
+      failures: [],
+    },
+  };
+
   for (const block of ast.blocks) {
-    const nodes = await buildBlockParagraphs(docx, block, contentWidthTwips, orderedRefCounter);
+    const nodes = await buildBlockParagraphs(docx, block, contentWidthTwips, orderedRefCounter, imgCtx);
     children.push(...nodes);
+  }
+
+  if (appendUnreferencedImages && images.length > 0) {
+    const unused = images.filter((asset) => !imgCtx.usedAssets.has(asset));
+    for (let ui = 0; ui < unused.length; ui++) {
+      const asset = unused[ui];
+      const idx = images.indexOf(asset) + 1;
+      imgCtx.diagnostics.autoAppended++;
+      const nodes = await buildBlockParagraphs(
+        docx,
+        {
+          type: "image",
+          src: asset.url,
+          assetRef: asset.url,
+          assetIndex: idx,
+          alt: asset.label || asset.fileName || `Image ${idx}`,
+          caption: asset.caption || asset.fileName || `Attached Image ${idx}`,
+        },
+        contentWidthTwips,
+        orderedRefCounter,
+        imgCtx
+      );
+      children.push(...nodes);
+    }
+  }
+
+  if (imgCtx.diagnostics.requested > 0 || imgCtx.diagnostics.failures.length > 0) {
+    logImageEmbeddingDiagnostics(imgCtx.diagnostics);
+  }
+
+  if (strictImages && imgCtx.diagnostics.failed > 0) {
+    const reasons = imgCtx.diagnostics.failures.map((f) => `${f.alt}: ${f.reason}`).join("; ");
+    throw new Error(
+      `Failed to embed ${imgCtx.diagnostics.failed} of ${imgCtx.diagnostics.requested} requested image(s): ${reasons}`
+    );
   }
 
   const docTitle = ast.title || "Adi AI Document";
@@ -1182,11 +1277,29 @@ export async function generateAdiDocx(
   const blob = await Packer.toBlob(doc);
   onProgress?.(94, "Validating DOCX file...");
 
-  // Validate ZIP/OOXML signature (PK\x03\x04)
-  const headerBytes = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
-  if (blob.size < 500 || headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b) {
-    throw new Error("Generated DOCX failed integrity validation.");
+  // Validate ZIP/OOXML signature (PK\x03\x04) and inspect word/media/* entries
+  const fullBytes = new Uint8Array(await blob.arrayBuffer());
+  const zipCheck = await inspectZipMediaEntries(fullBytes);
+  const errors: string[] = [];
+  if (!zipCheck.validZip || blob.size < 500) {
+    errors.push("Generated DOCX failed integrity validation.");
   }
+  if (imgCtx.diagnostics.embedded > 0 && zipCheck.mediaEntries.length < imgCtx.diagnostics.embedded) {
+    errors.push(
+      `Expected ${imgCtx.diagnostics.embedded} embedded word/media image(s), found ${zipCheck.mediaEntries.length}.`
+    );
+  }
+
+  if (errors.length > 0 && (strictImages || !zipCheck.validZip)) {
+    throw new Error(errors.join(" "));
+  }
+
+  const validation: DocumentValidationReport = {
+    valid: errors.length === 0,
+    hasMagicHeader: zipCheck.validZip,
+    imageCount: zipCheck.mediaEntries.length,
+    errors,
+  };
 
   const filename = `${sanitizeFileBaseName(docTitle)}.docx`;
   onProgress?.(100, "DOCX ready");
@@ -1196,5 +1309,7 @@ export async function generateAdiDocx(
     size: blob.size,
     filename,
     title: docTitle,
+    imageDiagnostics: imgCtx.diagnostics,
+    validation,
   };
 }

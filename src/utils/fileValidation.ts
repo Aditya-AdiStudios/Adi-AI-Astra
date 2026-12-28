@@ -37,6 +37,9 @@ const EXTENSION_TO_MIME: Record<string, { mime: string; category: FileCategory }
   bmp: { mime: 'image/bmp', category: 'image' },
   heic: { mime: 'image/heic', category: 'image' },
   heif: { mime: 'image/heif', category: 'image' },
+  avif: { mime: 'image/avif', category: 'image' },
+  tif: { mime: 'image/tiff', category: 'image' },
+  tiff: { mime: 'image/tiff', category: 'image' },
   ico: { mime: 'image/x-icon', category: 'image' },
   
   // Videos
@@ -131,6 +134,184 @@ export function detectFileCategory(file: File | Blob, fileName?: string): { cate
   if (rawType.includes('zip') || rawType.includes('compressed')) return { category: 'archive', normalizedMime: 'application/zip' };
 
   return { category: 'unknown', normalizedMime: rawType || 'application/octet-stream' };
+}
+
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
+
+/**
+ * Detects real image format from magic bytes (PNG, JPEG, GIF, WEBP, BMP, TIFF, SVG, HEIC/HEIF, AVIF).
+ */
+export function detectImageFormatBySignature(bytes: Uint8Array): string | null {
+  if (!bytes || bytes.length < 4) return null;
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return 'image/png';
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return 'image/gif';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  if (
+    (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
+    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
+  ) {
+    return 'image/tiff';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
+  ) {
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
+    if (brand === 'avif' || brand === 'avis') return 'image/avif';
+    if (HEIC_BRANDS.has(brand)) return 'image/heic';
+    for (let offset = 16; offset + 4 <= Math.min(bytes.length, 64); offset += 4) {
+      const compat = String.fromCharCode(
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+      ).toLowerCase();
+      if (compat === 'avif' || compat === 'avis') return 'image/avif';
+      if (HEIC_BRANDS.has(compat)) return 'image/heic';
+    }
+  }
+  if (bytes.length >= 5) {
+    const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 256)).trimStart().toLowerCase();
+    if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
+      return 'image/svg+xml';
+    }
+  }
+  return null;
+}
+
+export function isHeicBytes(bytes: Uint8Array): boolean {
+  const sig = detectImageFormatBySignature(bytes);
+  return sig === 'image/heic' || sig === 'image/heif';
+}
+
+export function isHeicFileNameOrMime(name?: string, mime?: string): boolean {
+  const ext = getFileExtension(name || '');
+  const m = (mime || '').toLowerCase();
+  return ext === 'heic' || ext === 'heif' || m === 'image/heic' || m === 'image/heif' || m.includes('heic') || m.includes('heif');
+}
+
+export async function inspectFileFormat(fileOrBlob: File | Blob): Promise<string | null> {
+  try {
+    const slice = await fileOrBlob.slice(0, 256).arrayBuffer();
+    return detectImageFormatBySignature(new Uint8Array(slice));
+  } catch {
+    return null;
+  }
+}
+
+export async function isHeicFile(fileOrBlob: File | Blob): Promise<boolean> {
+  const name = 'name' in fileOrBlob ? fileOrBlob.name : '';
+  if (isHeicFileNameOrMime(name, fileOrBlob.type)) return true;
+  const detected = await inspectFileFormat(fileOrBlob);
+  return detected === 'image/heic' || detected === 'image/heif';
+}
+
+type Heic2AnyFn = (opts: { blob: Blob; toType: string; quality?: number }) => Promise<Blob | Blob[]>;
+let heic2AnyLoaderPromise: Promise<Heic2AnyFn> | null = null;
+
+/**
+ * Lazily loads `/vendor/heic2any.min.js` at runtime via a <script> tag so the
+ * large Emscripten HEIC decoder never gets parsed/bundled by Vite/Rollup.
+ */
+async function loadLocalHeic2Any(): Promise<Heic2AnyFn> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    throw new Error('HEIC conversion is only available in the browser.');
+  }
+  const existing = (window as unknown as { heic2any?: Heic2AnyFn }).heic2any;
+  if (typeof existing === 'function') return existing;
+  if (heic2AnyLoaderPromise) return heic2AnyLoaderPromise;
+
+  heic2AnyLoaderPromise = new Promise<Heic2AnyFn>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = '/vendor/heic2any.min.js';
+    script.async = true;
+    script.onload = () => {
+      const fn = (window as unknown as { heic2any?: Heic2AnyFn }).heic2any;
+      if (typeof fn === 'function') {
+        resolve(fn);
+      } else {
+        heic2AnyLoaderPromise = null;
+        reject(new Error('HEIC decoder loaded without exposing heic2any.'));
+      }
+    };
+    script.onerror = () => {
+      heic2AnyLoaderPromise = null;
+      reject(new Error('Failed to load local HEIC decoder (/vendor/heic2any.min.js).'));
+    };
+    document.head.appendChild(script);
+  });
+  return heic2AnyLoaderPromise;
+}
+
+/**
+ * Converts HEIC/HEIF blobs to browser-renderable JPEG blobs.
+ * Returns the original blob unchanged for non-HEIC images.
+ */
+export async function convertHeicToBrowserBlob(
+  fileOrBlob: File | Blob,
+  options: { toType?: 'image/jpeg' | 'image/png'; quality?: number } = {}
+): Promise<{ blob: Blob; converted: boolean; mimeType: string }> {
+  const heic = await isHeicFile(fileOrBlob);
+  if (!heic) {
+    return {
+      blob: fileOrBlob,
+      converted: false,
+      mimeType: fileOrBlob.type || 'application/octet-stream',
+    };
+  }
+  const toType = options.toType || 'image/jpeg';
+  const quality = options.quality ?? 0.9;
+
+  // Fast path: browsers with native HEIC decode (e.g. Safari) can render via Image/createImageBitmap directly
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(fileOrBlob);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width || 1;
+      canvas.height = bitmap.height || 1;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        if (toType === 'image/jpeg') {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close?.();
+        const convertedBlob = await new Promise<Blob | null>((res) =>
+          canvas.toBlob(res, toType, quality)
+        );
+        if (convertedBlob && convertedBlob.size > 0) {
+          return { blob: convertedBlob, converted: true, mimeType: convertedBlob.type || toType };
+        }
+      }
+    } catch {
+      // Fall through to WASM/asm.js heic2any decoder for Chrome/Android/Firefox
+    }
+  }
+
+  const heic2any = await loadLocalHeic2Any();
+  const result = await heic2any({ blob: fileOrBlob, toType, quality });
+  const outBlob = Array.isArray(result) ? result[0] : result;
+  if (!outBlob || outBlob.size === 0) {
+    throw new Error('HEIC image conversion returned an empty result.');
+  }
+  return { blob: outBlob, converted: true, mimeType: outBlob.type || toType };
 }
 
 /**
@@ -263,7 +444,16 @@ export async function compressAndOptimizeImage(
   } = options;
 
   const originalSize = fileOrBlob.size;
-  const mime = (fileOrBlob.type || '').toLowerCase();
+  const rawMime = (fileOrBlob.type || '').toLowerCase();
+
+  // Pre-convert HEIC/HEIF photos into browser-renderable JPEG before canvas optimization
+  let workingBlob: Blob = fileOrBlob;
+  if (await isHeicFile(fileOrBlob)) {
+    const conv = await convertHeicToBrowserBlob(fileOrBlob, { toType: 'image/jpeg', quality: 0.92 });
+    workingBlob = conv.blob;
+  }
+
+  const mime = (workingBlob.type || rawMime).toLowerCase();
 
   // SVG images shouldn't be rasterized via canvas if they are vector
   if (mime.includes('svg')) {
@@ -272,11 +462,11 @@ export async function compressAndOptimizeImage(
           const reader = new FileReader();
           reader.onload = () => resolve(reader.result as string);
           reader.onerror = () => reject(new Error('Failed to read SVG image'));
-          reader.readAsDataURL(fileOrBlob);
+          reader.readAsDataURL(workingBlob);
         })
       : '';
     return {
-      blob: fileOrBlob,
+      blob: workingBlob,
       dataUrl,
       width: 800,
       height: 800,
@@ -286,7 +476,7 @@ export async function compressAndOptimizeImage(
   }
 
   return new Promise((resolve, reject) => {
-    const objUrl = URL.createObjectURL(fileOrBlob);
+    const objUrl = URL.createObjectURL(workingBlob);
     const img = new Image();
 
     // Set a safety timeout in case the image fails to load entirely
@@ -370,7 +560,7 @@ export async function compressAndOptimizeImage(
           srcW <= maxWidth &&
           srcH <= maxHeight;
 
-        const finalBlob = useOriginal ? fileOrBlob : outBlob;
+        const finalBlob = useOriginal ? workingBlob : outBlob;
         const finalWidth = useOriginal ? srcW : dims.width;
         const finalHeight = useOriginal ? srcH : dims.height;
 

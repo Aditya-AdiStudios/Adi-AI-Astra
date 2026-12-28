@@ -365,6 +365,9 @@ export interface PdfFileOptions {
   htmlContent?: string;
   pageFormat?: 'a4' | 'letter';
   orientation?: 'portrait' | 'landscape';
+  images?: import('../lib/documentEngine').DocumentImageAsset[];
+  strictImages?: boolean;
+  appendUnreferencedImages?: boolean;
 }
 
 /**
@@ -417,6 +420,9 @@ export async function createPdfFile(
       title: docTitle,
       pageSize: options.pageFormat || 'a4',
       orientation: options.orientation || 'portrait',
+      images: options.images,
+      strictImages: options.strictImages,
+      appendUnreferencedImages: options.appendUnreferencedImages,
       onProgress: (percent, stage) => {
         fileEventEmitter.emit({
           id: opId,

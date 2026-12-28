@@ -18,6 +18,7 @@ export {
 export {
   parseDocumentAst,
   parseInline,
+  parseImageLine,
   repairMalformedMarkdownLine,
   stripInternalTags,
   deriveDocumentTitle,
@@ -31,7 +32,30 @@ export {
   type TableBlockNode,
   type BlockNode,
   type DocumentAst,
+  type ParsedImageToken,
 } from "./astParser";
+
+export {
+  isFabricatedExternalUrl,
+  isAllowedRemoteImageUrl,
+  sanitizeRefForLog,
+  base64ToUint8Array,
+  uint8ArrayToBase64,
+  bytesToDataUrl,
+  parseDataUrl,
+  readImageDimensionsFromBytes,
+  matchImageRefToAsset,
+  selectAssetsForUserRequest,
+  resolveDocumentImageAsset,
+  inspectPdfBytes,
+  inspectZipMediaEntries,
+  logImageEmbeddingDiagnostics,
+  type DocumentImageAsset,
+  type ResolvedImageData,
+  type ImageEmbeddingFailure,
+  type ImageEmbeddingDiagnostics,
+  type DocumentValidationReport,
+} from "./imageAssets";
 
 export {
   generateAdiDocx,

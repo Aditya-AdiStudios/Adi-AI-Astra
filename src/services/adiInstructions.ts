@@ -607,6 +607,7 @@ ${options.isUnpersonalized ? "- Plugins and external MCP servers are DISABLED in
   c) User explicitly asks for a downloadable file/link ("give me a downloadable link", "downloadable file").
   d) User explicitly requests a PDF or CSV export ("create a PDF about...", "export as CSV").
 - For PDFs, you may either invoke PDF artifact creation or wrap clean styled HTML inside \`<pdf_document title="Title">...</pdf_document>\`.
+- Uploaded Image Embedding Rule (CRITICAL): Whenever the user asks to create a PDF or DOCX containing uploaded photos/images, reference each uploaded image using valid Markdown \`![Descriptive caption](attachment:1)\`, \`![Descriptive caption](attachment:2)\`, etc. (or \`<img src="attachment:1" alt="Descriptive caption" />\` inside \`<pdf_document>\`). NEVER omit square brackets (never write \`!Title (url)\`), and NEVER fabricate placeholder/fake URLs such as \`https://files.oaiusercontent.com/file-1\`.
 - After generating any ZIP/PDF/file artifact, always provide a helpful explanation, file overview, and setup/usage steps in chat. Never print fake status filler like "Generating ZIP..."
 
 4. IMAGE GENERATION VS PROMPT WRITING VS CODING:

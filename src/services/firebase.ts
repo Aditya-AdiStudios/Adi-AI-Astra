@@ -20,6 +20,7 @@ import { initializeFirestore, doc, getDoc, collection, query, where, getDocs, se
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { ChatSession, Message, StudyPlan, LearningProfile, StudyGroup, GroupMessage } from '../types';
+import { notifyServerOfSignIn } from './loginNotify';
 
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -167,6 +168,7 @@ export const signInWithGoogle = async () => {
             }
           }
         }
+        void notifyServerOfSignIn(user, 'Google');
         return { success: true, user };
     } catch (error: any) {
         if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
@@ -241,6 +243,7 @@ export const signInWithGitHub = async () => {
             console.warn("Could not sync GitHub user profile to Firestore:", e?.message);
           }
         }
+        void notifyServerOfSignIn(user, 'GitHub');
         return { success: true, user };
     } catch (error: any) {
         if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
@@ -303,6 +306,7 @@ export const signInWithEmail = async (email: string, pass: string) => {
             console.warn("Could not sync user profile to Firestore:", e?.message);
           }
         }
+        void notifyServerOfSignIn(user, 'Email');
         return { success: true, user };
     } catch (error: any) {
         let message = error?.message || "Failed to sign in with email.";
@@ -367,6 +371,7 @@ export const signUpWithEmail = async (email: string, pass: string, displayName?:
             console.warn("Could not sync user profile to Firestore:", e?.message);
           }
         }
+        void notifyServerOfSignIn(user, 'Email');
         return { success: true, user };
     } catch (error: any) {
         let message = error?.message || "Failed to create account.";

@@ -11,6 +11,7 @@ import {
 } from './fileEngine';
 import { sanitizeFileName } from './zipEngine';
 import { triggerBlobDownload } from './downloadService';
+import type { DocumentImageAsset } from '../lib/documentEngine';
 
 // Active in-memory blobs for fast retrieval during session
 const blobCache = new Map<string, Blob>();
@@ -55,10 +56,19 @@ export async function createZipArtifact(
 export async function createPdfArtifact(
   title: string,
   content: string,
-  htmlContent?: string
+  htmlContent?: string,
+  images?: DocumentImageAsset[],
+  strictImages?: boolean
 ): Promise<FileArtifact> {
   const cleanTitle = title || 'Document';
-  const result = await createPdfFile(cleanTitle, { title: cleanTitle, content, htmlContent });
+  const result = await createPdfFile(cleanTitle, {
+    title: cleanTitle,
+    content,
+    htmlContent,
+    images,
+    strictImages,
+    appendUnreferencedImages: Boolean(images && images.length > 0),
+  });
   const id = `art-pdf-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const downloadUrl = registerArtifactBlob(id, result.blob);
 
@@ -74,6 +84,38 @@ export async function createPdfArtifact(
     fileType: 'pdf',
     content,
     filesCount: result.filesCount || 1
+  };
+}
+
+export async function createDocxArtifact(
+  title: string,
+  content: string,
+  images?: DocumentImageAsset[],
+  strictImages?: boolean
+): Promise<FileArtifact> {
+  const cleanTitle = (title || 'Document').replace(/\.docx$/i, '');
+  const { generateAdiDocx } = await import('../lib/documentEngine');
+  const generated = await generateAdiDocx(content || '', {
+    title: cleanTitle,
+    images,
+    strictImages,
+    appendUnreferencedImages: Boolean(images && images.length > 0),
+  });
+  const id = `art-docx-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  const downloadUrl = registerArtifactBlob(id, generated.blob);
+
+  return {
+    id,
+    name: generated.filename,
+    title: cleanTitle,
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    size: generated.size,
+    formattedSize: formatFileSize(generated.size),
+    downloadUrl,
+    createdAt: Date.now(),
+    fileType: 'docx',
+    content,
+    filesCount: 1,
   };
 }
 
@@ -109,7 +151,8 @@ export async function createSingleFileArtifact(
 
 export async function processFileManifest(
   manifest: FileManifest,
-  onEvent?: (event: any) => void
+  onEvent?: (event: any) => void,
+  images?: DocumentImageAsset[]
 ): Promise<FileArtifact> {
   if (onEvent) {
     onEvent({
@@ -125,9 +168,14 @@ export async function processFileManifest(
     return createZipArtifact(projName, manifest.files || []);
   }
 
-  if (manifest.type === 'pdf') {
+  if (manifest.type === 'pdf' || /\.pdf$/i.test(manifest.filename || '')) {
     const title = manifest.title || manifest.filename.replace(/\.pdf$/i, '') || 'Adi Document';
-    return createPdfArtifact(title, manifest.content || '');
+    return createPdfArtifact(title, manifest.content || '', undefined, images, Boolean(images && images.length > 0));
+  }
+
+  if (/\.docx$/i.test(manifest.filename || '')) {
+    const title = manifest.title || manifest.filename.replace(/\.docx$/i, '') || 'Adi Document';
+    return createDocxArtifact(title, manifest.content || '', images, Boolean(images && images.length > 0));
   }
 
   // Single file

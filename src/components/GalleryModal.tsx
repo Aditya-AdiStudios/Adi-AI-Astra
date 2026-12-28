@@ -34,7 +34,7 @@ import { ChatSession, Message } from "../types";
 import { useStorageStats, cleanTemporaryMediaCache } from "../services/storageManager";
 import { resolveMediaUrl } from "../services/mediaStorage";
 import { getMediaRecordMimeType } from "../services/indexedDBCache";
-import { useResolvedMediaUrl } from "../hooks/useResolvedMediaUrl";
+import { useResolvedMediaState } from "../hooks/useResolvedMediaUrl";
 import { formatFileSize } from "../utils/fileValidation";
 import { apiFetch, resolveApiUrl } from "../config/api";
 import { auth } from "../services/firebase";
@@ -61,13 +61,24 @@ const GalleryMediaPreview: React.FC<{ item: GalleryItem }> = ({ item }) => {
     }
   }, [item.type, item.url]);
 
-  const src = useResolvedMediaUrl(item.url, { thumbnail: detectedType === "image" });
+  const { url: src, loading, error, retry } = useResolvedMediaState(item.url, { thumbnail: detectedType === "image" });
   if (detectedType === "image") {
-    if (loadFailed) {
+    if (loadFailed || error) {
       return (
-        <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900/60 text-slate-400 p-3 text-center gap-1">
+        <div className="w-full h-full flex flex-col items-center justify-center bg-slate-900/60 text-slate-400 p-3 text-center gap-1.5">
           <AlertCircle className="w-5 h-5 opacity-70" />
           <span className="text-[11px]">Preview unavailable</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLoadFailed(false);
+              retry();
+            }}
+            className="text-[10px] px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-slate-200 transition-colors cursor-pointer"
+          >
+            Retry preview
+          </button>
         </div>
       );
     }
@@ -82,7 +93,7 @@ const GalleryMediaPreview: React.FC<{ item: GalleryItem }> = ({ item }) => {
       />
     ) : (
       <div className="w-full h-full flex flex-col items-center justify-center bg-slate-500/10 text-slate-400 gap-1">
-        <ImageIcon className="w-5 h-5 opacity-50" />
+        <ImageIcon className={`w-5 h-5 opacity-50 ${loading ? "animate-pulse" : ""}`} />
         <span className="text-[10px]">Loading…</span>
       </div>
     );
@@ -143,13 +154,24 @@ const GalleryLightboxMedia: React.FC<{
     }
   }, [item.type, item.url]);
 
-  const fullSrc = useResolvedMediaUrl(item.url, { thumbnail: false });
+  const { url: fullSrc, error, retry } = useResolvedMediaState(item.url, { thumbnail: false });
   if (detectedType === "image") {
-    if (loadFailed) {
+    if (loadFailed || error) {
       return (
         <div className="flex flex-col items-center justify-center text-gray-400 p-8 gap-2">
           <AlertCircle className="w-8 h-8 opacity-70" />
           <span className="text-xs">Preview unavailable</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setLoadFailed(false);
+              retry();
+            }}
+            className="text-xs px-3 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
+          >
+            Retry preview
+          </button>
         </div>
       );
     }

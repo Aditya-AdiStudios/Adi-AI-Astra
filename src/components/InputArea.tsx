@@ -29,7 +29,13 @@ import { AmaiAvatar } from "./AmaiAvatar";
 import { getLanguageBcp47 } from "../config/languages";
 import { uploadMediaFile } from "../services/mediaStorage";
 import { MediaMetadata } from "../types";
-import { validateFile, compressAndOptimizeImage, formatFileSize } from "../utils/fileValidation";
+import {
+  validateFile,
+  compressAndOptimizeImage,
+  isHeicFile,
+  isHeicFileNameOrMime,
+  formatFileSize,
+} from "../utils/fileValidation";
 import { AttachmentBottomSheet } from "./AttachmentBottomSheet";
 import { CameraCaptureModal } from "./CameraCaptureModal";
 import { CameraPhotoReviewModal } from "./CameraPhotoReviewModal";
@@ -53,6 +59,8 @@ export interface PendingAttachment {
   origWidth?: number;
   origHeight?: number;
   aspectRatio?: string;
+  previewFailed?: boolean;
+  convertedFromHeic?: boolean;
 }
 
 const ASPECT_RATIO_OPTIONS = [
@@ -638,17 +646,59 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
       let activeFileOrBlob: File | Blob = file;
       let initialUrl = "";
 
-      // Automatically optimize images so uploading is instantaneous and Gemini Vision analysis is super-fast
-      if (isImage && !mimeType.includes("svg")) {
+      const fileIsHeic = isHeicFileNameOrMime(file.name, file.type) || (await isHeicFile(file));
+
+      // Automatically optimize images (and convert HEIC/HEIF to JPEG) so previews and Gemini Vision work everywhere
+      if ((isImage || fileIsHeic) && !mimeType.includes("svg")) {
         try {
           updateAttachment(id, { progress: 45 });
-          const opt = await compressAndOptimizeImage(file, { maxWidth: 1600, maxHeight: 1600, quality: 0.85 });
+          const opt = await compressAndOptimizeImage(file, {
+            maxWidth: 1600,
+            maxHeight: 1600,
+            quality: 0.85,
+            preferredFormat: fileIsHeic ? 'image/jpeg' : 'image/webp',
+          });
           activeFileOrBlob = opt.blob;
           initialUrl = opt.dataUrl;
           origWidth = opt.width;
           origHeight = opt.height;
+          setPendingAttachments((prev) =>
+            prev.map((a) => {
+              if (a.id !== id) return a;
+              if (a.localPreviewUrl && a.localPreviewUrl.startsWith('blob:') && a.localPreviewUrl !== opt.dataUrl) {
+                try { URL.revokeObjectURL(a.localPreviewUrl); } catch {}
+              }
+              return {
+                ...a,
+                type: opt.blob.type || a.type || 'image/jpeg',
+                localPreviewUrl: opt.dataUrl,
+                previewFailed: false,
+                convertedFromHeic: fileIsHeic || undefined,
+                origWidth,
+                origHeight,
+              };
+            })
+          );
         } catch (optErr) {
-          console.warn("[InputArea] Image optimization fallback, using original file:", optErr);
+          console.warn("[InputArea] Image optimization fallback:", optErr);
+          if (fileIsHeic) {
+            setPendingAttachments((prev) =>
+              prev.map((a) => {
+                if (a.id !== id) return a;
+                if (a.localPreviewUrl && a.localPreviewUrl.startsWith('blob:')) {
+                  try { URL.revokeObjectURL(a.localPreviewUrl); } catch {}
+                }
+                return {
+                  ...a,
+                  localPreviewUrl: '',
+                  previewFailed: true,
+                };
+              })
+            );
+            throw new Error(
+              `Could not decode HEIC photo "${file.name}". Please try again or upload a JPEG/PNG version.`
+            );
+          }
           initialUrl = URL.createObjectURL(file);
         }
       } else {
@@ -663,6 +713,7 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         parsedContent: initialUrl,
         origWidth,
         origHeight,
+        previewFailed: false,
       });
 
       // Run persistent media storage upload ONLY when signed in (never persist guest uploads)
@@ -737,25 +788,29 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         })();
       }
     } catch (err: any) {
-      console.warn("[InputArea] File upload notice, using immediate local fallback:", err);
-      try {
-        const fallbackUrl = URL.createObjectURL(file);
-        updateAttachment(id, {
-          status: 'ready',
-          progress: 100,
-          downloadURL: fallbackUrl,
-          parsedContent: fallbackUrl,
-          origWidth,
-          origHeight,
-        });
-      } catch {
-        const errMsg = err?.message || 'Upload failed. Please check the file format.';
-        updateAttachment(id, {
-          status: 'failed',
-          errorMessage: errMsg
-        });
-        setUploadErrorMessage(errMsg);
+      const errMsg = err?.message || 'Upload failed. Please check the file format.';
+      console.warn("[InputArea] File upload failed:", errMsg);
+      const isHeicErr = isHeicFileNameOrMime(file.name, file.type);
+      if (!isHeicErr && !errMsg.toLowerCase().includes('heic')) {
+        try {
+          const fallbackUrl = URL.createObjectURL(file);
+          updateAttachment(id, {
+            status: 'ready',
+            progress: 100,
+            downloadURL: fallbackUrl,
+            parsedContent: fallbackUrl,
+            origWidth,
+            origHeight,
+          });
+          return;
+        } catch {}
       }
+      updateAttachment(id, {
+        status: 'failed',
+        errorMessage: errMsg,
+        previewFailed: true,
+      });
+      setUploadErrorMessage(errMsg);
     }
   }, [updateAttachment]);
 
@@ -786,7 +841,8 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
 
     selectedFiles.forEach((file) => {
       const id = crypto.randomUUID();
-      const localPreviewUrl = URL.createObjectURL(file);
+      const skipRawPreview = isHeicFileNameOrMime(file.name, file.type);
+      const localPreviewUrl = skipRawPreview ? "" : URL.createObjectURL(file);
       
       setPendingAttachments(prev => [...prev, {
         id,
@@ -813,7 +869,8 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
     
     files.forEach((file) => {
       const id = crypto.randomUUID();
-      const localPreviewUrl = URL.createObjectURL(file);
+      const skipRawPreview = isHeicFileNameOrMime(file.name, file.type);
+      const localPreviewUrl = skipRawPreview ? "" : URL.createObjectURL(file);
       
       setPendingAttachments(prev => [...prev, {
         id,
@@ -841,12 +898,18 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
   }, [uploadAndProcessFile]);
 
   const handleRetryAttachment = useCallback((att: PendingAttachment) => {
-    updateAttachment(att.id, { status: 'processing', progress: 10, errorMessage: undefined });
+    updateAttachment(att.id, { status: 'processing', progress: 10, errorMessage: undefined, previewFailed: false });
     uploadAndProcessFile(att.id, att.originalFile);
   }, [updateAttachment, uploadAndProcessFile]);
 
   const removeAttachment = useCallback((id: string) => {
-    setPendingAttachments((prev) => prev.filter(a => a.id !== id));
+    setPendingAttachments((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target?.localPreviewUrl && target.localPreviewUrl.startsWith("blob:")) {
+        try { URL.revokeObjectURL(target.localPreviewUrl); } catch {}
+      }
+      return prev.filter(a => a.id !== id);
+    });
   }, []);
 
   const handleCapturedPhoto = useCallback((file: File) => {
@@ -900,10 +963,13 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
 
     files.forEach((file) => {
       const id = crypto.randomUUID();
+      const skipRawPreview = isHeicFileNameOrMime(file.name, file.type);
       let localPreviewUrl = "";
-      try {
-        localPreviewUrl = URL.createObjectURL(file);
-      } catch {}
+      if (!skipRawPreview) {
+        try {
+          localPreviewUrl = URL.createObjectURL(file);
+        } catch {}
+      }
 
       setPendingAttachments(prev => [...prev, {
         id,
@@ -1161,10 +1227,23 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
                     onClick={isFailed ? () => handleRetryAttachment(attachment) : undefined}
                     className="relative w-10 h-10 rounded-xl overflow-hidden bg-slate-200 shrink-0 flex items-center justify-center border border-slate-200"
                   >
-                    {isImage && attachment.localPreviewUrl ? (
-                      <img src={attachment.localPreviewUrl} alt="Upload" className={`w-full h-full object-cover ${!isReady ? 'opacity-40 blur-xs' : ''}`} />
+                    {isImage && attachment.localPreviewUrl && !attachment.previewFailed ? (
+                      <img
+                        src={attachment.localPreviewUrl}
+                        alt={attachment.name || "Attachment preview"}
+                        className={`w-full h-full object-cover ${!isReady ? 'opacity-40 blur-xs' : ''}`}
+                        onError={() => {
+                          if (isHeicFileNameOrMime(attachment.name, attachment.type)) {
+                            updateAttachment(attachment.id, { previewFailed: true });
+                          } else {
+                            updateAttachment(attachment.id, { previewFailed: true });
+                          }
+                        }}
+                      />
                     ) : isVideo && attachment.localPreviewUrl ? (
                       <video src={attachment.localPreviewUrl} className={`w-full h-full object-cover ${!isReady ? 'opacity-40' : ''}`} muted />
+                    ) : isImage && attachment.previewFailed ? (
+                      <AlertCircle className="w-5 h-5 text-amber-500" />
                     ) : isImage || isVideo ? (
                       <ImageIcon className="w-5 h-5 text-slate-500" />
                     ) : isAudio ? (
@@ -1178,25 +1257,44 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
                         <div className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
                       </div>
                     )}
-                    {isReady && (
+                    {isReady && !attachment.previewFailed && (
                       <div className="absolute bottom-0.5 right-0.5 w-3 h-3 bg-emerald-500 rounded-full flex items-center justify-center shadow">
                         <Check className="w-2 h-2 text-white stroke-[3]" />
                       </div>
                     )}
                     {isFailed && (
-                      <div className="absolute inset-0 bg-red-500/80 flex items-center justify-center cursor-pointer" title="Failed. Click to retry.">
+                      <div className="absolute inset-0 bg-red-500/80 flex items-center justify-center cursor-pointer" title={attachment.errorMessage || "Failed. Click to retry."}>
                         <RotateCw className="w-3.5 h-3.5 text-white" />
                       </div>
                     )}
                   </div>
 
-                  <div className="flex flex-col min-w-0 max-w-[120px]">
+                  <div className="flex flex-col min-w-0 max-w-[140px]">
                     <span className="truncate text-slate-800 font-medium text-[11px]" title={attachment.name}>
                       {attachment.name}
                     </span>
-                    <span className="text-[10px] text-slate-500">
-                      {isFailed ? "Failed" : isProcessing ? "Uploading..." : formatFileSize(attachment.size)}
-                    </span>
+                    <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                      <span>
+                        {isFailed
+                          ? "Failed"
+                          : isProcessing
+                          ? isHeicFileNameOrMime(attachment.name, attachment.type)
+                            ? "Converting..."
+                            : "Uploading..."
+                          : attachment.previewFailed
+                          ? "Preview unavailable"
+                          : formatFileSize(attachment.size)}
+                      </span>
+                      {(isFailed || attachment.previewFailed) && (
+                        <button
+                          type="button"
+                          onClick={() => handleRetryAttachment(attachment)}
+                          className="text-blue-600 hover:underline font-medium cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <button

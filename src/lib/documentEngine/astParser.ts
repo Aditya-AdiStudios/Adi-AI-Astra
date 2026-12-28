@@ -60,7 +60,7 @@ export type BlockNode =
   | { type: "code"; language: string; lines: string[] }
   | { type: "blockquote"; blocks: BlockNode[] }
   | { type: "mathBlock"; latex: string; ast: MathNode[]; unicode: string }
-  | { type: "image"; src: string; alt: string }
+  | { type: "image"; src: string; alt: string; caption?: string; assetRef?: string; assetIndex?: number }
   | { type: "hr" }
   | { type: "pageBreak" };
 
@@ -531,6 +531,103 @@ function getIndentWidth(line: string): number {
   return width;
 }
 
+export interface ParsedImageToken {
+  src: string;
+  alt: string;
+  caption?: string;
+  assetRef?: string;
+  assetIndex?: number;
+}
+
+function extractAssetIndexFromRef(src: string, alt: string): number | undefined {
+  const fromSrc = /(?:attachment|image|img|photo|file)[:\-_/\s]*(\d+)/i.exec(src || "");
+  if (fromSrc) {
+    const n = parseInt(fromSrc[1], 10);
+    if (Number.isFinite(n) && n >= 1) return n;
+  }
+  const fromAlt = /(?:image|img|photo|pic|picture|figure|fig)[\s#\-_]*(\d+)/i.exec(alt || "");
+  if (fromAlt) {
+    const n = parseInt(fromAlt[1], 10);
+    if (Number.isFinite(n) && n >= 1) return n;
+  }
+  return undefined;
+}
+
+/**
+ * Parses standard markdown `![alt](src "caption")`, malformed bracketless LLM syntax
+ * `!Moon Image 1 (https://files.oaiusercontent.com/file-1)`, HTML `<img src="..." alt="...">`,
+ * and `[[image:N|Caption]]` tokens into a normalized image block payload.
+ */
+export function parseImageLine(rawLine: string): ParsedImageToken | null {
+  const trimmed = (rawLine || "").trim();
+  if (!trimmed) return null;
+
+  // 1. Standard Markdown image: ![alt](src "optional caption")
+  const mdMatch = /^!\[([^\]]*)\]\(\s*<?([^)\s>"]+)>?(?:\s+["']([^"']*)["'])?\s*\)$/.exec(trimmed);
+  if (mdMatch) {
+    const alt = (mdMatch[1] || "Image").trim();
+    const src = mdMatch[2].trim();
+    const caption = mdMatch[3]?.trim() || undefined;
+    return {
+      alt,
+      src,
+      caption,
+      assetRef: src,
+      assetIndex: extractAssetIndexFromRef(src, alt),
+    };
+  }
+
+  // 2. Malformed bracketless LLM image line: !Alt Text (url-or-attachment-ref)
+  const malformedMatch = /^!([^[\]()\n]{1,120}?)\s*\(\s*([^)\s]+)\s*\)$/.exec(trimmed);
+  if (malformedMatch) {
+    const alt = malformedMatch[1].trim() || "Image";
+    const src = malformedMatch[2].trim();
+    if (/^(?:https?:\/\/|data:image\/|blob:|attachment:|image:|file:|idb-media:|idb-img:|\/)/i.test(src)) {
+      return {
+        alt,
+        src,
+        assetRef: src,
+        assetIndex: extractAssetIndexFromRef(src, alt),
+      };
+    }
+  }
+
+  // 3. HTML <img ... /> tag
+  if (/^<img\b[^>]*\/?>$/i.test(trimmed)) {
+    const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(trimmed);
+    if (srcMatch && srcMatch[1]) {
+      const altMatch = /\balt\s*=\s*["']([^"']*)["']/i.exec(trimmed);
+      const titleMatch = /\btitle\s*=\s*["']([^"']*)["']/i.exec(trimmed);
+      const src = srcMatch[1].trim();
+      const alt = (altMatch?.[1] || "Image").trim();
+      const caption = titleMatch?.[1]?.trim() || undefined;
+      return {
+        alt,
+        src,
+        caption,
+        assetRef: src,
+        assetIndex: extractAssetIndexFromRef(src, alt),
+      };
+    }
+  }
+
+  // 4. Token form: [[image:1|Optional Caption]]
+  const tokenMatch = /^\[\[\s*image\s*:\s*(\d+)(?:\s*\|\s*([^\]]*))?\s*\]\]$/i.exec(trimmed);
+  if (tokenMatch) {
+    const idx = parseInt(tokenMatch[1], 10);
+    const caption = tokenMatch[2]?.trim() || undefined;
+    return {
+      alt: caption || `Image ${idx}`,
+      src: `attachment:${idx}`,
+      caption,
+      assetRef: `attachment:${idx}`,
+      assetIndex: idx,
+    };
+  }
+
+  return null;
+}
+
 function isBlockStarter(lines: string[], idx: number): boolean {
   const line = lines[idx];
   const trimmed = line.trim();
@@ -543,7 +640,7 @@ function isBlockStarter(lines: string[], idx: number): boolean {
   if (/^(?:---+|___+|\*\*\*+)$/.test(trimmed)) return true;
   if (/^(?:<!--\s*pagebreak\s*-->|\\newpage|\\pagebreak)$/i.test(trimmed)) return true;
   if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) return true;
-  if (/^!\[[^\]]*\]\([^)]+\)$/.test(trimmed)) return true;
+  if (parseImageLine(trimmed)) return true;
   if (line.includes("|") && idx + 1 < lines.length && isTableSeparatorRow(lines[idx + 1])) {
     return true;
   }
@@ -769,10 +866,17 @@ export function parseDocumentAst(rawMarkdown: string, explicitTitle?: string): D
       continue;
     }
 
-    // Image ![alt](src)
-    const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
-    if (imgMatch) {
-      blocks.push({ type: "image", alt: imgMatch[1] || "Image", src: imgMatch[2].trim() });
+    // Image (standard markdown, malformed bracketless !Alt (url), HTML <img>, or [[image:N|Caption]])
+    const parsedImg = parseImageLine(trimmed);
+    if (parsedImg) {
+      blocks.push({
+        type: "image",
+        alt: parsedImg.alt,
+        src: parsedImg.src,
+        caption: parsedImg.caption,
+        assetRef: parsedImg.assetRef,
+        assetIndex: parsedImg.assetIndex,
+      });
       i++;
       continue;
     }

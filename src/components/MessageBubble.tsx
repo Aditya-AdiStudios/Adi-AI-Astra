@@ -17,7 +17,7 @@ import { auth, db } from "../services/firebase";
 import { collection, addDoc, getDocs, query, orderBy, limit } from "firebase/firestore";
 import { APP_FULL_VERSION } from "../utils/versionCheck";
 import { RELEASE_METADATA } from "../shared/releaseInfo";
-import { useResolvedMediaUrl } from "../hooks/useResolvedMediaUrl";
+import { useResolvedMediaState, useResolvedMediaUrl } from "../hooks/useResolvedMediaUrl";
 
 const ResolvedAttachmentItem: React.FC<{
   att: string;
@@ -27,8 +27,14 @@ const ResolvedAttachmentItem: React.FC<{
   fileName: string;
   onImageClick: (rawUrl: string) => void;
 }> = ({ att, isImage, isVideo, isAudio, fileName, onImageClick }) => {
-  const resolved = useResolvedMediaUrl(att, { thumbnail: isImage });
-  const src = resolved || (att.startsWith("idb-") ? "" : att);
+  const { url: resolved, loading, error, retry } = useResolvedMediaState(att, { thumbnail: isImage });
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [att, resolved]);
+
+  const src = resolved || (att.startsWith("idb-") || att.startsWith("/api/files/") ? "" : att);
 
   if (isVideo) {
     return (
@@ -36,7 +42,17 @@ const ResolvedAttachmentItem: React.FC<{
         {src ? (
           <video src={src} controls className="w-full h-28 object-cover bg-black" />
         ) : (
-          <div className="w-full h-28 bg-black/60 animate-pulse" />
+          <div className={`w-full h-28 bg-black/60 flex items-center justify-center ${loading ? "animate-pulse" : ""}`}>
+            {error && (
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); retry(); }}
+                className="text-[10px] px-2 py-1 rounded bg-white/15 text-white cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+          </div>
         )}
         <span className="text-[10px] text-premium-text-dim px-2 pb-1 truncate">{fileName}</span>
       </div>
@@ -56,20 +72,45 @@ const ResolvedAttachmentItem: React.FC<{
   }
 
   if (isImage) {
+    const failed = imgFailed || error;
     return (
       <div
         className="w-24 h-24 rounded-lg border-2 border-premium-blue overflow-hidden relative cursor-pointer group/att bg-black/30"
-        onClick={() => onImageClick(att)}
+        onClick={() => {
+          if (failed) {
+            setImgFailed(false);
+            retry();
+          } else {
+            onImageClick(att);
+          }
+        }}
       >
-        {src ? (
+        {failed ? (
+          <div className="w-full h-full flex flex-col items-center justify-center gap-1 p-1 text-center text-gray-300 bg-slate-900/90">
+            <AlertCircle className="w-4 h-4 text-amber-400" />
+            <span className="text-[9px] leading-tight">Preview unavailable</span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setImgFailed(false);
+                retry();
+              }}
+              className="text-[9px] px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : src ? (
           <img
             src={src}
-            alt="Attachment"
+            alt={fileName || "Attachment"}
             className="w-full h-full object-cover transition-transform group-hover/att:scale-105"
             loading="lazy"
+            onError={() => setImgFailed(true)}
           />
         ) : (
-          <div className="w-full h-full bg-white/5 animate-pulse" />
+          <div className={`w-full h-full bg-white/5 ${loading ? "animate-pulse" : ""}`} />
         )}
         <div className="absolute bottom-0 w-full bg-premium-blue text-[8px] text-white text-center font-bold py-0.5 uppercase">
           IMAGE

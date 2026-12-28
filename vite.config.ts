@@ -361,6 +361,7 @@ export default defineConfig(({mode}) => {
             }
             if (pkg === 'pdfjs-dist') return 'vendor-pdf';
             if (pkg === 'exceljs') return 'vendor-excel';
+            if (pkg === 'heic2any') return 'vendor-heic';
             if (pkg === 'mammoth') return 'vendor-docx';
             if (pkg === 'jspdf' || pkg === 'html2pdf.js' || pkg === 'html2canvas' || pkg === 'docx') {
               return 'vendor-export';

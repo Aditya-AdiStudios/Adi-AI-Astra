@@ -24,6 +24,7 @@ import {
   sanitizeFileBaseName,
   triggerFileDownload,
   type BlockNode,
+  type DocumentImageAsset,
   type DocumentPageSize,
   type InlineNode,
   type ListNode,
@@ -39,6 +40,7 @@ export interface DocumentExportModalProps {
   markdownContent: string;
   initialTitle?: string;
   isDarkMode?: boolean;
+  imageAssets?: DocumentImageAsset[];
 }
 
 function formatBytes(bytes: number): string {
@@ -546,6 +548,7 @@ export const DocumentExportModal: React.FC<DocumentExportModalProps> = ({
   markdownContent,
   initialTitle,
   isDarkMode = true,
+  imageAssets,
 }) => {
   const [format, setFormat] = useState<ExportFormat>(initialFormat);
   const [pageSize, setPageSize] = useState<DocumentPageSize>("a4");
@@ -631,6 +634,8 @@ export const DocumentExportModal: React.FC<DocumentExportModalProps> = ({
           const result = await generateAdiPdf(markdownContent, {
             title: cleanTitle,
             pageSize,
+            images: imageAssets,
+            appendUnreferencedImages: Boolean(imageAssets && imageAssets.length > 0),
             onProgress: (pct, msg) => {
               if (!cancelled) {
                 setProgress(pct);
@@ -653,6 +658,8 @@ export const DocumentExportModal: React.FC<DocumentExportModalProps> = ({
           const result = await generateAdiDocx(markdownContent, {
             title: cleanTitle,
             pageSize,
+            images: imageAssets,
+            appendUnreferencedImages: Boolean(imageAssets && imageAssets.length > 0),
             onProgress: (pct, msg) => {
               if (!cancelled) {
                 setProgress(pct);
@@ -692,7 +699,7 @@ export const DocumentExportModal: React.FC<DocumentExportModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [isOpen, format, pageSize, title, markdownContent, cleanMarkdown, attemptKey]);
+  }, [isOpen, format, pageSize, title, markdownContent, cleanMarkdown, attemptKey, imageAssets]);
 
   const handleDownload = useCallback(() => {
     if (status !== "ready") return;

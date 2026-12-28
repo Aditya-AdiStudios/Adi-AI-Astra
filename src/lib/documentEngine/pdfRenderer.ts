@@ -16,12 +16,23 @@ import type {
 import { parseDocumentAst, sanitizeFileBaseName } from "./astParser";
 import { mathAstToUnicode, type MathNode } from "./mathParser";
 import type { DocumentPageSize } from "./docxRenderer";
+import {
+  inspectPdfBytes,
+  logImageEmbeddingDiagnostics,
+  resolveDocumentImageAsset,
+  type DocumentImageAsset,
+  type DocumentValidationReport,
+  type ImageEmbeddingDiagnostics,
+} from "./imageAssets";
 
 export interface PdfRenderOptions {
   title?: string;
   pageSize?: DocumentPageSize;
   orientation?: "portrait" | "landscape";
   onProgress?: (percent: number, stage: string) => void;
+  images?: DocumentImageAsset[];
+  strictImages?: boolean;
+  appendUnreferencedImages?: boolean;
 }
 
 export interface GeneratedPdfResult {
@@ -30,6 +41,8 @@ export interface GeneratedPdfResult {
   pageCount: number;
   filename: string;
   title: string;
+  imageDiagnostics?: ImageEmbeddingDiagnostics;
+  validation?: DocumentValidationReport;
 }
 
 interface PdfRgb {
@@ -739,10 +752,20 @@ export async function generateAdiPdf(
   rawMarkdown: string,
   options: PdfRenderOptions = {}
 ): Promise<GeneratedPdfResult> {
-  const { onProgress } = options;
+  const { onProgress, images = [], strictImages = false, appendUnreferencedImages = false } = options;
   onProgress?.(10, "Parsing document structure...");
 
   const ast = parseDocumentAst(rawMarkdown, options.title);
+  const usedAssetSet = new Set<DocumentImageAsset>();
+  const diagnostics: ImageEmbeddingDiagnostics = {
+    context: "pdf",
+    requested: 0,
+    embedded: 0,
+    failed: 0,
+    autoAppended: 0,
+    sources: [],
+    failures: [],
+  };
   onProgress?.(25, "Loading PDF rendering engine...");
 
   const { jsPDF } = await import("jspdf");
@@ -1278,28 +1301,53 @@ export async function generateAdiPdf(
       }
 
       case "image": {
-        const img = await loadPdfImage(block.src);
-        if (img) {
-          const maxW = availWidth;
-          const maxH = Math.min(usablePageHeight * 0.65, 130);
-          const scale = Math.min(1, maxW / img.wMm, maxH / img.hMm);
-          const drawW = img.wMm * scale;
-          const drawH = img.hMm * scale;
-          ensureSpace(drawH + 8);
-          const ix = indentX + (availWidth - drawW) / 2;
-          doc.addImage(img.dataUrl, img.format, ix, cursorY, drawW, drawH);
-          cursorY += drawH + 1.8;
-          if (block.alt) {
-            renderInlineBlock(
-              [{ type: "text", value: block.alt }],
-              { ...bodyBaseStyle, fontPt: 8.5, italic: true, color: RGB.muted },
-              indentX,
-              availWidth,
-              1.3,
-              "center",
-              2.8
-            );
-          }
+        diagnostics.requested++;
+        const resolved = await resolveDocumentImageAsset(
+          block.assetRef || block.src,
+          block.alt,
+          images,
+          block.assetIndex
+        );
+        if (!resolved.data) {
+          diagnostics.failed++;
+          diagnostics.failures.push({
+            ref: block.assetRef || block.src,
+            alt: block.alt || "Image",
+            reason: resolved.error || "Unable to load image bytes.",
+          });
+          return;
+        }
+        if (resolved.resolvedAsset) {
+          usedAssetSet.add(resolved.resolvedAsset);
+        }
+        const img = resolved.data;
+        const maxW = availWidth - 2;
+        const maxH = Math.min(usablePageHeight * 0.65, 130);
+        const naturalWMm = img.widthPx * 0.264583;
+        const naturalHMm = img.heightPx * 0.264583;
+        const scale = Math.min(1, maxW / Math.max(1, naturalWMm), maxH / Math.max(1, naturalHMm));
+        const drawW = Math.max(18, naturalWMm * scale);
+        const drawH = Math.max(14, naturalHMm * scale);
+        const captionText = block.caption || block.alt;
+        ensureSpace(drawH + (captionText ? 12 : 6));
+        const ix = indentX + (availWidth - drawW) / 2;
+        doc.setDrawColor(RGB.borderLight.r, RGB.borderLight.g, RGB.borderLight.b);
+        doc.setLineWidth(0.25);
+        doc.rect(ix - 0.8, cursorY - 0.8, drawW + 1.6, drawH + 1.6, "S");
+        doc.addImage(img.dataUrl, img.format, ix, cursorY, drawW, drawH);
+        diagnostics.embedded++;
+        diagnostics.sources.push(img.sourceLabel);
+        cursorY += drawH + 2.4;
+        if (captionText) {
+          renderInlineBlock(
+            [{ type: "text", value: captionText }],
+            { ...bodyBaseStyle, fontPt: 8.5, italic: true, color: RGB.muted },
+            indentX,
+            availWidth,
+            1.3,
+            "center",
+            3.0
+          );
         }
         return;
       }
@@ -1317,7 +1365,36 @@ export async function generateAdiPdf(
     }
   }
 
-  // Draw clean subtle footer with "Page 1", "Page 2", etc. strictly inside the reserved footer zone
+  // Auto-append uploaded images that were not explicitly referenced in the markdown body
+  if (appendUnreferencedImages && images.length > 0) {
+    const unused = images.filter((asset) => !usedAssetSet.has(asset));
+    for (let ui = 0; ui < unused.length; ui++) {
+      const asset = unused[ui];
+      const idx = images.indexOf(asset) + 1;
+      diagnostics.autoAppended++;
+      await renderBlock({
+        type: "image",
+        src: asset.url,
+        assetRef: asset.url,
+        assetIndex: idx,
+        alt: asset.label || asset.fileName || `Image ${idx}`,
+        caption: asset.caption || asset.fileName || `Attached Image ${idx}`,
+      });
+    }
+  }
+
+  if (diagnostics.requested > 0 || diagnostics.failures.length > 0) {
+    logImageEmbeddingDiagnostics(diagnostics);
+  }
+
+  if (strictImages && diagnostics.failed > 0) {
+    const reasons = diagnostics.failures.map((f) => `${f.alt}: ${f.reason}`).join("; ");
+    throw new Error(
+      `Failed to embed ${diagnostics.failed} of ${diagnostics.requested} requested image(s): ${reasons}`
+    );
+  }
+
+  // Draw clean subtle footer with "Page 1 of N" strictly inside the reserved footer zone
   const totalPages = doc.getNumberOfPages();
   for (let p = 1; p <= totalPages; p++) {
     doc.setPage(p);
@@ -1329,18 +1406,34 @@ export async function generateAdiPdf(
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8.2);
     doc.setTextColor(RGB.muted.r, RGB.muted.g, RGB.muted.b);
-    doc.text(`Page ${p}`, pageWidth / 2, pageHeight - 9.2, { align: "center" });
+    doc.text(`Page ${p} of ${totalPages}`, pageWidth / 2, pageHeight - 9.2, { align: "center" });
   }
 
   onProgress?.(88, "Validating PDF file...");
   const arrayBuf = doc.output("arraybuffer");
   const bytes = new Uint8Array(arrayBuf);
 
-  // Verify real %PDF- signature
-  const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]);
-  if (bytes.byteLength < 500 || magic !== "%PDF-") {
-    throw new Error("Generated PDF failed integrity validation.");
+  const pdfCheck = inspectPdfBytes(bytes);
+  const validationErrors: string[] = [];
+  if (!pdfCheck.validPdf) {
+    validationErrors.push("Generated PDF failed %PDF- signature validation.");
   }
+  if (diagnostics.embedded > 0 && pdfCheck.imageObjectCount < diagnostics.embedded) {
+    validationErrors.push(
+      `Expected at least ${diagnostics.embedded} embedded PDF image XObject(s), found ${pdfCheck.imageObjectCount}.`
+    );
+  }
+
+  if (validationErrors.length > 0 && (strictImages || !pdfCheck.validPdf)) {
+    throw new Error(validationErrors.join(" "));
+  }
+
+  const validation: DocumentValidationReport = {
+    valid: validationErrors.length === 0,
+    hasMagicHeader: pdfCheck.validPdf,
+    imageCount: pdfCheck.imageObjectCount,
+    errors: validationErrors,
+  };
 
   const blob = new Blob([bytes], { type: "application/pdf" });
   const filename = `${sanitizeFileBaseName(docTitle)}.pdf`;
@@ -1352,5 +1445,7 @@ export async function generateAdiPdf(
     pageCount: totalPages,
     filename,
     title: docTitle,
+    imageDiagnostics: diagnostics,
+    validation,
   };
 }
