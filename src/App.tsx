@@ -2166,6 +2166,25 @@ export default function App() {
         if (mode === "agent") {
           const amaiStart = Date.now();
           const idempotencyKey = `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+          const resolvedAmaiAttachments = await Promise.all(
+            (attachments || []).map(async (a, idx) => {
+              let resolvedDataUrl = a;
+              if (a && !a.startsWith("data:") && !a.startsWith("http")) {
+                try {
+                  const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
+                  const b64 = await getMediaBase64ForGemini(a);
+                  if (b64?.data) {
+                    resolvedDataUrl = `data:${b64.mimeType};base64,${b64.data}`;
+                  }
+                } catch {}
+              }
+              return {
+                name: mediaItems?.[idx]?.fileName || `attachment-${idx + 1}`,
+                type: mediaItems?.[idx]?.mimeType || "application/octet-stream",
+                dataUrl: resolvedDataUrl,
+              };
+            })
+          );
           const amaiBody = {
             prompt: content,
             mode: "agent",
@@ -2174,11 +2193,7 @@ export default function App() {
             memoriesEnabled: localStorage.getItem("adi_reference_memories") !== "false" && !isUnpersonalized,
             isTemporaryChat: isSessionTemp,
             isUnpersonalized,
-            attachments: (attachments || []).map((a, idx) => ({
-              name: mediaItems?.[idx]?.fileName || `attachment-${idx + 1}`,
-              type: mediaItems?.[idx]?.mimeType || "application/octet-stream",
-              dataUrl: a,
-            })),
+            attachments: resolvedAmaiAttachments,
             history: history.slice(-8).map((m) => ({ role: m.role, content: m.content })),
           };
 
@@ -3038,6 +3053,25 @@ export default function App() {
         assistantMsg.amaiIdempotencyKey || `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
       try {
+        const resolvedResumeAttachments = await Promise.all(
+          (precedingUserMsg?.attachments || []).map(async (a, idx) => {
+            let resolvedDataUrl = a;
+            if (a && !a.startsWith("data:") && !a.startsWith("http")) {
+              try {
+                const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
+                const b64 = await getMediaBase64ForGemini(a);
+                if (b64?.data) {
+                  resolvedDataUrl = `data:${b64.mimeType};base64,${b64.data}`;
+                }
+              } catch {}
+            }
+            return {
+              name: precedingUserMsg?.mediaItems?.[idx]?.fileName || `attachment-${idx + 1}`,
+              type: precedingUserMsg?.mediaItems?.[idx]?.mimeType || "application/octet-stream",
+              dataUrl: resolvedDataUrl,
+            };
+          })
+        );
         const { finalAmaiPayload, streamedText } = await streamAmaiExecution({
           sessionId,
           aiMessageId: messageId,
@@ -3051,11 +3085,7 @@ export default function App() {
             memoriesEnabled: localStorage.getItem("adi_reference_memories") !== "false" && !isUnpersonalized,
             isTemporaryChat: isSessionTemp,
             isUnpersonalized,
-            attachments: (precedingUserMsg?.attachments || []).map((a, idx) => ({
-              name: precedingUserMsg?.mediaItems?.[idx]?.fileName || `attachment-${idx + 1}`,
-              type: precedingUserMsg?.mediaItems?.[idx]?.mimeType || "application/octet-stream",
-              dataUrl: a,
-            })),
+            attachments: resolvedResumeAttachments,
             history: priorHistory,
             confirmationTokens: confirmations.map((c) => c.confirmationToken).filter(Boolean),
             confirmedActions: confirmations.map((c) => c.toolId || c.toolName).filter(Boolean),
@@ -3922,7 +3952,7 @@ export default function App() {
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                const spec = getAdiAstraModelByPublicId("adi-astra-2.2-live");
+                                const spec = getAdiAstraModelByPublicId("adi-astra-3.2-live");
                                 if (spec) setInspectedModel(toPublicAdiAstraModel(spec));
                                 setIsModelDropdownOpen(false);
                               }}

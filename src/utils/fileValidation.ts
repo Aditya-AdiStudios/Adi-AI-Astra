@@ -58,15 +58,35 @@ const EXTENSION_TO_MIME: Record<string, { mime: string; category: FileCategory }
   aac: { mime: 'audio/aac', category: 'audio' },
   flac: { mime: 'audio/flac', category: 'audio' },
 
-  // Documents
+  // Documents & Spreadsheets & Presentations
   pdf: { mime: 'application/pdf', category: 'document' },
   doc: { mime: 'application/msword', category: 'document' },
   docx: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', category: 'document' },
+  odt: { mime: 'application/vnd.oasis.opendocument.text', category: 'document' },
+  xlsx: { mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', category: 'document' },
+  xls: { mime: 'application/vnd.ms-excel', category: 'document' },
+  ods: { mime: 'application/vnd.oasis.opendocument.spreadsheet', category: 'document' },
+  pptx: { mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', category: 'document' },
+  ppt: { mime: 'application/vnd.ms-powerpoint', category: 'document' },
+  odp: { mime: 'application/vnd.oasis.opendocument.presentation', category: 'document' },
+  epub: { mime: 'application/epub+zip', category: 'document' },
   txt: { mime: 'text/plain', category: 'document' },
   rtf: { mime: 'application/rtf', category: 'document' },
   csv: { mime: 'text/csv', category: 'document' },
+  tsv: { mime: 'text/tab-separated-values', category: 'document' },
   json: { mime: 'application/json', category: 'document' },
   md: { mime: 'text/markdown', category: 'document' },
+  markdown: { mime: 'text/markdown', category: 'document' },
+  xml: { mime: 'application/xml', category: 'document' },
+  yaml: { mime: 'application/x-yaml', category: 'document' },
+  yml: { mime: 'application/x-yaml', category: 'document' },
+  toml: { mime: 'text/plain', category: 'document' },
+  ini: { mime: 'text/plain', category: 'document' },
+  env: { mime: 'text/plain', category: 'document' },
+  log: { mime: 'text/plain', category: 'document' },
+  srt: { mime: 'application/x-subrip', category: 'document' },
+  vtt: { mime: 'text/vtt', category: 'document' },
+  tex: { mime: 'text/x-tex', category: 'document' },
 
   // Archives
   zip: { mime: 'application/zip', category: 'archive' },
@@ -75,19 +95,36 @@ const EXTENSION_TO_MIME: Record<string, { mime: string; category: FileCategory }
 
   // Source Code
   js: { mime: 'text/javascript', category: 'code' },
+  mjs: { mime: 'text/javascript', category: 'code' },
+  cjs: { mime: 'text/javascript', category: 'code' },
   jsx: { mime: 'text/javascript', category: 'code' },
   ts: { mime: 'text/typescript', category: 'code' },
   tsx: { mime: 'text/typescript', category: 'code' },
   html: { mime: 'text/html', category: 'code' },
+  htm: { mime: 'text/html', category: 'code' },
   css: { mime: 'text/css', category: 'code' },
+  scss: { mime: 'text/x-scss', category: 'code' },
+  less: { mime: 'text/x-less', category: 'code' },
+  vue: { mime: 'text/plain', category: 'code' },
+  svelte: { mime: 'text/plain', category: 'code' },
   py: { mime: 'text/x-python', category: 'code' },
+  pyw: { mime: 'text/x-python', category: 'code' },
   java: { mime: 'text/x-java-source', category: 'code' },
   c: { mime: 'text/x-c', category: 'code' },
+  h: { mime: 'text/x-c', category: 'code' },
   cpp: { mime: 'text/x-c++', category: 'code' },
+  hpp: { mime: 'text/x-c++', category: 'code' },
+  cs: { mime: 'text/x-csharp', category: 'code' },
+  php: { mime: 'text/x-php', category: 'code' },
+  rb: { mime: 'text/x-ruby', category: 'code' },
+  kt: { mime: 'text/x-kotlin', category: 'code' },
+  swift: { mime: 'text/x-swift', category: 'code' },
   rs: { mime: 'text/rust', category: 'code' },
   go: { mime: 'text/x-go', category: 'code' },
   sql: { mime: 'text/sql', category: 'code' },
+  graphql: { mime: 'application/graphql', category: 'code' },
   sh: { mime: 'text/x-sh', category: 'code' },
+  ps1: { mime: 'text/plain', category: 'code' },
 };
 
 /**
@@ -131,6 +168,15 @@ export function detectFileCategory(file: File | Blob, fileName?: string): { cate
   if (rawType.startsWith('audio/')) return { category: 'audio', normalizedMime: rawType };
   if (rawType.startsWith('text/')) return { category: 'document', normalizedMime: rawType };
   if (rawType.includes('pdf')) return { category: 'document', normalizedMime: 'application/pdf' };
+  if (rawType.includes('spreadsheetml') || rawType.includes('ms-excel') || rawType.includes('opendocument.spreadsheet')) {
+    return { category: 'document', normalizedMime: rawType };
+  }
+  if (rawType.includes('presentationml') || rawType.includes('ms-powerpoint') || rawType.includes('opendocument.presentation')) {
+    return { category: 'document', normalizedMime: rawType };
+  }
+  if (rawType.includes('wordprocessingml') || rawType.includes('msword') || rawType.includes('opendocument.text')) {
+    return { category: 'document', normalizedMime: rawType };
+  }
   if (rawType.includes('zip') || rawType.includes('compressed')) return { category: 'archive', normalizedMime: 'application/zip' };
 
   return { category: 'unknown', normalizedMime: rawType || 'application/octet-stream' };

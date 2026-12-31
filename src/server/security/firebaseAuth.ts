@@ -5,6 +5,7 @@ import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 
 import { verifyLocalSessionToken } from "../apiKeyService.js";
+import { recordUserActivity } from "../notifications/notificationStore.js";
 
 export interface VerifiedFirebaseUser {
   uid: string;
@@ -68,12 +69,18 @@ export async function verifyFirebaseIdTokenFromRequest(
   try {
     if (authAdmin && typeof authAdmin.verifyIdToken === "function") {
       const decoded = await authAdmin.verifyIdToken(token);
-      if (decoded?.uid) return decoded as VerifiedFirebaseUser;
+      if (decoded?.uid) {
+        recordUserActivity(decoded.uid);
+        return decoded as VerifiedFirebaseUser;
+      }
       return null;
     }
     ensureAdminAppInitialized();
     const decoded = await getAuth().verifyIdToken(token);
-    if (decoded?.uid) return decoded as VerifiedFirebaseUser;
+    if (decoded?.uid) {
+      recordUserActivity(decoded.uid);
+      return decoded as VerifiedFirebaseUser;
+    }
     return null;
   } catch {
     return null;
@@ -90,6 +97,7 @@ export async function resolveCallerIdentity(
     if (token.startsWith("adi_sess_")) {
       const sess = verifyLocalSessionToken(token);
       if (sess?.uid) {
+        recordUserActivity(sess.uid);
         return {
           userId: sess.uid,
           isAuthenticated: true,

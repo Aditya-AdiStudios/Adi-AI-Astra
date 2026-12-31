@@ -169,6 +169,7 @@ import {
   Layers,
   Search,
   AlertCircle,
+  Archive,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Message, ChatSession, WebSource, FileArtifact, AgentEvent, MediaMetadata } from "../types";
@@ -179,6 +180,7 @@ import { ArtifactCard } from "./ArtifactCard";
 import { CanvasAppCard } from "./CanvasAppCard";
 import { CanvasFullScreenModal } from "./CanvasFullScreenModal";
 import { fileEventEmitter, createTextFile } from "../services/fileEngine";
+import { downloadArtifactsAsZip } from "../services/artifactService";
 import { AstraMorphingIntelligence, type AstraMorphingIntelligenceState } from "./AstraMorphingIntelligence";
 import { ToolExecutionTimeline } from "./ToolExecutionTimeline";
 import { type WritingDocumentKind } from "../utils/writingIntent";
@@ -1726,9 +1728,15 @@ const MessageBubble = ({
     return () => clearTimeout(timer);
   }, [message.switchNotice, isGenerating, isAnalyzing]);
 
-  const combinedArtifacts = React.useMemo(() => {
-    return message.artifacts || [];
+  const [localArtifacts, setLocalArtifacts] = useState<FileArtifact[]>(message.artifacts || []);
+  const [isBundlingZip, setIsBundlingZip] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLocalArtifacts(message.artifacts || []);
   }, [message.artifacts]);
+
+  const combinedArtifacts = localArtifacts;
 
   const [activeCanvasModal, setActiveCanvasModal] = useState<{ appName: string; code: string; language?: string } | null>(null);
 
@@ -3719,10 +3727,59 @@ const MessageBubble = ({
                   {/* Generated File Artifacts (Adi File Engine) */}
                   {combinedArtifacts && combinedArtifacts.length > 0 && (
                     <div className="flex flex-col gap-3 mt-3 w-full">
+                      {combinedArtifacts.length > 1 && (
+                        <div className="flex items-center justify-between gap-2 max-w-lg px-1">
+                          <span className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
+                            {combinedArtifacts.length} generated files
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isBundlingZip}
+                            onClick={async () => {
+                              setZipError(null);
+                              setIsBundlingZip(true);
+                              try {
+                                await downloadArtifactsAsZip(combinedArtifacts, 'adi-files.zip');
+                              } catch (err: any) {
+                                setZipError(err?.message || 'Unable to bundle files as ZIP.');
+                              } finally {
+                                setIsBundlingZip(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-100 transition-colors disabled:opacity-50"
+                          >
+                            {isBundlingZip ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Archive className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isBundlingZip ? 'Creating ZIP...' : 'Download All as ZIP'}</span>
+                          </button>
+                        </div>
+                      )}
+                      {zipError && (
+                        <p className="text-xs text-rose-600 dark:text-rose-400 px-1">{zipError}</p>
+                      )}
                       {combinedArtifacts.map((artifact) => (
                         <ArtifactCard
                           key={artifact.id || artifact.name}
                           artifact={artifact}
+                          onRetry={onRegenerate ? () => onRegenerate(message.id) : undefined}
+                          onUpdate={(next) =>
+                            setLocalArtifacts((prev) =>
+                              prev.map((a) =>
+                                a.id === next.id || a.name === next.name ? next : a
+                              )
+                            )
+                          }
+                          onDelete={(id) =>
+                            setLocalArtifacts((prev) => prev.filter((a) => a.id !== id))
+                          }
+                          onNewArtifact={(added) =>
+                            setLocalArtifacts((prev) =>
+                              prev.some((a) => a.id === added.id) ? prev : [...prev, added]
+                            )
+                          }
                         />
                       ))}
                     </div>

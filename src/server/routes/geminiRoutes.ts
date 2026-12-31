@@ -18,6 +18,7 @@ import {
   tryServerPuterFallback,
 } from "../core/aiClients.js";
 import { optionalApiKey } from "../core/expressFactory.js";
+import { resolveCallerIdentity } from "../security/firebaseAuth.js";
 import {
   buildTelemetrySummary,
   classifyUpstreamError,
@@ -138,7 +139,16 @@ export function createGeminiRoutes(): Router {
     }
   });
 
+  const touchActivityFromBearer = (req: any) => {
+    const authHeader = String(req?.headers?.authorization || "");
+    if (!authHeader.toLowerCase().startsWith("bearer ")) return;
+    const token = authHeader.slice(7).trim();
+    if (!token || token.startsWith("astra_") || token.startsWith("adi_live_")) return;
+    void resolveCallerIdentity(req).catch(() => {});
+  };
+
   router.post(["/api/generate", "/api/gemini/generate"], optionalApiKey, async (req, res) => {
+    touchActivityFromBearer(req);
     try {
       const {
         prompt,
@@ -577,6 +587,7 @@ export function createGeminiRoutes(): Router {
   });
 
   router.post(["/api/gemini/chat/stream", "/api/gemini/stream"], optionalApiKey, async (req, res) => {
+    touchActivityFromBearer(req);
     initSseResponse(res);
 
     const requestId = `stream_${crypto.randomBytes(6).toString("hex")}`;

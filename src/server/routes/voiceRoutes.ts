@@ -19,7 +19,7 @@ export function createVoiceRoutes(): Router {
       sttPublicModelId: "adi-astra-3.1-stt",
       astraLiveModels: [
         {
-          id: "adi-astra-2.2-live",
+          id: "adi-astra-3.2-live",
           name: "Adi Astra 3.2 Live",
         },
         {

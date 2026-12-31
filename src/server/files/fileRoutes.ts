@@ -195,7 +195,9 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
     try {
-      const result = await mergePdfFiles(caller.userId, Array.isArray(req.body?.fileIds) ? req.body.fileIds.map(String) : [], req.body?.outputFilename);
+      const ids = Array.isArray(req.body?.fileIds) ? req.body.fileIds.map(String) : [];
+      const result = await mergePdfFiles(caller.userId, ids, req.body?.outputFilename);
+      recordFileVersion(caller.userId, { fileId: result.file.id, parentFileId: ids[0], filename: result.file.filename, changeSummary: `Merged ${result.sourceCount} PDFs (${result.pageCount} pages)` });
       res.status(201).json({ success: true, file: attachDownloadMeta(result.file, caller.userId), pageCount: result.pageCount, sourceCount: result.sourceCount });
     } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF merge failed' }); }
   });
@@ -206,6 +208,9 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     try {
       if (!req.body?.fileId) return res.status(400).json({ error: 'fileId is required' });
       const result = await splitPdfFile(caller.userId, String(req.body.fileId), String(req.body.ranges || ''));
+      for (const f of result.files) {
+        recordFileVersion(caller.userId, { fileId: f.id, parentFileId: String(req.body.fileId), filename: f.filename, changeSummary: 'Split PDF page range' });
+      }
       res.status(201).json({ success: true, files: result.files.map((f) => attachDownloadMeta(f, caller.userId)), originalPageCount: result.originalPageCount });
     } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF split failed' }); }
   });
@@ -216,6 +221,7 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     try {
       if (!req.body?.fileId) return res.status(400).json({ error: 'fileId is required' });
       const result = await compressPdfFile(caller.userId, String(req.body.fileId));
+      recordFileVersion(caller.userId, { fileId: result.file.id, parentFileId: String(req.body.fileId), filename: result.file.filename, changeSummary: `Compressed PDF (${result.savedPct}% smaller)` });
       res.status(201).json({ success: true, file: attachDownloadMeta(result.file, caller.userId), originalBytes: result.originalBytes, compressedBytes: result.compressedBytes, savedBytes: result.savedBytes, savedPct: result.savedPct });
     } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF compression failed' }); }
   });
@@ -226,6 +232,7 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     try {
       if (!req.body?.fileId) return res.status(400).json({ error: 'fileId is required' });
       const result = await annotatePdfFile(caller.userId, String(req.body.fileId), req.body);
+      recordFileVersion(caller.userId, { fileId: result.file.id, parentFileId: String(req.body.fileId), filename: result.file.filename, changeSummary: result.summary || 'Annotated PDF' });
       res.status(201).json({ success: true, file: attachDownloadMeta(result.file, caller.userId), pageCount: result.pageCount, summary: result.summary });
     } catch (err: any) { res.status(400).json({ error: err?.message || 'PDF annotation failed' }); }
   });
@@ -278,9 +285,16 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     }
     try {
       const { record, stream } = getUserFileStream(ownerUserId, req.params.fileId);
-      const inline = req.query.inline === '1' || req.query.inline === 'true';
+      const mimeLower = String(record.mimeType || '').toLowerCase();
+      const isActiveScriptableType =
+        mimeLower.includes('html') ||
+        mimeLower.includes('svg') ||
+        mimeLower.includes('xml') ||
+        mimeLower.includes('javascript');
+      const inline = !isActiveScriptableType && (req.query.inline === '1' || req.query.inline === 'true');
       res.setHeader('Content-Type', record.mimeType);
       res.setHeader('Content-Disposition', buildContentDisposition(record.filename, inline ? 'inline' : 'attachment'));
+      res.setHeader('Content-Security-Policy', 'sandbox');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'private, no-store');
       stream.pipe(res);

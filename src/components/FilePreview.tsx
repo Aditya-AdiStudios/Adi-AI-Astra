@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { FileArtifact, ArtifactFile } from '../types/artifact';
-import { getArtifactBlobAsync } from '../services/artifactService';
+import { extractStructuredPreviewFromBlob, getArtifactBlobAsync } from '../services/artifactService';
 import { fetchStructuredFilePreview, StructuredFilePreview } from '../services/universalFileClient';
 import { DownloadButton } from './DownloadButton';
 
@@ -32,7 +32,7 @@ interface FilePreviewProps {
 const ALLOWED_DOCX_TAGS = new Set([
   'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'strong', 'b', 'em', 'i', 'u',
   's', 'code', 'pre', 'blockquote', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'br', 'hr',
-  'a', 'span', 'div',
+  'a', 'span', 'div', 'img',
 ]);
 
 function isSafeHref(url: string): boolean {
@@ -77,6 +77,21 @@ function domNodeToReact(node: Node, key: string): React.ReactNode {
 
   if (tag === 'br') return <br key={key} />;
   if (tag === 'hr') return <hr key={key} className="my-4 border-neutral-200 dark:border-neutral-700" />;
+
+  if (tag === 'img') {
+    const src = el.getAttribute('src') || '';
+    if (!isSafeMediaSrc(src)) return null;
+    const alt = el.getAttribute('alt') || 'Embedded document image';
+    return (
+      <img
+        key={key}
+        src={src}
+        alt={alt}
+        referrerPolicy="no-referrer"
+        className="max-w-full rounded-lg my-3 border border-neutral-200 dark:border-neutral-700"
+      />
+    );
+  }
 
   if (tag === 'a') {
     const href = el.getAttribute('href') || '';
@@ -219,14 +234,24 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
         setObjectUrl(null);
       }
 
-      if (
-        artifact.serverFileId &&
-        ['xlsx', 'ods', 'docx', 'pptx', 'odp', 'zip', 'epub', 'odt'].includes(artifact.fileType)
-      ) {
+      if (['xlsx', 'ods', 'docx', 'pptx', 'odp', 'zip', 'epub', 'odt'].includes(artifact.fileType)) {
         setIsLoadingPreview(true);
         try {
-          const data = await fetchStructuredFilePreview(artifact.serverFileId);
-          if (!revoked) setStructured(data);
+          let loaded: StructuredFilePreview | null = null;
+          if (artifact.serverFileId) {
+            try {
+              loaded = await fetchStructuredFilePreview(artifact.serverFileId);
+            } catch {
+              loaded = null;
+            }
+          }
+          if (!loaded) {
+            const blob = await getArtifactBlobAsync(artifact);
+            if (blob) {
+              loaded = await extractStructuredPreviewFromBlob(blob, artifact);
+            }
+          }
+          if (!revoked) setStructured(loaded);
         } catch (err: any) {
           if (!revoked) setPreviewError(err?.message || 'Unable to load rich preview.');
         } finally {
@@ -495,6 +520,12 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
                       {structured.text}
                     </div>
                   )}
+                </article>
+              )}
+
+              {!isLoadingPreview && structured?.kind === 'text' && (
+                <article className="max-w-3xl mx-auto bg-white dark:bg-neutral-900 rounded-xl p-6 sm:p-8 border border-neutral-200 dark:border-neutral-800 shadow-xs text-[15px] leading-relaxed whitespace-pre-wrap text-neutral-800 dark:text-neutral-200">
+                  {structured.text || artifact.content || 'Empty document'}
                 </article>
               )}
 

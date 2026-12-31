@@ -67,6 +67,9 @@ import {
   isHtmlImageRequest,
   isDeveloperImageRequest
 } from "./promptIntent";
+import { detectFileIntent } from "../shared/fileIntentDetector";
+import { getFileMetadata } from "./fileEngine";
+export { detectFileIntent };
 import {
   buildAdiBaseInstruction,
   buildAdiSystemInstructionWithAudit,
@@ -134,34 +137,7 @@ function unwrapTargetUrl(rawUrl: string): string {
 
 export function hasDownloadOrFileIntent(text: string): boolean {
   if (!text) return false;
-  const lower = text.toLowerCase();
-  
-  // 1. Explicit 'lk!' trigger keyword
-  if (lower.includes('lk!')) {
-    return true;
-  }
-  
-  // 2. Explicit zip request
-  if (/\bzip\b|\.zip\b/.test(lower)) {
-    return true;
-  }
-  
-  // 3. Explicit request for downloadable file, link, code, or project
-  if (/\bdownload(able)?\b/.test(lower)) {
-    return true;
-  }
-  
-  // 4. Explicit export or save as file/pdf/csv
-  if (/\b(export|save)\s+(as|to)\s+(a\s+)?(file|zip|pdf|csv)\b/.test(lower)) {
-    return true;
-  }
-  
-  // 5. Explicit "create a pdf" or "create a csv"
-  if (/\bcreate\s+(a\s+)?(pdf|csv)\b/.test(lower)) {
-    return true;
-  }
-  
-  return false;
+  return detectFileIntent(text).shouldGenerateFile;
 }
 
 export function hasWebSearchIntent(text: string, hasAttachments: boolean = false): boolean {
@@ -991,44 +967,74 @@ function decodeBase64ToUtf8String(b64: string): string {
 
 async function convertAuteArtifactToFileArtifact(rawArt: {
   id?: string;
+  serverFileId?: string;
   name?: string;
   filename?: string;
+  title?: string;
   mimeType?: string;
   content?: string;
   contentBase64?: string;
   downloadUrl?: string;
+  signedDownloadUrl?: string;
+  expiresAt?: number;
+  pageCount?: number;
+  sheetCount?: number;
+  slideCount?: number;
+  version?: number;
+  parentFileId?: string;
 }): Promise<FileArtifact | null> {
   try {
     const { createSingleFileArtifact, registerArtifactBlob } = await import("./artifactService");
     const targetName = rawArt.filename || rawArt.name || "export.csv";
+    const meta = getFileMetadata(targetName);
+    const resolvedFileType = meta.type || "file";
+    const resolvedServerFileId =
+      rawArt.serverFileId || (rawArt.downloadUrl?.includes("/api/files/") ? rawArt.id : undefined);
+    const resolvedSignedUrl =
+      rawArt.signedDownloadUrl ||
+      (rawArt.downloadUrl && rawArt.downloadUrl.includes("token=") ? rawArt.downloadUrl : undefined);
+
     if (rawArt.contentBase64) {
       const bin = atob(rawArt.contentBase64);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const mimeType = rawArt.mimeType || "application/octet-stream";
+      const mimeType = rawArt.mimeType || meta.mime || "application/octet-stream";
       const blob = new Blob([bytes], { type: mimeType });
       const id = rawArt.id || `art-bin-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
       const blobUrl = registerArtifactBlob(id, blob);
-      const ext = targetName.split(".").pop()?.toLowerCase() || "file";
-      const fileType = (["zip","pdf","text","code","json","csv","html","markdown","xml","yaml","sql","svg","document","docx","xlsx","pptx","file"].includes(ext) ? ext : "file") as any;
       return {
         id,
+        serverFileId: resolvedServerFileId,
         name: targetName,
-        title: targetName,
+        title: rawArt.title || targetName,
         mimeType,
         size: bytes.length,
         formattedSize: bytes.length < 1024 ? `${bytes.length} B` : `${(bytes.length / 1024).toFixed(1)} KB`,
         downloadUrl: rawArt.downloadUrl || blobUrl,
+        signedDownloadUrl: resolvedSignedUrl,
+        expiresAt: rawArt.expiresAt,
+        pageCount: rawArt.pageCount,
+        sheetCount: rawArt.sheetCount,
+        slideCount: rawArt.slideCount,
+        version: rawArt.version,
+        parentFileId: rawArt.parentFileId,
         createdAt: Date.now(),
-        fileType,
+        fileType: resolvedFileType,
         content: `__base64__:${rawArt.contentBase64}`,
       };
     }
     const contentText = typeof rawArt.content === "string" ? rawArt.content : "";
     const art = await createSingleFileArtifact(targetName, contentText);
-    if (rawArt.downloadUrl && !art.downloadUrl) {
-      art.downloadUrl = rawArt.downloadUrl;
-    }
+    if (rawArt.title) art.title = rawArt.title;
+    if (rawArt.downloadUrl) art.downloadUrl = rawArt.downloadUrl;
+    if (resolvedSignedUrl) art.signedDownloadUrl = resolvedSignedUrl;
+    if (resolvedServerFileId) art.serverFileId = resolvedServerFileId;
+    if (rawArt.expiresAt !== undefined) art.expiresAt = rawArt.expiresAt;
+    if (rawArt.pageCount !== undefined) art.pageCount = rawArt.pageCount;
+    if (rawArt.sheetCount !== undefined) art.sheetCount = rawArt.sheetCount;
+    if (rawArt.slideCount !== undefined) art.slideCount = rawArt.slideCount;
+    if (rawArt.version !== undefined) art.version = rawArt.version;
+    if (rawArt.parentFileId !== undefined) art.parentFileId = rawArt.parentFileId;
     return art;
   } catch {
     return null;
@@ -1378,28 +1384,69 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   webp: "image/webp",
   gif: "image/gif",
   svg: "image/svg+xml",
+  bmp: "image/bmp",
+  heic: "image/heic",
+  heif: "image/heif",
   pdf: "application/pdf",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  doc: "application/msword",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  xls: "application/vnd.ms-excel",
+  ods: "application/vnd.oasis.opendocument.spreadsheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ppt: "application/vnd.ms-powerpoint",
+  odp: "application/vnd.oasis.opendocument.presentation",
+  odt: "application/vnd.oasis.opendocument.text",
+  epub: "application/epub+zip",
+  rtf: "application/rtf",
   txt: "text/plain",
   md: "text/markdown",
   csv: "text/csv",
+  tsv: "text/tab-separated-values",
   json: "application/json",
+  jsonl: "application/json",
   html: "text/html",
   htm: "text/html",
   css: "text/css",
+  scss: "text/css",
+  less: "text/css",
   js: "text/javascript",
   mjs: "text/javascript",
   ts: "text/plain",
   tsx: "text/plain",
   jsx: "text/plain",
   py: "text/plain",
+  pyw: "text/plain",
   java: "text/plain",
   c: "text/plain",
   cpp: "text/plain",
+  cs: "text/plain",
+  go: "text/plain",
+  rs: "text/plain",
+  rb: "text/plain",
+  kt: "text/plain",
+  kts: "text/plain",
+  swift: "text/plain",
+  php: "text/plain",
+  sh: "text/plain",
+  bash: "text/plain",
+  zsh: "text/plain",
+  ps1: "text/plain",
+  bat: "text/plain",
+  vue: "text/plain",
+  svelte: "text/plain",
+  graphql: "text/plain",
+  gql: "text/plain",
   xml: "text/xml",
   yaml: "text/plain",
   yml: "text/plain",
+  toml: "text/plain",
+  ini: "text/plain",
+  cfg: "text/plain",
+  conf: "text/plain",
   sql: "text/plain",
+  srt: "text/plain",
+  vtt: "text/vtt",
   mp3: "audio/mpeg",
   wav: "audio/wav",
   ogg: "audio/ogg",
@@ -1445,9 +1492,15 @@ function inferMimeFromUrlOrMeta(attUrl: string, detectedMime: string, mediaMeta?
 function isTextLikeAttachment(mime: string, fileName?: string): boolean {
   const m = mime.toLowerCase();
   const ext = fileName && fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() || "" : "";
-  if (m.startsWith("text/")) return true;
-  if (m === "application/json" || m === "application/javascript" || m === "application/xml" || m === "application/x-yaml") return true;
-  return ["txt", "md", "csv", "json", "js", "mjs", "ts", "tsx", "jsx", "py", "java", "c", "cpp", "h", "html", "htm", "css", "xml", "yaml", "yml", "sql", "log", "env"].includes(ext);
+  if (m.startsWith("text/") && ext !== "rtf") return true;
+  if (m === "application/json" || m === "application/javascript" || m === "application/xml" || m === "application/x-yaml" || m === "image/svg+xml") return true;
+  return [
+    "txt", "md", "csv", "tsv", "json", "jsonl", "js", "mjs", "ts", "tsx", "jsx", "py", "pyw",
+    "rb", "go", "rs", "kt", "kts", "swift", "cs", "php", "sh", "bash", "zsh", "ps1", "bat",
+    "java", "c", "cpp", "h", "html", "htm", "css", "scss", "less", "xml", "yaml", "yml",
+    "toml", "ini", "cfg", "conf", "sql", "log", "env", "srt", "vtt", "vue", "svelte",
+    "graphql", "gql", "svg",
+  ].includes(ext);
 }
 
 function isDocxAttachment(mime: string, fileName?: string): boolean {
@@ -1456,10 +1509,64 @@ function isDocxAttachment(mime: string, fileName?: string): boolean {
   return m.includes("wordprocessingml") || m === "application/msword" || lowerName.endsWith(".docx");
 }
 
+function isSpreadsheetAttachment(mime: string, fileName?: string): boolean {
+  const m = mime.toLowerCase();
+  const lowerName = (fileName || "").toLowerCase();
+  return (
+    m.includes("spreadsheetml") ||
+    m === "application/vnd.ms-excel" ||
+    m === "application/vnd.oasis.opendocument.spreadsheet" ||
+    /\.(xlsx|xls|ods)$/i.test(lowerName)
+  );
+}
+
+function isPresentationAttachment(mime: string, fileName?: string): boolean {
+  const m = mime.toLowerCase();
+  const lowerName = (fileName || "").toLowerCase();
+  return (
+    m.includes("presentationml") ||
+    m === "application/vnd.ms-powerpoint" ||
+    m === "application/vnd.oasis.opendocument.presentation" ||
+    /\.(pptx|ppt|odp)$/i.test(lowerName)
+  );
+}
+
+function isOdtOrEpubAttachment(mime: string, fileName?: string): boolean {
+  const m = mime.toLowerCase();
+  const lowerName = (fileName || "").toLowerCase();
+  return (
+    m === "application/vnd.oasis.opendocument.text" ||
+    m === "application/epub+zip" ||
+    /\.(odt|epub)$/i.test(lowerName)
+  );
+}
+
+function isRtfAttachment(mime: string, fileName?: string): boolean {
+  const m = mime.toLowerCase();
+  const lowerName = (fileName || "").toLowerCase();
+  return m === "application/rtf" || m === "text/rtf" || lowerName.endsWith(".rtf");
+}
+
 function isPdfAttachment(mime: string, fileName?: string): boolean {
   const m = mime.toLowerCase();
   const lowerName = (fileName || "").toLowerCase();
   return m === "application/pdf" || lowerName.endsWith(".pdf");
+}
+
+function stripXmlNodesForPrompt(xml: string): string {
+  return String(xml || "")
+    .replace(/<\/(w:p|a:p|p|text:p|text:h|tr|div|h[1-6]|li)>/gi, "\n")
+    .replace(/<\/(w:tc|td|th|table:table-cell)>/gi, "\t")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 async function extractTextFromDocxBase64(base64: string): Promise<string | null> {
@@ -1473,6 +1580,134 @@ async function extractTextFromDocxBase64(base64: string): Promise<string | null>
     console.warn("[Attachment] DOCX text extraction failed:", err);
     return null;
   }
+}
+
+async function extractTextFromSpreadsheetBase64(base64: string, fileName?: string): Promise<string | null> {
+  try {
+    const bytes = base64ToUint8Array(base64);
+    const lowerName = (fileName || "").toLowerCase();
+    if (lowerName.endsWith(".ods")) {
+      const JSZip = (await import("jszip")).default;
+      const zip = await JSZip.loadAsync(bytes);
+      const xml = (await zip.file("content.xml")?.async("string")) || "";
+      const tables = xml.match(/<table:table\b[\s\S]*?<\/table:table>/gi) || [];
+      if (tables.length === 0) return stripXmlNodesForPrompt(xml) || null;
+      return tables
+        .map((tbl, idx) => {
+          const sheetName = tbl.match(/table:name="([^"]+)"/i)?.[1] || `Sheet${idx + 1}`;
+          const rows = (tbl.match(/<table:table-row\b[\s\S]*?<\/table:table-row>/gi) || [])
+            .slice(0, 200)
+            .map((tr) =>
+              (tr.match(/<table:table-cell\b[\s\S]*?(?:\/>|<\/table:table-cell>)/gi) || [])
+                .map((tc) => stripXmlNodesForPrompt(tc))
+                .join("\t")
+            )
+            .join("\n");
+          return `[Sheet: ${sheetName}]\n${rows}`;
+        })
+        .join("\n\n")
+        .trim() || null;
+    }
+
+    const excelMod: any = await import("exceljs");
+    const ExcelJS = excelMod.default || excelMod;
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    const sections: string[] = [];
+    for (const ws of wb.worksheets || []) {
+      const lines: string[] = [];
+      let rowCount = 0;
+      ws.eachRow((row: any) => {
+        if (rowCount >= 200) return;
+        rowCount++;
+        const cells: string[] = [];
+        row.eachCell({ includeEmpty: true }, (cell: any, colNum: number) => {
+          if (cell.value && typeof cell.value === "object" && "formula" in cell.value) {
+            cells[colNum - 1] = String(cell.value.result ?? `=${cell.value.formula}`);
+          } else {
+            cells[colNum - 1] = String(cell.text ?? cell.value ?? "");
+          }
+        });
+        lines.push(cells.join("\t"));
+      });
+      sections.push(`[Sheet: ${ws.name}]\n${lines.join("\n")}`);
+    }
+    return sections.join("\n\n").trim() || null;
+  } catch (err) {
+    console.warn("[Attachment] Spreadsheet text extraction failed:", err);
+    return null;
+  }
+}
+
+async function extractTextFromPresentationBase64(base64: string, fileName?: string): Promise<string | null> {
+  try {
+    const bytes = base64ToUint8Array(base64);
+    const JSZip = (await import("jszip")).default;
+    const zip = await JSZip.loadAsync(bytes);
+    const lowerName = (fileName || "").toLowerCase();
+    if (lowerName.endsWith(".odp")) {
+      const xml = (await zip.file("content.xml")?.async("string")) || "";
+      const pages = xml.match(/<draw:page\b[\s\S]*?<\/draw:page>/gi) || [];
+      if (pages.length === 0) return stripXmlNodesForPrompt(xml) || null;
+      return pages
+        .map((pg, idx) => `[Slide ${idx + 1}]\n${stripXmlNodesForPrompt(pg)}`)
+        .join("\n\n")
+        .trim() || null;
+    }
+
+    const slideFiles = Object.keys(zip.files)
+      .filter((n) => /^ppt\/slides\/slide\d+\.xml$/i.test(n))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const parts: string[] = [];
+    for (let i = 0; i < slideFiles.length; i++) {
+      const xml = await zip.file(slideFiles[i])!.async("string");
+      const slideText = stripXmlNodesForPrompt(xml);
+      const noteName = `ppt/notesSlides/notesSlide${i + 1}.xml`;
+      const notes = zip.file(noteName) ? stripXmlNodesForPrompt(await zip.file(noteName)!.async("string")) : "";
+      parts.push(`[Slide ${i + 1}]\n${slideText}${notes ? `\nNotes: ${notes}` : ""}`);
+    }
+    return parts.join("\n\n").trim() || null;
+  } catch (err) {
+    console.warn("[Attachment] Presentation text extraction failed:", err);
+    return null;
+  }
+}
+
+async function extractTextFromOdtOrEpubBase64(base64: string, fileName?: string): Promise<string | null> {
+  try {
+    const bytes = base64ToUint8Array(base64);
+    const JSZip = (await import("jszip")).default;
+    const zip = await JSZip.loadAsync(bytes);
+    const lowerName = (fileName || "").toLowerCase();
+    if (lowerName.endsWith(".odt")) {
+      const xml = (await zip.file("content.xml")?.async("string")) || "";
+      return stripXmlNodesForPrompt(xml) || null;
+    }
+    const xhtmlKeys = Object.keys(zip.files).filter((k) => /\.(xhtml|html|htm)$/i.test(k));
+    const parts = await Promise.all(
+      xhtmlKeys.map(async (k) => stripXmlNodesForPrompt(await zip.file(k)!.async("string")))
+    );
+    return parts.filter(Boolean).join("\n\n").trim() || null;
+  } catch (err) {
+    console.warn("[Attachment] ODT/EPUB text extraction failed:", err);
+    return null;
+  }
+}
+
+function extractTextFromRtfBase64(base64: string): string | null {
+  const raw = decodeBase64ToUtf8(base64);
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/\{\\\*\\[^}]*\}/g, "")
+    .replace(/\\par[d]?/g, "\n")
+    .replace(/\\line/g, "\n")
+    .replace(/\\tab/g, "\t")
+    .replace(/\\'([0-9a-fA-F]{2})/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\[a-zA-Z]+-?\d* ?/g, "")
+    .replace(/[{}]/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return cleaned || null;
 }
 
 async function extractPdfContentFromBase64(base64: string): Promise<{
@@ -1887,19 +2122,21 @@ async function extractArtifactsFromResponseText(options: {
   const { fullText, lastUserPrompt, generatedArtifactsArr, sourceImages } = options;
   const userWantsDownload = hasDownloadOrFileIntent(lastUserPrompt);
 
-  // 1. Check if text has ```file-manifest ... ``` ONLY when user requested a downloadable file / ZIP / lk!
+  // 1. Check if text has ```file-manifest ... ``` when user requested a downloadable file / ZIP / lk!
   if (userWantsDownload) {
-    const manifestMatch = fullText.match(/```(?:file-manifest|json:manifest)\s*([\s\S]*?)```/i);
-    if (manifestMatch) {
-      try {
-        const parsed = JSON.parse(manifestMatch[1]);
-        const { processFileManifest } = await import('./artifactService');
-        const artifact = await processFileManifest(parsed, undefined, sourceImages);
-        if (!generatedArtifactsArr.some(a => a.name === artifact.name)) {
-          generatedArtifactsArr.push(artifact);
+    const manifestMatches = Array.from(fullText.matchAll(/```(?:file-manifest|json:manifest)\s*([\s\S]*?)```/gi));
+    if (manifestMatches.length > 0) {
+      const { processFileManifest } = await import('./artifactService');
+      for (const manifestMatch of manifestMatches) {
+        try {
+          const parsed = JSON.parse(manifestMatch[1]);
+          const artifact = await processFileManifest(parsed, undefined, sourceImages);
+          if (!generatedArtifactsArr.some(a => a.name === artifact.name)) {
+            generatedArtifactsArr.push(artifact);
+          }
+        } catch (e) {
+          console.warn("Could not parse file-manifest block:", e);
         }
-      } catch (e) {
-        console.warn("Could not parse file-manifest block:", e);
       }
     }
   }
@@ -2143,11 +2380,8 @@ export async function chatWithAdi(
                 convertedSvgSet.add(converted);
                 return converted;
               }
-              console.warn("Skipped unsupported SVG attachment.");
-              const meta = msg.mediaItems?.[attIdx];
-              const approxSize = data.includes(",") ? Math.floor((data.split(",")[1].length * 3) / 4) : undefined;
-              skippedSvgItems.push({ fileName: meta?.fileName || "attachment.svg", mimeType: mime, size: approxSize });
-              return null;
+              // Keep raw SVG data URL so it is decoded as text/XML attachment instead of silently dropped
+              return data;
             }
             return data;
           })
@@ -2401,24 +2635,50 @@ export async function chatWithAdi(
               outcomeSummary = extractedText
                 ? `Extracted ${extractedText.length.toLocaleString()} chars of text`
                 : "No extractable text found";
-            } else if (isTextLikeAttachment(normalizedMime, fileName)) {
+            } else if (isSpreadsheetAttachment(normalizedMime, fileName)) {
+              didClientExtract = true;
+              extractedText = (await extractTextFromSpreadsheetBase64(res.data, fileName)) || undefined;
+              outcomeSummary = extractedText
+                ? `Extracted spreadsheet (${extractedText.length.toLocaleString()} chars)`
+                : "No extractable spreadsheet data found";
+            } else if (isPresentationAttachment(normalizedMime, fileName)) {
+              didClientExtract = true;
+              extractedText = (await extractTextFromPresentationBase64(res.data, fileName)) || undefined;
+              outcomeSummary = extractedText
+                ? `Extracted slides (${extractedText.length.toLocaleString()} chars)`
+                : "No extractable slide text found";
+            } else if (isOdtOrEpubAttachment(normalizedMime, fileName)) {
+              didClientExtract = true;
+              extractedText = (await extractTextFromOdtOrEpubBase64(res.data, fileName)) || undefined;
+              outcomeSummary = extractedText
+                ? `Extracted ${extractedText.length.toLocaleString()} chars of text`
+                : "No extractable text found";
+            } else if (isRtfAttachment(normalizedMime, fileName)) {
+              didClientExtract = true;
+              extractedText = extractTextFromRtfBase64(res.data) || undefined;
+              outcomeSummary = extractedText
+                ? `Extracted ${extractedText.length.toLocaleString()} chars of text`
+                : "No extractable text found";
+            } else if (isTextLikeAttachment(normalizedMime, fileName) || normalizedMime.includes("svg")) {
               didClientExtract = true;
               extractedText = decodeBase64ToUtf8(res.data) || undefined;
               outcomeSummary = extractedText
                 ? `Extracted ${extractedText.length.toLocaleString()} chars of text`
                 : "No extractable text found";
-            } else if (isPdfAttachment(normalizedMime, fileName) && activeEngine === "puter") {
-              didClientExtract = true;
+            } else if (isPdfAttachment(normalizedMime, fileName)) {
               const pdfRes = await extractPdfContentFromBase64(res.data);
               extractedText = pdfRes.text;
               pdfPageImages = pdfRes.pageImages;
               pageCount = pdfRes.pageCount;
-              if (extractedText && pdfRes.extractedPages) {
-                outcomeSummary = `Extracted ${pdfRes.extractedPages} ${pdfRes.extractedPages === 1 ? "page" : "pages"} of text`;
-              } else if (pdfPageImages && pdfPageImages.length > 0) {
-                outcomeSummary = `Rendered ${pdfPageImages.length} scanned ${pdfPageImages.length === 1 ? "page" : "pages"} for vision`;
-              } else {
-                outcomeSummary = "No extractable text found";
+              if (activeEngine === "puter") {
+                didClientExtract = true;
+                if (extractedText && pdfRes.extractedPages) {
+                  outcomeSummary = `Extracted ${pdfRes.extractedPages} ${pdfRes.extractedPages === 1 ? "page" : "pages"} of text`;
+                } else if (pdfPageImages && pdfPageImages.length > 0) {
+                  outcomeSummary = `Rendered ${pdfPageImages.length} scanned ${pdfPageImages.length === 1 ? "page" : "pages"} for vision`;
+                } else {
+                  outcomeSummary = "No extractable text found";
+                }
               }
             }
 
@@ -2746,6 +3006,7 @@ export async function chatWithAdi(
     hasLastMsgAttachments ||
     userCreationMode === "deep-research" ||
     hasConnectedPlugins ||
+    detectFileIntent(lastUserMsg).shouldGenerateFile ||
     /\b(browse|website|url|https?:\/\/|sheet|csv|spreadsheet|google\s+drive|file|document|workspace|research|ocr|mcp|tool|automation|python|chart|graph|command|terminal|shell|bash|run\s+node|ls\b|cat\b|grep\b|git\b|stdout|execute)\b/i.test(lastUserMsg)
   );
 
@@ -4017,38 +4278,59 @@ export async function chatWithAdi(
     const isTargetUserMsg = msg === targetUserMessage;
     const msgParts: any[] = [{ text: msg.content || " " }];
 
+    const isGeminiInlineMime = (mime: string) =>
+      /^(?:image\/(?!svg)|audio\/|video\/|application\/pdf$)/i.test(mime);
+
     if (msg.attachments) {
       for (let i = 0; i < msg.attachments.length; i++) {
         const att = msg.attachments[i];
         const resolved = resolvedAttachmentsMap.get(att);
         if (resolved) {
           const label = resolved.fileName || `Attachment ${i + 1}`;
-          if (resolved.extractedText) {
+          let safeMime = resolved.mimeType;
+          if (safeMime === "image/jpg") safeMime = "image/jpeg";
+          if (isPdfAttachment(safeMime, resolved.fileName) && resolved.data.length < 20_000_000) {
+            msgParts.push({
+              inlineData: {
+                mimeType: "application/pdf",
+                data: resolved.data,
+              },
+            });
+            if (!resolved.extractedText && resolved.pdfPageImages && resolved.pdfPageImages.length > 0) {
+              for (const pg of resolved.pdfPageImages) {
+                msgParts.push({
+                  inlineData: {
+                    mimeType: pg.mimeType,
+                    data: pg.data,
+                  },
+                });
+              }
+            }
+          } else if (resolved.extractedText) {
             const clippedText = resolved.extractedText.length > 40000
               ? resolved.extractedText.slice(0, 40000) + "\n...[Document truncated]"
               : resolved.extractedText;
             msgParts.push({
               text: `\n\n[Attached File: ${label} (${resolved.mimeType})]\n\`\`\`\n${clippedText}\n\`\`\``
             });
-          } else if (!resolved.mimeType.includes("svg")) {
-            let safeMime = resolved.mimeType;
-            if (safeMime === "image/jpg") safeMime = "image/jpeg";
-            if (safeMime.includes("zip") || safeMime.includes("octet-stream")) {
-              safeMime = isPdfAttachment(safeMime, resolved.fileName) ? "application/pdf" : "text/plain";
-            }
+          } else if (isGeminiInlineMime(safeMime)) {
             msgParts.push({
               inlineData: {
                 mimeType: safeMime,
                 data: resolved.data,
               },
             });
+          } else {
+            msgParts.push({
+              text: `\n\n[Attached File: ${label} (${resolved.mimeType}) — binary file attached; no extractable plain text]`
+            });
           }
         } else if (att.startsWith("data:")) {
           const commaIdx = att.indexOf(",");
           if (commaIdx !== -1) {
-            let mimeType = att.slice(0, commaIdx).match(/data:([^;]+)/i)?.[1] || "image/jpeg";
+            let mimeType = (att.slice(0, commaIdx).match(/data:([^;]+)/i)?.[1] || "image/jpeg").toLowerCase();
             if (mimeType === "image/jpg") mimeType = "image/jpeg";
-            if (!mimeType.includes("svg")) {
+            if (isGeminiInlineMime(mimeType)) {
               msgParts.push({
                 inlineData: {
                   mimeType,
@@ -4298,25 +4580,64 @@ export async function chatWithAdi(
 
     const createFileArtifactFunction = {
       name: "createFileArtifact",
-      description: "Create a real downloadable file or ZIP archive for the user. CRITICAL RULE: ONLY call this tool if the user explicitly requested a downloadable link, a ZIP file, or used the 'lk!' trigger keyword in their prompt (e.g. 'create a zip code for Adi Foundation v0.5', 'give me downloadable link', 'Create lk! code for an ai', 'lk! Code for an ai'). DO NOT call this tool for normal code requests like 'Create code for a game' where code must simply be displayed in normal markdown code blocks.",
+      description: "Create a real downloadable file or ZIP archive (PDF, DOCX, XLSX, ODS, PPTX, ODP, ODT, EPUB, RTF, CSV, SRT, VTT, JSON, YAML, TOML, HTML, XML, ZIP, or source code file). CRITICAL RULE: Call this tool when the user asks for a downloadable file, document/spreadsheet/presentation format (PDF/Word/Excel/PowerPoint/ODT/ODS/ODP/EPUB/RTF/CSV/SRT/VTT), a ZIP archive, or uses the 'lk!' trigger keyword. DO NOT call this tool for ordinary code prompts like 'Create Python code for sorting' where code belongs in inline markdown code blocks.",
       parameters: {
         type: Type.OBJECT,
         properties: {
           type: {
             type: Type.STRING,
-            description: "The type of artifact: 'zip' for project archives or multiple files, 'pdf' for PDF documents, or 'file' for single files (txt, md, json, csv, js, ts, py, html, etc.)."
+            description: "The type of artifact: 'zip' for project archives or multiple files, 'pdf' for PDF documents, or 'file' for all other single files (docx, xlsx, ods, pptx, odp, odt, epub, rtf, csv, srt, vtt, txt, md, json, yaml, toml, html, js, ts, py, etc.)."
+          },
+          format: {
+            type: Type.STRING,
+            description: "Explicit extension/format such as 'pdf', 'docx', 'xlsx', 'ods', 'pptx', 'odp', 'odt', 'epub', 'rtf', 'csv', 'srt', 'vtt', 'json', 'md', 'html', or 'zip'."
           },
           filename: {
             type: Type.STRING,
-            description: "The name of the file or zip (e.g. 'Adi-Foundation-v0.5.zip', 'documentation.pdf', 'index.html', 'data.csv', 'ai_model.py')."
+            description: "The name of the file or zip (e.g. 'Adi-Foundation-v0.5.zip', 'report.pdf', 'proposal.docx', 'budget.xlsx', 'deck.pptx', 'data.csv')."
           },
           title: {
             type: Type.STRING,
-            description: "Title of the project or document."
+            description: "Title of the project, document, workbook, or presentation."
+          },
+          subtitle: {
+            type: Type.STRING,
+            description: "Optional subtitle for cover page or title slide."
+          },
+          slideTheme: {
+            type: Type.STRING,
+            description: "Optional presentation theme: 'midnight', 'light', 'slate', or 'emerald'."
           },
           content: {
             type: Type.STRING,
-            description: "The text/markdown/code content for a single file or PDF document."
+            description: "Full text/markdown/CSV/HTML/code content for single files or documents."
+          },
+          sheets: {
+            type: Type.ARRAY,
+            description: "For XLSX/ODS spreadsheets: structured sheets with name, headers, 2D rows, and optional Excel formulas.",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                headers: { type: Type.ARRAY, items: { type: Type.STRING } },
+                rows: { type: Type.ARRAY, items: { type: Type.ARRAY, items: { type: Type.STRING } } },
+                summaryRow: { type: Type.BOOLEAN }
+              }
+            }
+          },
+          slides: {
+            type: Type.ARRAY,
+            description: "For PPTX/ODP presentations: structured slides with title, subtitle, bullets, and speaker notes.",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                subtitle: { type: Type.STRING },
+                bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
+                notes: { type: Type.STRING }
+              },
+              required: ["title"]
+            }
           },
           files: {
             type: Type.ARRAY,
@@ -5235,18 +5556,28 @@ export async function chatWithAdi(
             if (streamCallback) streamCallback(fullText, generatedImagesArr, generatedVideosArr, generatedAudiosArr, originalImageForEdit);
           } else if (call.name === "createFileArtifact") {
             const lastUserMsg = messages[messages.length - 1]?.content || "";
-            // Strictly check if user requested a download link, zip, or used lk!
-            if (!hasDownloadOrFileIntent(lastUserMsg)) {
-              console.log("createFileArtifact skipped: user did not request download link, zip, or lk!");
+            const args = call.args as {
+              type: 'zip' | 'pdf' | 'file';
+              format?: string;
+              filename: string;
+              title?: string;
+              subtitle?: string;
+              slideTheme?: string;
+              content?: string;
+              sheets?: Array<any>;
+              slides?: Array<any>;
+              files?: Array<{ path: string; content: string }>;
+            };
+            const allowFileArtifact =
+              hasDownloadOrFileIntent(lastUserMsg) ||
+              Boolean(
+                args.sheets?.length ||
+                args.slides?.length ||
+                /\.(pdf|docx|xlsx|xls|ods|pptx|ppt|odp|odt|rtf|epub|csv|zip|srt|vtt)$/i.test(args.filename || '')
+              );
+            if (!allowFileArtifact) {
+              console.log("createFileArtifact skipped: user did not request download link, universal document, zip, or lk!");
             } else {
-              const args = call.args as {
-                type: 'zip' | 'pdf' | 'file';
-                filename: string;
-                title?: string;
-                content?: string;
-                files?: Array<{ path: string; content: string }>;
-              };
-
               artifactCallsThisRound.push({ call, args });
 
               artifactPromises.push((async () => {
@@ -5256,9 +5587,14 @@ export async function chatWithAdi(
                   let lastFileEvId = `file_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
                   const artifact = await processFileManifest({
                     type: args.type,
+                    format: args.format,
                     filename: args.filename,
                     title: args.title,
+                    subtitle: args.subtitle,
+                    slideTheme: args.slideTheme,
                     content: args.content,
+                    sheets: args.sheets,
+                    slides: args.slides,
                     files: args.files
                   }, (fileEvent: AgentEvent) => {
                     lastFileEvId = activityManager.addEvent(

@@ -1,4 +1,5 @@
 import type { FileFormatSpec } from '../shared/fileFormatRegistry';
+import { resolveApiUrl } from '../config/api';
 import { resolveAuteAuthHeaders } from './auteClient';
 
 export interface StructuredSheetPreview {
@@ -58,7 +59,7 @@ export interface FileVersionRecord {
 
 async function authJsonFetch<T = any>(url: string, init: RequestInit = {}): Promise<T> {
   const headers = await resolveAuteAuthHeaders();
-  const resp = await fetch(url, {
+  const resp = await fetch(resolveApiUrl(url), {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -74,7 +75,7 @@ async function authJsonFetch<T = any>(url: string, init: RequestInit = {}): Prom
 }
 
 export async function fetchSupportedFileFormats(): Promise<FileFormatSpec[]> {
-  const resp = await fetch('/api/files/formats');
+  const resp = await fetch(resolveApiUrl('/api/files/formats'));
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data?.error || 'Failed to load supported file formats');
@@ -91,6 +92,19 @@ export async function fetchStructuredFilePreview(fileId: string): Promise<Struct
 
 export async function generateUniversalFile(payload: Record<string, any>) {
   return authJsonFetch<{ success: boolean; file?: any; job?: any }>('/api/files/generate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function uploadGeneratedArtifactToVault(payload: {
+  filename: string;
+  content?: string;
+  contentBase64?: string;
+  mimeType?: string;
+  folder?: string;
+}) {
+  return authJsonFetch<{ success: boolean; file: any }>('/api/files/upload', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -150,3 +164,77 @@ export async function bundleStoredFilesAsZip(archiveName: string, fileIds: strin
     body: JSON.stringify({ archiveName, fileIds }),
   });
 }
+
+export async function createProjectZipOnServer(payload: {
+  projectName: string;
+  files: Array<{ path: string; content: string }>;
+  description?: string;
+  includeReadme?: boolean;
+}) {
+  return authJsonFetch<{ success: boolean; file: any; fileCount: number; filePaths: string[]; validationIssues?: any[] }>(
+    '/api/files/project',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function mergeStoredPdfs(fileIds: string[], outputFilename?: string) {
+  return authJsonFetch<{ success: boolean; file: any; pageCount: number; sourceCount: number }>('/api/files/pdf/merge', {
+    method: 'POST',
+    body: JSON.stringify({ fileIds, outputFilename }),
+  });
+}
+
+export async function splitStoredPdf(fileId: string, ranges: string) {
+  return authJsonFetch<{ success: boolean; files: any[]; originalPageCount: number }>('/api/files/pdf/split', {
+    method: 'POST',
+    body: JSON.stringify({ fileId, ranges }),
+  });
+}
+
+export async function compressStoredPdf(fileId: string) {
+  return authJsonFetch<{ success: boolean; file: any; originalBytes: number; compressedBytes: number; savedBytes: number; savedPct: number }>(
+    '/api/files/pdf/compress',
+    {
+      method: 'POST',
+      body: JSON.stringify({ fileId }),
+    }
+  );
+}
+
+export async function annotateStoredPdf(
+  fileId: string,
+  options: {
+    addPageNumbers?: boolean;
+    headerText?: string;
+    footerText?: string;
+    watermarkText?: string;
+    introTitle?: string;
+    introContent?: string;
+  }
+) {
+  return authJsonFetch<{ success: boolean; file: any; pageCount: number; summary: string }>('/api/files/pdf/annotate', {
+    method: 'POST',
+    body: JSON.stringify({ fileId, ...options }),
+  });
+}
+
+export async function compareStoredFiles(fileIdA: string, fileIdB: string) {
+  return authJsonFetch<any>('/api/files/compare', {
+    method: 'POST',
+    body: JSON.stringify({ fileIdA, fileIdB }),
+  });
+}
+
+export async function summarizeStoredFile(fileId: string) {
+  return authJsonFetch<{ fileId: string; filename: string; format: string; size: number; lineCount: number; wordCount: number; excerpt: string }>(
+    `/api/files/${encodeURIComponent(fileId)}/summarize`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }
+  );
+}
+

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   BookOpen,
@@ -13,6 +14,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileVideo,
+  History,
   Loader2,
   MoreVertical,
   Presentation,
@@ -20,14 +22,22 @@ import {
   Share2,
   Subtitles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { getFormatSpec } from '../shared/fileFormatRegistry';
 import { FileArtifact } from '../types/artifact';
 import {
+  convertArtifactLocally,
+  processFileManifest,
+} from '../services/artifactService';
+import {
   convertStoredFile,
   deleteStoredFile,
+  editStoredFile,
+  fetchFileVersions,
   mintSignedFileDownloadUrl,
   renameStoredFile,
+  type FileVersionRecord,
 } from '../services/universalFileClient';
 import { DownloadButton } from './DownloadButton';
 import { FilePreview } from './FilePreview';
@@ -164,6 +174,14 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
   const [showConvertPicker, setShowConvertPicker] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [isEditOpen, setIsEditOpen] = useState(false);
+  const [editMode, setEditMode] = useState<'new_version' | 'replace'>('new_version');
+  const [editInstruction, setEditInstruction] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [isVersionsOpen, setIsVersionsOpen] = useState(false);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [versionsList, setVersionsList] = useState<FileVersionRecord[]>([]);
+  const [versionsError, setVersionsError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -285,33 +303,35 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
   };
 
   const handleConvert = async (targetFormat: string) => {
-    if (!artifact.serverFileId) {
-      setActionError('Format conversion requires a saved server file.');
-      return;
-    }
     setActionError(null);
     setMenuOpen(false);
     setShowConvertPicker(false);
     try {
       setBusyAction(`Converting to ${targetFormat.toUpperCase()}...`);
-      const res = await convertStoredFile(artifact.serverFileId, targetFormat);
-      const f = res.file;
-      if (f) {
-        const converted: FileArtifact = {
-          id: `art-conv-${f.id}`,
-          serverFileId: f.id,
-          name: f.filename,
-          title: f.filename,
-          mimeType: f.mimeType || 'application/octet-stream',
-          size: f.size || 0,
-          formattedSize: f.size ? `${(f.size / 1024).toFixed(f.size > 1024 * 1024 ? 0 : 1)} KB` : '0 KB',
-          downloadUrl: f.downloadUrl,
-          signedDownloadUrl: f.signedDownloadUrl,
-          expiresAt: f.expiresAt,
-          createdAt: Date.now(),
-          fileType: mapExtToArtifactType(f.ext || targetFormat),
-          parentFileId: artifact.serverFileId,
-        };
+      if (artifact.serverFileId) {
+        const res = await convertStoredFile(artifact.serverFileId, targetFormat);
+        const f = res.file;
+        if (f) {
+          const converted: FileArtifact = {
+            id: `art-conv-${f.id}`,
+            serverFileId: f.id,
+            name: f.filename,
+            title: f.filename,
+            mimeType: f.mimeType || 'application/octet-stream',
+            size: f.size || 0,
+            formattedSize: f.size ? `${(f.size / 1024).toFixed(f.size > 1024 * 1024 ? 0 : 1)} KB` : '0 KB',
+            downloadUrl: f.downloadUrl,
+            signedDownloadUrl: f.signedDownloadUrl,
+            expiresAt: f.expiresAt,
+            createdAt: Date.now(),
+            fileType: mapExtToArtifactType(f.ext || targetFormat),
+            parentFileId: artifact.serverFileId,
+          };
+          onNewArtifact?.(converted);
+          setArtifact(converted);
+        }
+      } else {
+        const converted = await convertArtifactLocally(artifact, targetFormat);
         onNewArtifact?.(converted);
         setArtifact(converted);
       }
@@ -319,6 +339,124 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
       setActionError(err?.message || `Failed to convert to ${targetFormat.toUpperCase()}.`);
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleOpenEdit = () => {
+    setMenuOpen(false);
+    setActionError(null);
+    setEditInstruction('');
+    const textContent =
+      artifact.content && !artifact.content.startsWith('__base64__:') ? artifact.content : '';
+    setEditContent(textContent);
+    setEditMode('new_version');
+    setIsEditOpen(true);
+  };
+
+  const handleEditSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editInstruction.trim() && !editContent.trim()) {
+      setActionError('Enter an edit instruction or updated content.');
+      return;
+    }
+    setActionError(null);
+    setIsEditOpen(false);
+    try {
+      setBusyAction('Updating file...');
+      if (artifact.serverFileId) {
+        const res = await editStoredFile(artifact.serverFileId, {
+          mode: editMode,
+          instruction: editInstruction.trim() || undefined,
+          newContent: editContent.trim() ? editContent : undefined,
+        });
+        const f = res.file;
+        if (f) {
+          const updated: FileArtifact = {
+            ...artifact,
+            id: editMode === 'new_version' ? `art-ver-${f.id}` : artifact.id,
+            serverFileId: f.id,
+            name: f.filename || artifact.name,
+            title: f.filename || artifact.title,
+            mimeType: f.mimeType || artifact.mimeType,
+            size: f.size ?? artifact.size,
+            formattedSize: f.size
+              ? f.size < 1024
+                ? `${f.size} B`
+                : `${(f.size / 1024).toFixed(1)} KB`
+              : artifact.formattedSize,
+            downloadUrl: f.downloadUrl || artifact.downloadUrl,
+            signedDownloadUrl: f.signedDownloadUrl || artifact.signedDownloadUrl,
+            expiresAt: f.expiresAt || artifact.expiresAt,
+            version: f.version || (artifact.version || 1) + 1,
+            parentFileId: f.parentFileId || artifact.serverFileId,
+            content: editContent.trim() ? editContent : artifact.content,
+          };
+          setArtifact(updated);
+          if (editMode === 'new_version' && onNewArtifact) {
+            onNewArtifact(updated);
+          } else {
+            onUpdate?.(updated);
+          }
+        }
+      } else {
+        const ext = artifact.name.split('.').pop()?.toLowerCase() || '';
+        const mergedContent = editContent.trim()
+          ? editContent
+          : `${artifact.content || ''}\n\n${editInstruction.trim()}`.trim();
+        const rebuilt = await processFileManifest({
+          type: artifact.fileType === 'pdf' ? 'pdf' : artifact.fileType === 'zip' ? 'zip' : 'file',
+          format: ext || undefined,
+          filename: artifact.name,
+          title: artifact.title || artifact.name,
+          content: mergedContent,
+          files: artifact.files,
+        });
+        const updated: FileArtifact = {
+          ...rebuilt,
+          id: editMode === 'new_version' ? rebuilt.id : artifact.id,
+          version: (artifact.version || 1) + 1,
+          parentFileId: artifact.id,
+        };
+        setArtifact(updated);
+        if (editMode === 'new_version' && onNewArtifact) {
+          onNewArtifact(updated);
+        } else {
+          onUpdate?.(updated);
+        }
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to edit file.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleOpenVersions = async () => {
+    setMenuOpen(false);
+    setVersionsError(null);
+    setIsVersionsOpen(true);
+    if (!artifact.serverFileId) {
+      setVersionsList([
+        {
+          id: artifact.id,
+          fileId: artifact.id,
+          parentFileId: artifact.parentFileId,
+          versionNumber: artifact.version || 1,
+          filename: artifact.name,
+          changeSummary: 'Current session version',
+          createdAt: artifact.createdAt || Date.now(),
+        },
+      ]);
+      return;
+    }
+    setVersionsLoading(true);
+    try {
+      const list = await fetchFileVersions(artifact.serverFileId);
+      setVersionsList(list);
+    } catch (err: any) {
+      setVersionsError(err?.message || 'Failed to load version history.');
+    } finally {
+      setVersionsLoading(false);
     }
   };
 
@@ -477,7 +615,7 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
               <MoreVertical className="w-4 h-4" />
             </button>
             {menuOpen && (
-              <div className="absolute right-0 mt-1 w-48 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 shadow-lg py-1 z-30">
+              <div className="absolute right-0 mt-1 w-52 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 shadow-lg py-1 z-30">
                 <button
                   type="button"
                   onClick={() => {
@@ -489,7 +627,17 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
                   <Edit3 className="w-3.5 h-3.5" />
                   <span>Rename</span>
                 </button>
-                {artifact.serverFileId && convertibleTargets.length > 0 && (
+                {artifact.fileType !== 'zip' && (
+                  <button
+                    type="button"
+                    onClick={handleOpenEdit}
+                    className="w-full px-3 py-2 text-left text-xs text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Edit content</span>
+                  </button>
+                )}
+                {convertibleTargets.length > 0 && (
                   <div className="relative">
                     <button
                       type="button"
@@ -517,6 +665,29 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
                       </div>
                     )}
                   </div>
+                )}
+                {(artifact.serverFileId || (artifact.version && artifact.version > 1)) && (
+                  <button
+                    type="button"
+                    onClick={handleOpenVersions}
+                    className="w-full px-3 py-2 text-left text-xs text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2"
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span>Version history</span>
+                  </button>
+                )}
+                {onRetry && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onRetry();
+                    }}
+                    className="w-full px-3 py-2 text-left text-xs text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 flex items-center gap-2"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Regenerate</span>
+                  </button>
                 )}
                 {(artifact.serverFileId || onDelete) && (
                   <button
@@ -584,6 +755,163 @@ export const ArtifactCard: React.FC<ArtifactCardProps> = ({
         isOpen={isPreviewOpen}
         onClose={() => setIsPreviewOpen(false)}
       />
+
+      {isEditOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[210] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+            onClick={() => setIsEditOpen(false)}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Edit ${artifact.name}`}
+          >
+            <form
+              onSubmit={handleEditSubmit}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-2xl overflow-hidden text-neutral-900 dark:text-neutral-100"
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-200 dark:border-neutral-800">
+                <h3 className="text-sm font-semibold truncate">Edit {artifact.name}</h3>
+                <button
+                  type="button"
+                  onClick={() => setIsEditOpen(false)}
+                  aria-label="Close edit dialog"
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-5 flex flex-col gap-4">
+                <div className="flex items-center gap-4 text-xs">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="editMode"
+                      checked={editMode === 'new_version'}
+                      onChange={() => setEditMode('new_version')}
+                    />
+                    <span>Save as new version</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="editMode"
+                      checked={editMode === 'replace'}
+                      onChange={() => setEditMode('replace')}
+                    />
+                    <span>Replace existing</span>
+                  </label>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                    Edit summary or append instruction
+                  </label>
+                  <input
+                    type="text"
+                    value={editInstruction}
+                    onChange={(e) => setEditInstruction(e.target.value)}
+                    placeholder="e.g. Add executive summary or append Q4 rows"
+                    className="w-full px-3 py-2 rounded-lg text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                    Document content
+                  </label>
+                  <textarea
+                    rows={8}
+                    value={editContent}
+                    onChange={(e) => setEditContent(e.target.value)}
+                    placeholder="Paste or edit full document text, Markdown, CSV, or code..."
+                    className="w-full px-3 py-2 rounded-lg text-xs font-mono bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                  />
+                </div>
+              </div>
+              <div className="px-5 py-3 border-t border-neutral-200 dark:border-neutral-800 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsEditOpen(false)}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 rounded-lg text-xs font-medium bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:opacity-90"
+                >
+                  Apply changes
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
+
+      {isVersionsOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[210] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+            onClick={() => setIsVersionsOpen(false)}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Version history for ${artifact.name}`}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 shadow-2xl overflow-hidden text-neutral-900 dark:text-neutral-100"
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-neutral-200 dark:border-neutral-800">
+                <div className="flex items-center gap-2 min-w-0">
+                  <History className="w-4 h-4 text-neutral-500 shrink-0" />
+                  <h3 className="text-sm font-semibold truncate">Version history</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsVersionsOpen(false)}
+                  aria-label="Close version history"
+                  className="w-8 h-8 rounded-lg flex items-center justify-center text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-4 max-h-[60vh] overflow-y-auto">
+                {versionsLoading ? (
+                  <div className="flex items-center justify-center gap-2 py-8 text-xs text-neutral-500">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Loading versions...</span>
+                  </div>
+                ) : versionsError ? (
+                  <p className="text-xs text-rose-600 dark:text-rose-400 py-4">{versionsError}</p>
+                ) : versionsList.length === 0 ? (
+                  <p className="text-xs text-neutral-500 py-4">No previous versions recorded yet.</p>
+                ) : (
+                  <ul className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {versionsList.map((ver) => (
+                      <li key={ver.id} className="py-2.5 flex flex-col gap-0.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold truncate">
+                            v{ver.versionNumber} · {ver.filename}
+                          </span>
+                          <span className="text-[11px] text-neutral-500 tabular-nums shrink-0">
+                            {new Date(ver.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                        <span className="text-neutral-600 dark:text-neutral-400">
+                          {ver.changeSummary}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 };

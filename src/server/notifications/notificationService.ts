@@ -11,7 +11,10 @@ import {
   decryptDeviceToken,
   findHistoryByEventId,
   getUserNotificationPreferences,
+  LIFECYCLE_KV_NAMESPACE,
   listDueScheduledNotifications,
+  listNotificationEnabledUserIds,
+  listTrackedLastActiveUsers,
   listUserNotificationDevices,
   markDeviceDeliveryFailure,
   upsertNotificationHistory,
@@ -19,6 +22,13 @@ import {
   type StoredNotificationHistory,
   type StoredScheduledNotification,
 } from "./notificationStore.js";
+import { kvGet, kvSet } from "../storage/persistentStore.js";
+import {
+  buildBroadcastEmail,
+  sanitizeHttpUrl,
+  sendEmail,
+  signUnsubscribeToken,
+} from "../email/emailService.js";
 
 export interface DispatchNotificationInput {
   userId: string;
@@ -539,3 +549,455 @@ export function startNotificationScheduler(): void {
     schedulerInterval.unref();
   }
 }
+
+// ============================================================================
+// LIFECYCLE SCHEDULER (Limits Reset Push + Re-engagement Email)
+// ============================================================================
+
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const REENGAGE_COOLDOWN_MS = 14 * ONE_DAY_MS;
+const LIFECYCLE_BOOT_DELAY_MS = 2 * 60 * 1000; // ~2 minutes after boot
+const LIFECYCLE_LAST_RUN_KEY = "last_run_date";
+
+let lifecycleBootTimer: NodeJS.Timeout | null = null;
+let lifecycleInterval: NodeJS.Timeout | null = null;
+let lifecycleSchedulerRunning = false;
+let lifecycleLastRunDate: string | null = null;
+let lifecycleTickInFlight = false;
+
+export interface LifecycleSchedulerStatus {
+  schedulerRunning: boolean;
+  lastRunDate: string | null;
+}
+
+export function getLifecycleSchedulerStatus(): LifecycleSchedulerStatus {
+  return {
+    schedulerRunning: lifecycleSchedulerRunning,
+    lastRunDate: lifecycleLastRunDate,
+  };
+}
+
+export function getIstDateParts(date: Date = new Date()): { dateKey: string; hour: number } {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || "";
+    const year = get("year");
+    const month = get("month");
+    const day = get("day");
+    const rawHour = parseInt(get("hour"), 10);
+    const hour = Number.isFinite(rawHour) ? rawHour % 24 : 0;
+    if (year && month && day) {
+      return { dateKey: `${year}-${month}-${day}`, hour };
+    }
+  } catch {}
+  return {
+    dateKey: date.toISOString().slice(0, 10),
+    hour: date.getUTCHours(),
+  };
+}
+
+function getLimitsResetHour(): number {
+  const raw = process.env.LIMITS_RESET_HOUR;
+  if (raw === undefined || String(raw).trim() === "") return 0;
+  const parsed = parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.min(23, Math.max(0, parsed));
+}
+
+function getReengageDays(): number {
+  const raw = process.env.REENGAGE_DAYS;
+  if (raw === undefined || String(raw).trim() === "") return 7;
+  const parsed = parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 7;
+  return parsed;
+}
+
+function getLifecycleAppUrl(): string {
+  const raw = String(process.env.APP_URL || "").trim();
+  const fallback = "https://adi-ai-astra.vercel.app";
+  return sanitizeHttpUrl(raw || fallback, fallback).replace(/\/+$/, "");
+}
+
+export interface LimitsResetJobResult {
+  ran: boolean;
+  dateKey: string;
+  reason?: string;
+  targeted: number;
+  sent: number;
+  delivered: number;
+  suppressed: number;
+  failed: number;
+}
+
+export async function runLimitsResetJob(options: {
+  force?: boolean;
+  dateKey?: string;
+  currentHour?: number;
+} = {}): Promise<LimitsResetJobResult> {
+  const ist = getIstDateParts(new Date());
+  const dateKey = options.dateKey || ist.dateKey;
+  const currentHour = typeof options.currentHour === "number" ? options.currentHour : ist.hour;
+  const resetHour = getLimitsResetHour();
+  const guardKey = `limits_reset:${dateKey}`;
+
+  if (!options.force && currentHour < resetHour) {
+    return {
+      ran: false,
+      dateKey,
+      reason: "before_reset_hour",
+      targeted: 0,
+      sent: 0,
+      delivered: 0,
+      suppressed: 0,
+      failed: 0,
+    };
+  }
+
+  if (!options.force) {
+    try {
+      const existing = await kvGet<{ startedAt?: number }>(LIFECYCLE_KV_NAMESPACE, guardKey);
+      if (existing) {
+        return {
+          ran: false,
+          dateKey,
+          reason: "already_ran_today",
+          targeted: 0,
+          sent: 0,
+          delivered: 0,
+          suppressed: 0,
+          failed: 0,
+        };
+      }
+    } catch {}
+  }
+
+  // Persist date-keyed guard before dispatching so crashes or restarts never double-send on the same day
+  await kvSet(LIFECYCLE_KV_NAMESPACE, guardKey, {
+    dateKey,
+    startedAt: Date.now(),
+    status: "running",
+  }).catch(() => {});
+
+  const userIds = await listNotificationEnabledUserIds();
+  let sent = 0;
+  let delivered = 0;
+  let suppressed = 0;
+  let failed = 0;
+
+  for (const userId of userIds) {
+    try {
+      const result = await dispatchNotificationToUser({
+        userId,
+        eventId: `limits_reset:${dateKey}`,
+        category: "usage",
+        eventType: "quota_updates",
+        title: "Your Adi AI limits have reset",
+        body: "You're ready to go — start a new chat.",
+        deepLink: "/",
+        respectQuietHours: true,
+        forcePush: false,
+      });
+      if (result.status === "delivered") {
+        delivered++;
+        sent++;
+      } else if (result.status === "sent") {
+        sent++;
+      } else if (result.status === "suppressed" || result.deduplicated) {
+        suppressed++;
+      } else {
+        failed++;
+      }
+    } catch {
+      failed++;
+    }
+  }
+
+  await kvSet(LIFECYCLE_KV_NAMESPACE, guardKey, {
+    dateKey,
+    completedAt: Date.now(),
+    status: "completed",
+    targeted: userIds.length,
+    sent,
+    delivered,
+    suppressed,
+    failed,
+  }).catch(() => {});
+
+  return {
+    ran: true,
+    dateKey,
+    targeted: userIds.length,
+    sent,
+    delivered,
+    suppressed,
+    failed,
+  };
+}
+
+export interface ReengagementJobResult {
+  ran: boolean;
+  dateKey: string;
+  reason?: string;
+  eligible: number;
+  sent: number;
+  skippedUnsubscribed: number;
+  skippedCooldown: number;
+  failed: number;
+  skipped: number;
+}
+
+export async function runReengagementJob(
+  deps: { authAdmin?: any; dbAdmin?: any } = {},
+  options: { force?: boolean; dateKey?: string; nowMs?: number } = {}
+): Promise<ReengagementJobResult> {
+  const nowMs = typeof options.nowMs === "number" ? options.nowMs : Date.now();
+  const ist = getIstDateParts(new Date(nowMs));
+  const dateKey = options.dateKey || ist.dateKey;
+  const guardKey = `reengage_run:${dateKey}`;
+
+  if (!options.force) {
+    try {
+      const existing = await kvGet<{ startedAt?: number }>(LIFECYCLE_KV_NAMESPACE, guardKey);
+      if (existing) {
+        return {
+          ran: false,
+          dateKey,
+          reason: "already_ran_today",
+          eligible: 0,
+          sent: 0,
+          skippedUnsubscribed: 0,
+          skippedCooldown: 0,
+          failed: 0,
+          skipped: 0,
+        };
+      }
+    } catch {}
+  }
+
+  if (!String(process.env.EMAIL_ADMIN_SECRET || "").trim()) {
+    console.warn("[lifecycle] EMAIL_ADMIN_SECRET is not configured; skipping re-engagement email job.");
+    return {
+      ran: false,
+      dateKey,
+      reason: "missing_email_admin_secret",
+      eligible: 0,
+      sent: 0,
+      skippedUnsubscribed: 0,
+      skippedCooldown: 0,
+      failed: 0,
+      skipped: 0,
+    };
+  }
+
+  await kvSet(LIFECYCLE_KV_NAMESPACE, guardKey, {
+    dateKey,
+    startedAt: nowMs,
+    status: "running",
+  }).catch(() => {});
+
+  const { collectAllKnownUsers, loadUnsubscribedUids } = await import("../routes/mailRoutes.js");
+  const { getAuthAdmin, getDbAdmin } = await import("../core/firebaseAdmin.js");
+  const authAdmin = deps.authAdmin || getAuthAdmin();
+  const dbAdmin = deps.dbAdmin || getDbAdmin();
+
+  const [knownUsers, unsubscribedUids, lastActiveMap] = await Promise.all([
+    collectAllKnownUsers(authAdmin, dbAdmin),
+    loadUnsubscribedUids(),
+    listTrackedLastActiveUsers(),
+  ]);
+
+  const reengageCutoffMs = nowMs - getReengageDays() * ONE_DAY_MS;
+  const appUrl = getLifecycleAppUrl();
+
+  let eligible = 0;
+  let sent = 0;
+  let skippedUnsubscribed = 0;
+  let skippedCooldown = 0;
+  let failed = 0;
+  let skipped = 0;
+
+  for (const user of knownUsers) {
+    const lastActiveAt = lastActiveMap.get(user.uid);
+    if (typeof lastActiveAt !== "number" || lastActiveAt >= reengageCutoffMs) {
+      continue;
+    }
+
+    if (unsubscribedUids.has(user.uid)) {
+      skippedUnsubscribed++;
+      continue;
+    }
+
+    const sentFlagKey = `reengage_sent:${user.uid}`;
+    try {
+      const prevSent = await kvGet<{ sentAt?: number }>(LIFECYCLE_KV_NAMESPACE, sentFlagKey);
+      if (typeof prevSent?.sentAt === "number" && nowMs - prevSent.sentAt < REENGAGE_COOLDOWN_MS) {
+        skippedCooldown++;
+        continue;
+      }
+    } catch {}
+
+    eligible++;
+    let unsubscribeUrl: string;
+    try {
+      const token = signUnsubscribeToken(user.uid);
+      unsubscribeUrl = `${appUrl}/api/email/unsubscribe?token=${encodeURIComponent(token)}`;
+    } catch {
+      skipped++;
+      continue;
+    }
+
+    const rendered = buildBroadcastEmail({
+      subject: "Continue creating with Adi AI",
+      heading: "Your studio is still here",
+      intro: "You haven't used Adi AI for a while. Pick up where you left off.",
+      bullets: [
+        "Create or edit images",
+        "Try the most advanced Astra models",
+        "Resume your last conversation",
+      ],
+      ctaLabel: "Open Adi AI",
+      ctaUrl: appUrl,
+      unsubscribeUrl,
+    });
+
+    const result = await sendEmail({ to: user.email, ...rendered });
+    if (result.ok) {
+      sent++;
+      await kvSet(LIFECYCLE_KV_NAMESPACE, sentFlagKey, {
+        sentAt: nowMs,
+        email: user.email,
+      }).catch(() => {});
+    } else if (result.skipped) {
+      skipped++;
+    } else {
+      failed++;
+    }
+
+    // Throttle to max ~10 emails/sec
+    if (eligible < knownUsers.length) {
+      await new Promise((r) => setTimeout(r, 110));
+    }
+  }
+
+  await kvSet(LIFECYCLE_KV_NAMESPACE, guardKey, {
+    dateKey,
+    completedAt: Date.now(),
+    status: "completed",
+    eligible,
+    sent,
+    skippedUnsubscribed,
+    skippedCooldown,
+    failed,
+    skipped,
+  }).catch(() => {});
+
+  return {
+    ran: true,
+    dateKey,
+    eligible,
+    sent,
+    skippedUnsubscribed,
+    skippedCooldown,
+    failed,
+    skipped,
+  };
+}
+
+export async function runLifecycleTick(deps: { authAdmin?: any; dbAdmin?: any } = {}): Promise<{
+  dateKey: string;
+  limitsReset: LimitsResetJobResult;
+  reengagement: ReengagementJobResult;
+}> {
+  const { dateKey } = getIstDateParts(new Date());
+  const limitsReset = await runLimitsResetJob({ dateKey }).catch((err: any) => {
+    console.warn("[lifecycle] limits-reset job failed:", err?.message || err);
+    return {
+      ran: false,
+      dateKey,
+      reason: "error",
+      targeted: 0,
+      sent: 0,
+      delivered: 0,
+      suppressed: 0,
+      failed: 0,
+    };
+  });
+  const reengagement = await runReengagementJob(deps, { dateKey }).catch((err: any) => {
+    console.warn("[lifecycle] re-engagement job failed:", err?.message || err);
+    return {
+      ran: false,
+      dateKey,
+      reason: "error",
+      eligible: 0,
+      sent: 0,
+      skippedUnsubscribed: 0,
+      skippedCooldown: 0,
+      failed: 0,
+      skipped: 0,
+    };
+  });
+
+  if (limitsReset.ran || reengagement.ran) {
+    lifecycleLastRunDate = dateKey;
+    await kvSet(LIFECYCLE_KV_NAMESPACE, LIFECYCLE_LAST_RUN_KEY, {
+      dateKey,
+      updatedAt: Date.now(),
+    }).catch(() => {});
+  } else if (!lifecycleLastRunDate) {
+    try {
+      const saved = await kvGet<{ dateKey?: string }>(LIFECYCLE_KV_NAMESPACE, LIFECYCLE_LAST_RUN_KEY);
+      if (typeof saved?.dateKey === "string" && saved.dateKey) {
+        lifecycleLastRunDate = saved.dateKey;
+      }
+    } catch {}
+  }
+
+  return { dateKey, limitsReset, reengagement };
+}
+
+/**
+ * Starts the daily lifecycle scheduler on long-running Node hosts (server.ts).
+ * Runs once ~2 minutes after boot, then every 24 hours.
+ */
+export function startLifecycleScheduler(deps: { authAdmin?: any; dbAdmin?: any } = {}): void {
+  if (lifecycleSchedulerRunning) return;
+  lifecycleSchedulerRunning = true;
+
+  void kvGet<{ dateKey?: string }>(LIFECYCLE_KV_NAMESPACE, LIFECYCLE_LAST_RUN_KEY)
+    .then((saved) => {
+      if (!lifecycleLastRunDate && typeof saved?.dateKey === "string" && saved.dateKey) {
+        lifecycleLastRunDate = saved.dateKey;
+      }
+    })
+    .catch(() => {});
+
+  const safeTick = () => {
+    if (lifecycleTickInFlight) return;
+    lifecycleTickInFlight = true;
+    void runLifecycleTick(deps)
+      .catch((err: any) => {
+        console.warn("[lifecycle] tick error:", err?.message || err);
+      })
+      .finally(() => {
+        lifecycleTickInFlight = false;
+      });
+  };
+
+  lifecycleBootTimer = setTimeout(safeTick, LIFECYCLE_BOOT_DELAY_MS);
+  if (typeof lifecycleBootTimer.unref === "function") {
+    lifecycleBootTimer.unref();
+  }
+
+  lifecycleInterval = setInterval(safeTick, ONE_DAY_MS);
+  if (typeof lifecycleInterval.unref === "function") {
+    lifecycleInterval.unref();
+  }
+}
+

@@ -440,7 +440,7 @@ function LiveCallComponent({
           isGenerating: !finalize,
           actualModelUsed: verifiedModelRef.current,
           responseMode: isDeepLive ? "Astra 3.5 Live Deep" : "Astra 3.2 Live",
-          responseModelPublicId: isDeepLive ? "adi-astra-3.5-live-deep" : "adi-astra-2.2-live",
+          responseModelPublicId: isDeepLive ? "adi-astra-3.5-live-deep" : "adi-astra-3.2-live",
           adiEngineUsed: adiEngineRef.current === "gemini" ? "gemini" : "adi_ai",
         },
         finalize
@@ -910,7 +910,7 @@ function LiveCallComponent({
     const adiLiveModelId =
       thinkingLevel === "extended"
         ? "adi-astra-3.5-live-deep"
-        : "adi-astra-2.2-live";
+        : "adi-astra-3.2-live";
     const wsUrl = resolveWsUrl(
       `/live?voice=${encodeURIComponent(
         voiceName
@@ -1069,7 +1069,7 @@ function LiveCallComponent({
                 isGenerating: true,
                 actualModelUsed: verifiedModelRef.current,
                 responseMode: isDeepLive ? "Astra 3.5 Live Deep" : "Astra 3.2 Live",
-                responseModelPublicId: isDeepLive ? "adi-astra-3.5-live-deep" : "adi-astra-2.2-live",
+                responseModelPublicId: isDeepLive ? "adi-astra-3.5-live-deep" : "adi-astra-3.2-live",
                 adiEngineUsed: adiEngineRef.current === "gemini" ? "gemini" : "adi_ai",
               },
               false

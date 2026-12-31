@@ -128,7 +128,10 @@ function loadUserIndex(userId: string): StoredFileRecord[] {
 }
 
 function saveUserIndex(userId: string, records: StoredFileRecord[]) {
-  fs.writeFileSync(getIndexPath(userId), JSON.stringify(records, null, 2), 'utf8');
+  const idxPath = getIndexPath(userId);
+  const tmpPath = `${idxPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(records, null, 2), 'utf8');
+  fs.renameSync(tmpPath, idxPath);
 }
 
 export function detectFileFormat(filename: string, mimeType = ''): SupportedFileFormat {
@@ -551,6 +554,88 @@ export async function readFilePaginated(
     };
   }
 
+  if (record.ext.toLowerCase() === '.rtf') {
+    const raw = fs.readFileSync(absPath, 'utf8');
+    const clean = raw
+      .replace(/\\par[d]?\b/gi, '\n')
+      .replace(/\\tab\b/gi, '\t')
+      .replace(/\\'([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\[a-z]+-?\d*\s?/gi, '')
+      .replace(/[{}]/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    const lines = clean.split('\n');
+    const slice = lines.slice((page - 1) * pageSize, page * pageSize);
+    return { record, text: slice.join('\n'), page, pageSize, totalItems: lines.length, totalPages: Math.max(1, Math.ceil(lines.length / pageSize)) };
+  }
+
+  if (record.ext.toLowerCase() === '.ods') {
+    const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
+    const xml = (await zip.file('content.xml')?.async('string')) || '';
+    const tables: Array<{ name: string; headers: string[]; rows: string[][] }> = [];
+    const lines: string[] = [];
+    const tableBlocks = xml.match(/<table:table\b[\s\S]*?<\/table:table>/gi) || [];
+    tableBlocks.forEach((tbl, tIdx) => {
+      const nameMatch = tbl.match(/table:name="([^"]+)"/i);
+      const sheetName = nameMatch ? nameMatch[1] : `Sheet${tIdx + 1}`;
+      const rowMatches = tbl.match(/<table:table-row\b[\s\S]*?<\/table:table-row>/gi) || [];
+      const sheetRows: string[][] = [];
+      for (const rowXml of rowMatches) {
+        const cellMatches = rowXml.match(/<table:table-cell\b[\s\S]*?(?:\/>|<\/table:table-cell>)/gi) || [];
+        const vals = cellMatches.map((c) => stripXmlTags(c).replace(/\s+/g, ' ').trim());
+        if (vals.some(Boolean)) {
+          sheetRows.push(vals);
+          lines.push(`[${sheetName}] ${vals.join(' | ')}`);
+        }
+      }
+      if (sheetRows.length > 0) {
+        tables.push({ name: sheetName, headers: sheetRows[0], rows: sheetRows.slice(1) });
+      }
+    });
+    const slice = lines.slice((page - 1) * pageSize, page * pageSize);
+    return { record, text: slice.join('\n'), tables, page, pageSize, totalItems: lines.length, totalPages: Math.max(1, Math.ceil(lines.length / pageSize)) };
+  }
+
+  if (record.ext.toLowerCase() === '.odp') {
+    const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
+    const xml = (await zip.file('content.xml')?.async('string')) || '';
+    const pageBlocks = xml.match(/<draw:page\b[\s\S]*?<\/draw:page>/gi) || [];
+    const slidesText = pageBlocks.map((pg, idx) => `--- Slide ${idx + 1} ---\n${stripXmlTags(pg)}`);
+    const startIdx = (page - 1) * pageSize;
+    return {
+      record,
+      text: slidesText.slice(startIdx, startIdx + pageSize).join('\n\n'),
+      page,
+      pageSize,
+      totalItems: pageBlocks.length,
+      totalPages: Math.max(1, Math.ceil(Math.max(1, pageBlocks.length) / pageSize)),
+    };
+  }
+
+  if (record.ext.toLowerCase() === '.odt') {
+    const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
+    const xml = (await zip.file('content.xml')?.async('string')) || '';
+    const clean = stripXmlTags(xml);
+    const lines = clean.split('\n');
+    const slice = lines.slice((page - 1) * pageSize, page * pageSize);
+    return { record, text: slice.join('\n'), page, pageSize, totalItems: lines.length, totalPages: Math.max(1, Math.ceil(lines.length / pageSize)) };
+  }
+
+  if (record.ext.toLowerCase() === '.epub') {
+    const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
+    const docNames = Object.keys(zip.files)
+      .filter((k) => /\.(xhtml|html|htm)$/i.test(k) && !zip.files[k].dir)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const sections: string[] = [];
+    for (const name of docNames) {
+      const html = await zip.file(name)!.async('string');
+      sections.push(stripXmlTags(html));
+    }
+    const lines = sections.join('\n\n').split('\n');
+    const slice = lines.slice((page - 1) * pageSize, page * pageSize);
+    return { record, text: slice.join('\n'), page, pageSize, totalItems: lines.length, totalPages: Math.max(1, Math.ceil(lines.length / pageSize)) };
+  }
+
   if (record.format === 'zip') {
     const buf = fs.readFileSync(absPath);
     const zip = await JSZip.loadAsync(buf);
@@ -802,7 +887,31 @@ export async function buildStructuredFilePreview(userId: string, fileId: string)
     const paged = await readFilePaginated(userId, fileId, { page: 1, pageSize: 10 });
     return { kind: 'pdf', record, pageCount: paged.totalItems, text: paged.text };
   }
-  if (['.zip', '.epub', '.odt', '.ods', '.odp'].includes(ext)) {
+  if (ext === '.ods') {
+    const paged = await readFilePaginated(userId, fileId, { page: 1, pageSize: 200 });
+    const sheets = (paged.tables || []).map((t: any) => ({
+      name: t.name || 'Sheet1',
+      headers: t.headers || [],
+      rows: [t.headers || [], ...(t.rows || [])].filter((r) => r.length > 0),
+      formulas: 0,
+    }));
+    return { kind: 'spreadsheet', record, sheetCount: sheets.length, sheets };
+  }
+  if (ext === '.odp') {
+    const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
+    const xml = (await zip.file('content.xml')?.async('string')) || '';
+    const pageBlocks = xml.match(/<draw:page\b[\s\S]*?<\/draw:page>/gi) || [];
+    const slides = pageBlocks.map((pg, idx) => {
+      const lines = stripXmlTags(pg).split('\n').map((l) => l.trim()).filter(Boolean);
+      return { index: idx + 1, title: lines[0] || `Slide ${idx + 1}`, body: lines.slice(1) };
+    });
+    return { kind: 'presentation', record, slideCount: slides.length, slides };
+  }
+  if (ext === '.odt' || ext === '.epub' || ext === '.rtf') {
+    const fullText = await extractFullDocumentText(userId, fileId, 120_000);
+    return { kind: 'docx', record, text: fullText, wordCount: fullText.split(/\s+/).filter(Boolean).length };
+  }
+  if (ext === '.zip') {
     const buf = fs.readFileSync(absPath);
     const safety = inspectZipSafety(await JSZip.loadAsync(buf), buf.length);
     return { kind: 'archive', record, entries: safety.entries, totalUncompressed: safety.totalUncompressed };

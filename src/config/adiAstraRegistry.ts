@@ -147,7 +147,8 @@ export const ADI_ASTRA_BRAND_POSITIONING =
 export const LEGACY_MODEL_ALIASES: Record<string, string> = {
   "adi-astra-2.5-live-extended": "adi-astra-3.5-live-deep",
   "adi-astra-live-deep": "adi-astra-3.5-live-deep",
-  "adi-astra-live": "adi-astra-2.2-live",
+  "adi-astra-live": "adi-astra-3.2-live",
+  "adi-astra-2.2-live": "adi-astra-3.2-live",
   "adi-astra-1.0-tts": "adi-astra-3.1-tts",
   "adi-astra-1.0-stt": "adi-astra-3.1-stt",
   "adi-astra-1.0-voice": "adi-astra-3.1-tts",
@@ -452,7 +453,7 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     defaultThinkingLevel: "HIGH",
   },
   {
-    publicId: "adi-astra-2.2-live",
+    publicId: "adi-astra-3.2-live",
     displayName: "Adi Astra 3.2 Live",
     family: "live",
     category: "specialized",
@@ -466,7 +467,7 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
       "Natural interruption & turn-taking",
       "Real-time web search & memory tools",
     ],
-    aliases: ["adi-astra-live"],
+    aliases: ["adi-astra-live", "adi-astra-2.2-live"],
     contextWindowTokens: 131_072,
     contextWindowLabel: "128K tokens",
     maxOutputTokens: null,
@@ -953,6 +954,6 @@ export function resolveAdiAstraLiveModel(thinkingLevel?: string | null): AdiAstr
     norm === "adi-astra-3.5-live-deep" ||
     norm === "adi-astra-2.5-live-extended" ||
     norm === "adi-astra-live-deep";
-  const targetId = isExtended ? "adi-astra-3.5-live-deep" : "adi-astra-2.2-live";
+  const targetId = isExtended ? "adi-astra-3.5-live-deep" : "adi-astra-3.2-live";
   return ADI_ASTRA_MODELS.find((m) => m.publicId === targetId) || ADI_ASTRA_MODELS[0];
 }

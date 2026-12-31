@@ -104,7 +104,7 @@ async function startServer() {
     { createPuterRoutes },
     { createCreativeRoutes },
     { createNotificationRoutes },
-    { startNotificationScheduler },
+    { startNotificationScheduler, startLifecycleScheduler },
     { createMailRoutes },
   ] = await Promise.all([
     import("./src/server/plugins/pluginRoutes.js"),
@@ -212,6 +212,7 @@ async function startServer() {
   app.use(createNotificationRoutes({ authAdmin: resolvedAuthAdmin }));
   app.use(createMailRoutes({ authAdmin: resolvedAuthAdmin, dbAdmin }));
   startNotificationScheduler();
+  startLifecycleScheduler({ authAdmin: resolvedAuthAdmin, dbAdmin });
 
   // =========================================================================
   // Codex 2.0 Autonomous Coding Agent & Multi-Framework Sandbox Routes
@@ -424,7 +425,7 @@ async function startServer() {
 
       const isExtendedThinking = currentModelId === "gemini-3.8-live-extended-thinking";
       const liveEngine = requestedEngine === "gemini" ? "gemini" : "adi_ai";
-      const astraLivePublicId = isExtendedThinking ? "adi-astra-3.5-live-deep" : "adi-astra-2.2-live";
+      const astraLivePublicId = isExtendedThinking ? "adi-astra-3.5-live-deep" : "adi-astra-3.2-live";
       const astraLiveDisplayName = isExtendedThinking
         ? "Adi Astra 3.5 Live Deep"
         : "Adi Astra 3.2 Live";

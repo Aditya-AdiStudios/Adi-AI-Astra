@@ -3,6 +3,10 @@ import { getPublicReleasePayload, type PublicReleasePayload } from "../../shared
 import { hasGeminiApiKey } from "../core/aiClients.js";
 import { getApiKeyHealthStatus, type ApiKeyHealthStatus } from "../apiKeyService.js";
 import {
+  getLifecycleSchedulerStatus,
+  type LifecycleSchedulerStatus,
+} from "../notifications/notificationService.js";
+import {
   ensureFirebaseAdminInitialized,
   getAuthAdmin,
   getDbAdmin,
@@ -63,6 +67,7 @@ export interface BackendHealthSummary {
     heapTotalMb: number;
   };
   apiKeys: ApiKeyHealthStatus;
+  lifecycle: LifecycleSchedulerStatus;
   checks: {
     supabase: SupabaseHealthReport;
     firebase: FirebaseHealthReport;
@@ -435,6 +440,7 @@ export async function runFullHealthCheck(): Promise<BackendHealthSummary> {
       heapTotalMb: Math.round(mem.heapTotal / 1048576),
     },
     apiKeys: getApiKeyHealthStatus(),
+    lifecycle: getLifecycleSchedulerStatus(),
     checks: {
       supabase,
       firebase,

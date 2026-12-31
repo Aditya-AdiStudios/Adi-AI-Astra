@@ -29,6 +29,12 @@ import { motion, AnimatePresence } from "motion/react";
 import { SyntaxHighlighter, vscDarkPlus, vs } from "./CodeSyntaxHighlighter";
 import JSZip from "jszip";
 import { ChatSession, Message } from "../types";
+import { FileArtifact } from "../types/artifact";
+import { resolveApiUrl } from "../config/api";
+import { resolveAuteAuthHeaders } from "../services/auteClient";
+import { resolveMediaUrl } from "../services/mediaStorage";
+import { downloadArtifact, getArtifactBlobAsync } from "../services/artifactService";
+import { useResolvedMediaState } from "../hooks/useResolvedMediaUrl";
 
 interface UploadedFilesModalProps {
   isOpen: boolean;
@@ -50,7 +56,63 @@ export interface ParsedWorkspaceFile {
   lineCount?: number;
   source: "uploaded" | "generated" | "code_block";
   timestamp?: Date | number;
+  artifact?: FileArtifact;
 }
+
+const WorkspaceBinaryPreview: React.FC<{
+  file: ParsedWorkspaceFile;
+  onDownload: (file: ParsedWorkspaceFile) => void;
+}> = ({ file, onDownload }) => {
+  const { url: resolvedUrl, loading, error, retry } = useResolvedMediaState(file.url);
+  const src = resolvedUrl || (file.url?.startsWith("idb-") || file.url?.startsWith("/api/files/") ? "" : file.url || "");
+
+  return (
+    <div className="h-full flex flex-col items-center justify-center p-8 text-center">
+      {file.category === "media" ? (
+        file.type === "video" && src ? (
+          <video controls src={src} className="max-w-md max-h-[50vh] rounded-xl mb-4 bg-black" />
+        ) : file.type === "audio" && src ? (
+          <audio controls src={src} className="w-full max-w-md mb-4" />
+        ) : src ? (
+          <div className="max-w-md max-h-[60vh] overflow-hidden rounded-2xl border border-white/10 shadow-2xl mb-4">
+            <img src={src} alt={file.name} className="max-h-[50vh] object-contain" />
+          </div>
+        ) : (
+          <div className="w-56 h-36 rounded-2xl border border-white/10 bg-white/5 flex flex-col items-center justify-center gap-2 mb-4">
+            <ImageIcon className="w-7 h-7 text-gray-400" />
+            {loading ? (
+              <span className="text-[11px] text-gray-400">Loading preview...</span>
+            ) : error ? (
+              <button
+                type="button"
+                onClick={retry}
+                className="text-xs px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white"
+              >
+                Retry preview
+              </button>
+            ) : null}
+          </div>
+        )
+      ) : (
+        <div className="w-16 h-16 rounded-3xl bg-blue-500/10 text-blue-400 border border-blue-500/20 flex items-center justify-center mb-4">
+          <FileText className="w-8 h-8" />
+        </div>
+      )}
+      <h4 className="text-sm font-bold mb-2">{file.name}</h4>
+      <p className="text-xs text-gray-400 mb-4">
+        {file.source === "generated" ? "Generated binary file" : "Uploaded asset from chat"}
+      </p>
+      <button
+        type="button"
+        onClick={() => onDownload(file)}
+        className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-500 transition-colors"
+      >
+        <Download className="w-4 h-4" />
+        <span>Download File</span>
+      </button>
+    </div>
+  );
+};
 
 export const UploadedFilesModal: React.FC<UploadedFilesModalProps> = ({
   isOpen,
@@ -91,36 +153,58 @@ export const UploadedFilesModal: React.FC<UploadedFilesModalProps> = ({
         msg.attachments.forEach((att, attIdx) => {
           if (!att) return;
 
-          const isImage =
-            att.startsWith("data:image/") ||
-            att.match(/\.(jpeg|jpg|gif|png|webp|svg)(\?.*)?$/i);
-          const isVideo =
-            att.startsWith("data:video/") ||
-            att.match(/\.(mp4|webm|ogg|mov)(\?.*)?$/i);
-          const isAudio =
-            att.startsWith("data:audio/") ||
-            att.match(/\.(mp3|wav|ogg|m4a)(\?.*)?$/i);
-          const isPdf = att.includes(".pdf") || att.startsWith("data:application/pdf");
+          const matchedMeta =
+            msg.mediaItems?.find(
+              (m) => m.downloadURL === att || (m.mediaId && att.includes(m.mediaId))
+            ) || msg.mediaItems?.[attIdx];
 
-          let cat: "code" | "document" | "data" | "media" = "document";
-          let fileType = "file";
-
-          if (isImage || isVideo || isAudio) {
-            cat = "media";
-            fileType = isImage ? "image" : isVideo ? "video" : "audio";
-          } else if (isPdf) {
-            cat = "document";
-            fileType = "pdf";
-          }
-
-          let displayName = `Uploaded_file_${msgIdx + 1}_${attIdx + 1}`;
-          if (att.includes("fileName=")) {
+          let displayName = matchedMeta?.fileName || `Uploaded_file_${msgIdx + 1}_${attIdx + 1}`;
+          if (!matchedMeta?.fileName && att.includes("fileName=")) {
             try {
               const urlParams = new URLSearchParams(att.split("?")[1]);
               displayName = urlParams.get("fileName") || displayName;
             } catch {}
-          } else if (att.startsWith("data:") && att.includes(";name=")) {
+          } else if (!matchedMeta?.fileName && att.startsWith("data:") && att.includes(";name=")) {
             displayName = att.split(";name=")[1]?.split(";")[0] || displayName;
+          }
+
+          const extFromName = displayName.includes(".") ? displayName.split(".").pop()?.toLowerCase() || "" : "";
+          const mimeLower = (matchedMeta?.mimeType || "").toLowerCase();
+
+          const isImage =
+            matchedMeta?.type === "image" ||
+            mimeLower.startsWith("image/") ||
+            att.startsWith("data:image/") ||
+            /\.(jpeg|jpg|gif|png|webp|svg|bmp|heic|heif)(\?.*)?$/i.test(att) ||
+            ["jpeg", "jpg", "gif", "png", "webp", "svg", "bmp", "heic", "heif"].includes(extFromName);
+          const isVideo =
+            matchedMeta?.type === "video" ||
+            mimeLower.startsWith("video/") ||
+            att.startsWith("data:video/") ||
+            /\.(mp4|webm|ogg|mov|mkv)(\?.*)?$/i.test(att) ||
+            ["mp4", "webm", "mov", "mkv"].includes(extFromName);
+          const isAudio =
+            matchedMeta?.type === "audio" ||
+            mimeLower.startsWith("audio/") ||
+            att.startsWith("data:audio/") ||
+            /\.(mp3|wav|ogg|m4a|flac|aac)(\?.*)?$/i.test(att) ||
+            ["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(extFromName);
+          const isData = ["xlsx", "xls", "ods", "csv", "tsv", "json", "jsonl", "sql", "xml", "yaml", "yml"].includes(extFromName);
+          const isCode = ["ts", "tsx", "js", "jsx", "mjs", "py", "java", "c", "cpp", "cs", "go", "rs", "rb", "php", "sh", "css", "scss", "html", "htm"].includes(extFromName);
+
+          let cat: "code" | "document" | "data" | "media" = "document";
+          let fileType = extFromName || "file";
+
+          if (isImage || isVideo || isAudio) {
+            cat = "media";
+            fileType = isImage ? "image" : isVideo ? "video" : "audio";
+          } else if (isData) {
+            cat = "data";
+          } else if (isCode) {
+            cat = "code";
+          } else if (att.includes(".pdf") || att.startsWith("data:application/pdf")) {
+            cat = "document";
+            fileType = "pdf";
           }
 
           if (seenNames.has(displayName)) {
@@ -148,29 +232,33 @@ export const UploadedFilesModal: React.FC<UploadedFilesModalProps> = ({
 
           let cat: "code" | "document" | "data" | "media" = "code";
           const ext = artName.split(".").pop()?.toLowerCase() || "";
-          if (["json", "csv", "sql", "xml", "yaml", "yml"].includes(ext)) {
+          if (["json", "jsonl", "csv", "tsv", "xlsx", "xls", "ods", "sql", "xml", "yaml", "yml"].includes(ext)) {
             cat = "data";
-          } else if (["md", "txt", "pdf", "doc", "docx"].includes(ext)) {
+          } else if (["md", "txt", "pdf", "doc", "docx", "odt", "rtf", "epub", "pptx", "ppt", "odp", "srt", "vtt"].includes(ext)) {
             cat = "document";
+          } else if (["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(ext)) {
+            cat = "media";
           }
 
-          let fileContent = art.content || "";
+          let fileContent = art.content && !art.content.startsWith("__base64__:") ? art.content : "";
           if (art.files && art.files.length > 0) {
             fileContent = art.files.map((f) => `// File: ${f.path}\n${f.content || ""}`).join("\n\n");
           }
 
-          const lines = fileContent ? fileContent.split("\n").length : 0;
+          const lines = fileContent ? fileContent.split("\n").length : undefined;
 
           items.push({
             id: `artifact-${msg.id || msgIdx}-${artIdx}`,
             name: artName,
             category: cat,
-            type: ext || "code",
-            content: fileContent,
-            language: ext,
+            type: ext || art.fileType || "file",
+            url: art.signedDownloadUrl || art.downloadUrl,
+            content: fileContent || undefined,
+            language: art.language || ext,
             lineCount: lines,
             source: "generated",
             timestamp: msgTime,
+            artifact: art,
           });
         });
       }
@@ -281,24 +369,49 @@ export const UploadedFilesModal: React.FC<UploadedFilesModalProps> = ({
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  const handleDownloadFile = (file: ParsedWorkspaceFile) => {
-    if (file.url) {
-      const a = document.createElement("a");
-      a.href = file.url;
-      a.download = file.name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-    } else if (file.content) {
-      const blob = new Blob([file.content], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = file.name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+  const handleDownloadFile = async (file: ParsedWorkspaceFile) => {
+    try {
+      if (file.artifact) {
+        await downloadArtifact(file.artifact);
+        return;
+      }
+      if (file.url) {
+        let downloadHref = file.url;
+        let revokeUrl: string | null = null;
+        if (file.url.startsWith("idb-media:") || file.url.startsWith("idb-img:")) {
+          downloadHref = (await resolveMediaUrl(file.url)) || "";
+        } else if (file.url.startsWith("/api/files/") && !file.url.includes("token=")) {
+          const headers = await resolveAuteAuthHeaders();
+          const resp = await fetch(resolveApiUrl(file.url), { headers });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            revokeUrl = URL.createObjectURL(blob);
+            downloadHref = revokeUrl;
+          }
+        } else if (file.url.startsWith("/api/")) {
+          downloadHref = resolveApiUrl(file.url);
+        }
+        if (!downloadHref) return;
+        const a = document.createElement("a");
+        a.href = downloadHref;
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+      } else if (file.content) {
+        const blob = new Blob([file.content], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      console.warn("Workspace download failed:", err);
     }
   };
 
@@ -312,12 +425,31 @@ export const UploadedFilesModal: React.FC<UploadedFilesModalProps> = ({
       const folder = zip.folder(folderName) || zip;
 
       for (const f of parsedFiles) {
+        if (f.artifact) {
+          const blob = await getArtifactBlobAsync(f.artifact);
+          if (blob) {
+            folder.file(f.name, blob);
+            continue;
+          }
+        }
         if (f.content) {
           folder.file(f.name, f.content);
         } else if (f.url && f.url.startsWith("data:")) {
           const parts = f.url.split(",");
           const base64 = parts[1];
           folder.file(f.name, base64, { base64: true });
+        } else if (f.url && (f.url.startsWith("idb-media:") || f.url.startsWith("idb-img:"))) {
+          const resolved = await resolveMediaUrl(f.url);
+          if (resolved) {
+            const r = await fetch(resolved);
+            if (r.ok) folder.file(f.name, await r.blob());
+          }
+        } else if (f.url && f.url.startsWith("/api/")) {
+          const headers = f.url.startsWith("/api/files/") && !f.url.includes("token=")
+            ? await resolveAuteAuthHeaders()
+            : {};
+          const r = await fetch(resolveApiUrl(f.url), { headers });
+          if (r.ok) folder.file(f.name, await r.blob());
         }
       }
 
@@ -417,25 +549,6 @@ export const UploadedFilesModal: React.FC<UploadedFilesModalProps> = ({
             </button>
           </div>
         </header>
-
-        {/* Engineering Tip #2: Database Text Storage Optimization Bar */}
-        <div
-          className={`px-4 sm:px-6 py-2 border-b flex items-center justify-between text-xs shrink-0 ${
-            isDarkMode ? "bg-[#090b10] border-white/5 text-gray-300" : "bg-blue-50/70 border-blue-100 text-blue-900"
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            <span className="flex items-center gap-1 font-bold px-2 py-0.5 rounded-md bg-blue-500/15 text-blue-400 border border-blue-500/25 text-[10px]">
-              Tip #2 Active
-            </span>
-            <span className="text-[11px] text-gray-300">
-              <strong className="text-white">0 MB Bucket consumed:</strong> Code, Markdown, and JSON artifacts are stored as zero-overhead PostgreSQL database rows, preserving your 1 GB Supabase bucket for images & media.
-            </span>
-          </div>
-          <span className="hidden sm:inline-block font-mono text-[10px] text-emerald-400 font-bold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-            500 MB DB Quota
-          </span>
-        </div>
 
         {/* Dual-Pane Modern Workspace Explorer */}
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 overflow-hidden h-full">
@@ -659,31 +772,8 @@ export const UploadedFilesModal: React.FC<UploadedFilesModalProps> = ({
                         {activeSelectedFile.content}
                       </SyntaxHighlighter>
                     </div>
-                  ) : activeSelectedFile.url ? (
-                    <div className="h-full flex flex-col items-center justify-center p-8 text-center">
-                      {activeSelectedFile.category === "media" ? (
-                        <div className="max-w-md max-h-[60vh] overflow-hidden rounded-2xl border border-white/10 shadow-2xl mb-4">
-                          <img
-                            src={activeSelectedFile.url}
-                            alt={activeSelectedFile.name}
-                            className="max-h-[50vh] object-contain"
-                          />
-                        </div>
-                      ) : (
-                        <div className="w-16 h-16 rounded-3xl bg-blue-500/10 text-blue-400 border border-blue-500/20 flex items-center justify-center mb-4">
-                          <FileText className="w-8 h-8" />
-                        </div>
-                      )}
-                      <h4 className="text-sm font-bold mb-2">{activeSelectedFile.name}</h4>
-                      <p className="text-xs text-gray-400 mb-4">Binary file attachment from chat</p>
-                      <button
-                        onClick={() => handleDownloadFile(activeSelectedFile)}
-                        className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-500 transition-colors"
-                      >
-                        <Download className="w-4 h-4" />
-                        <span>Download Binary Asset</span>
-                      </button>
-                    </div>
+                  ) : activeSelectedFile.url || activeSelectedFile.artifact ? (
+                    <WorkspaceBinaryPreview file={activeSelectedFile} onDownload={handleDownloadFile} />
                   ) : (
                     <div className="h-full flex items-center justify-center text-gray-500 text-xs">
                       No content available for this item.

@@ -5,40 +5,85 @@ import { sanitizeFileName, sanitizePath } from './zipEngine';
 export const MIME_MAP: Record<string, { mime: string; type: ArtifactType; language: string }> = {
   txt: { mime: 'text/plain', type: 'text', language: 'plaintext' },
   text: { mime: 'text/plain', type: 'text', language: 'plaintext' },
+  log: { mime: 'text/plain', type: 'text', language: 'plaintext' },
   md: { mime: 'text/markdown', type: 'markdown', language: 'markdown' },
   markdown: { mime: 'text/markdown', type: 'markdown', language: 'markdown' },
+  rtf: { mime: 'application/rtf', type: 'rtf', language: 'plaintext' },
+  odt: { mime: 'application/vnd.oasis.opendocument.text', type: 'odt', language: 'xml' },
+  ods: { mime: 'application/vnd.oasis.opendocument.spreadsheet', type: 'ods', language: 'xml' },
+  odp: { mime: 'application/vnd.oasis.opendocument.presentation', type: 'odp', language: 'xml' },
+  epub: { mime: 'application/epub+zip', type: 'epub', language: 'xml' },
+  docx: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', type: 'docx', language: 'xml' },
+  xlsx: { mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', type: 'xlsx', language: 'xml' },
+  pptx: { mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', type: 'pptx', language: 'xml' },
   json: { mime: 'application/json', type: 'json', language: 'json' },
+  jsonl: { mime: 'application/json', type: 'json', language: 'json' },
+  geojson: { mime: 'application/geo+json', type: 'json', language: 'json' },
+  webmanifest: { mime: 'application/manifest+json', type: 'json', language: 'json' },
   csv: { mime: 'text/csv', type: 'csv', language: 'csv' },
+  tsv: { mime: 'text/tab-separated-values', type: 'csv', language: 'csv' },
   html: { mime: 'text/html', type: 'html', language: 'html' },
   htm: { mime: 'text/html', type: 'html', language: 'html' },
   css: { mime: 'text/css', type: 'code', language: 'css' },
+  scss: { mime: 'text/css', type: 'code', language: 'scss' },
+  less: { mime: 'text/css', type: 'code', language: 'less' },
   js: { mime: 'application/javascript', type: 'code', language: 'javascript' },
+  mjs: { mime: 'application/javascript', type: 'code', language: 'javascript' },
+  cjs: { mime: 'application/javascript', type: 'code', language: 'javascript' },
   jsx: { mime: 'text/jsx', type: 'code', language: 'jsx' },
   ts: { mime: 'application/typescript', type: 'code', language: 'typescript' },
+  mts: { mime: 'application/typescript', type: 'code', language: 'typescript' },
+  cts: { mime: 'application/typescript', type: 'code', language: 'typescript' },
   tsx: { mime: 'text/tsx', type: 'code', language: 'tsx' },
   py: { mime: 'text/x-python', type: 'code', language: 'python' },
+  pyw: { mime: 'text/x-python', type: 'code', language: 'python' },
   java: { mime: 'text/x-java-source', type: 'code', language: 'java' },
+  kt: { mime: 'text/x-kotlin', type: 'code', language: 'kotlin' },
+  swift: { mime: 'text/x-swift', type: 'code', language: 'swift' },
   c: { mime: 'text/x-c', type: 'code', language: 'c' },
   cpp: { mime: 'text/x-c++src', type: 'code', language: 'cpp' },
+  cs: { mime: 'text/x-csharp', type: 'code', language: 'csharp' },
+  php: { mime: 'text/x-php', type: 'code', language: 'php' },
+  go: { mime: 'text/x-go', type: 'code', language: 'go' },
+  rs: { mime: 'text/x-rust', type: 'code', language: 'rust' },
+  rb: { mime: 'text/x-ruby', type: 'code', language: 'ruby' },
+  sh: { mime: 'text/x-shellscript', type: 'code', language: 'bash' },
+  bash: { mime: 'text/x-shellscript', type: 'code', language: 'bash' },
+  bat: { mime: 'text/plain', type: 'code', language: 'batch' },
+  ps1: { mime: 'text/plain', type: 'code', language: 'powershell' },
+  vue: { mime: 'text/plain', type: 'code', language: 'html' },
+  svelte: { mime: 'text/plain', type: 'code', language: 'html' },
+  graphql: { mime: 'text/plain', type: 'code', language: 'graphql' },
   h: { mime: 'text/x-chdr', type: 'code', language: 'c' },
   hpp: { mime: 'text/x-c++hdr', type: 'code', language: 'cpp' },
   xml: { mime: 'application/xml', type: 'xml', language: 'xml' },
   yaml: { mime: 'text/yaml', type: 'yaml', language: 'yaml' },
   yml: { mime: 'text/yaml', type: 'yaml', language: 'yaml' },
+  toml: { mime: 'application/toml', type: 'toml', language: 'ini' },
+  ini: { mime: 'text/plain', type: 'ini', language: 'ini' },
+  env: { mime: 'text/plain', type: 'ini', language: 'ini' },
+  cfg: { mime: 'text/plain', type: 'ini', language: 'ini' },
+  conf: { mime: 'text/plain', type: 'ini', language: 'ini' },
   sql: { mime: 'application/sql', type: 'sql', language: 'sql' },
+  srt: { mime: 'application/x-subrip', type: 'srt', language: 'plaintext' },
+  vtt: { mime: 'text/vtt', type: 'vtt', language: 'plaintext' },
   svg: { mime: 'image/svg+xml', type: 'svg', language: 'svg' },
   pdf: { mime: 'application/pdf', type: 'pdf', language: 'pdf' },
   zip: { mime: 'application/zip', type: 'zip', language: 'zip' },
 };
 
 export function getFileMetadata(filename: string): { mime: string; type: ArtifactType; language: string; ext: string } {
+  const clean = (filename || '').trim().toLowerCase();
+  if (clean === 'dockerfile' || clean.endsWith('/dockerfile')) {
+    return { mime: 'text/plain', type: 'code', language: 'docker', ext: 'dockerfile' };
+  }
   const parts = filename.split('.');
   const ext = (parts.length > 1 ? parts.pop() || '' : '').toLowerCase();
-  
+
   if (MIME_MAP[ext]) {
     return { ...MIME_MAP[ext], ext };
   }
-  
+
   return { mime: 'text/plain', type: 'text', language: 'plaintext', ext };
 }
 

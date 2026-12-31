@@ -699,3 +699,144 @@ export async function deleteScheduledNotification(userId: string, id: string): P
   await kvDelete("scheduled_notifications", id);
   return true;
 }
+
+export const LIFECYCLE_KV_NAMESPACE = "lifecycle";
+const ACTIVITY_THROTTLE_MS = 60 * 60 * 1000; // at most once per user per hour
+const lastActiveMemory = new Map<string, number>();
+
+export interface StoredUserActivity {
+  uid: string;
+  lastActiveAt: number;
+}
+
+function isTrackableUserId(uid: string): boolean {
+  const clean = String(uid || "").trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (lower === "anonymous" || lower.startsWith("guest_") || lower.startsWith("test:")) return false;
+  return true;
+}
+
+/**
+ * Records a verified user's latest activity timestamp in the persistent KV store,
+ * throttled in-memory to at most one write per user per hour.
+ */
+export function recordUserActivity(uid: string, nowMs: number = Date.now()): void {
+  const cleanUid = String(uid || "").trim();
+  if (!isTrackableUserId(cleanUid)) return;
+
+  const prev = lastActiveMemory.get(cleanUid) || 0;
+  if (prev > 0 && nowMs - prev < ACTIVITY_THROTTLE_MS) {
+    return;
+  }
+
+  if (lastActiveMemory.size > 10_000) {
+    const cutoff = nowMs - ACTIVITY_THROTTLE_MS;
+    for (const [k, ts] of lastActiveMemory.entries()) {
+      if (ts < cutoff) lastActiveMemory.delete(k);
+    }
+  }
+
+  lastActiveMemory.set(cleanUid, nowMs);
+  void kvSet<StoredUserActivity>(LIFECYCLE_KV_NAMESPACE, `last_active:${cleanUid}`, {
+    uid: cleanUid,
+    lastActiveAt: nowMs,
+  }).catch(() => {
+    // Allow retry on next request if write failed
+    if (lastActiveMemory.get(cleanUid) === nowMs) {
+      lastActiveMemory.delete(cleanUid);
+    }
+  });
+}
+
+export async function getUserLastActiveAt(uid: string): Promise<number | null> {
+  const cleanUid = String(uid || "").trim();
+  if (!isTrackableUserId(cleanUid)) return null;
+  try {
+    const stored = await kvGet<StoredUserActivity>(LIFECYCLE_KV_NAMESPACE, `last_active:${cleanUid}`);
+    return typeof stored?.lastActiveAt === "number" ? stored.lastActiveAt : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listTrackedLastActiveUsers(): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  try {
+    const rows = await kvListByPrefix<StoredUserActivity>(LIFECYCLE_KV_NAMESPACE, "last_active:");
+    for (const row of rows) {
+      const uid = String(row.value?.uid || row.key.replace(/^last_active:/, "")).trim();
+      const ts = row.value?.lastActiveAt;
+      if (isTrackableUserId(uid) && typeof ts === "number" && Number.isFinite(ts)) {
+        map.set(uid, ts);
+      }
+    }
+  } catch (err: any) {
+    console.warn("[lifecycle] Failed to list tracked user activity:", err?.message || err);
+  }
+  return map;
+}
+
+/**
+ * Returns unique user IDs that have at least one active notification device or
+ * saved notification preferences with master enabled = true.
+ */
+export async function listNotificationEnabledUserIds(): Promise<string[]> {
+  const userIds = new Set<string>();
+  const ready = await areNotificationTablesReady();
+  const sb = getSupabaseAdminClient();
+
+  if (sb && ready) {
+    try {
+      const { data: devRows } = await sb
+        .from("notification_devices")
+        .select("user_id")
+        .eq("enabled", true)
+        .limit(5000);
+      if (Array.isArray(devRows)) {
+        for (const r of devRows) {
+          const uid = String((r as any)?.user_id || "").trim();
+          if (isTrackableUserId(uid)) userIds.add(uid);
+        }
+      }
+    } catch {}
+
+    try {
+      const { data: prefRows } = await sb
+        .from("notification_preferences")
+        .select("user_id")
+        .eq("enabled", true)
+        .limit(5000);
+      if (Array.isArray(prefRows)) {
+        for (const r of prefRows) {
+          const uid = String((r as any)?.user_id || "").trim();
+          if (isTrackableUserId(uid)) userIds.add(uid);
+        }
+      }
+    } catch {}
+
+    return Array.from(userIds);
+  }
+
+  try {
+    const devRows = await kvListByPrefix<StoredNotificationDevice>("notification_devices", "");
+    for (const row of devRows) {
+      if (row.value?.enabled && isTrackableUserId(row.value.userId)) {
+        userIds.add(row.value.userId);
+      }
+    }
+  } catch {}
+
+  try {
+    const prefRows = await kvListByPrefix<NotificationPreferences>("notification_preferences", "");
+    for (const row of prefRows) {
+      const uid = String(row.key || "").trim();
+      if (row.value?.enabled && isTrackableUserId(uid)) {
+        userIds.add(uid);
+      }
+    }
+  } catch {}
+
+  return Array.from(userIds);
+}
+

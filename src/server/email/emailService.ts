@@ -129,6 +129,28 @@ export function verifyUnsubscribeToken(token: unknown): string | null {
   return uid;
 }
 
+function getEmailHeaderHtml(): string {
+  const rawEnv = process.env.EMAIL_ASSET_BASE_URL;
+  const fallbackSpan = `<span style="font-size:20px;font-weight:700;letter-spacing:-0.02em;color:#111827;vertical-align:middle;">Adi AI</span>`;
+
+  if (rawEnv !== undefined && rawEnv.trim() === "") {
+    return `<span style="font-size:20px;font-weight:700;letter-spacing:-0.02em;color:#111827;">Adi AI</span>`;
+  }
+
+  const baseUrl = (
+    rawEnv === undefined
+      ? "https://adi-ai-astra.vercel.app"
+      : sanitizeHttpUrl(rawEnv.trim(), "")
+  ).replace(/\/+$/, "");
+
+  if (!baseUrl) {
+    return `<span style="font-size:20px;font-weight:700;letter-spacing:-0.02em;color:#111827;">Adi AI</span>`;
+  }
+
+  const logoUrl = escapeHtml(`${baseUrl}/astra-icon-192.png`);
+  return `<img src="${logoUrl}" alt="Adi AI" width="36" height="36" style="display:inline-block;vertical-align:middle;border-radius:8px;margin-right:10px;border:0;" />${fallbackSpan}`;
+}
+
 function wrapEmailLayout(options: {
   title: string;
   bodyHtml: string;
@@ -137,6 +159,7 @@ function wrapEmailLayout(options: {
   footerText?: string;
 }): { html: string; text: string } {
   const safeTitle = escapeHtml(options.title);
+  const headerHtml = getEmailHeaderHtml();
   const footerExtraHtml = options.footerHtml ? `<div style="margin-bottom:10px;">${options.footerHtml}</div>` : "";
   const footerExtraText = options.footerText ? `\n${options.footerText}\n` : "\n";
 
@@ -154,7 +177,7 @@ function wrapEmailLayout(options: {
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:600px;background-color:#ffffff;color:#111827;">
           <tr>
             <td style="padding:0 0 20px 0;border-bottom:1px solid #e5e7eb;">
-              <span style="font-size:20px;font-weight:700;letter-spacing:-0.02em;color:#111827;">Adi AI</span>
+              ${headerHtml}
             </td>
           </tr>
           <tr>

@@ -103,14 +103,45 @@ export interface FileArtifact {
   progressSteps?: ArtifactProgressStep[];
 }
 
+export interface FileManifestSheet {
+  name?: string;
+  headers?: string[];
+  rows: Array<Array<string | number | boolean | null>>;
+  formulas?: Record<string, string>;
+  summaryRow?: boolean;
+  colWidths?: number[];
+}
+
+export interface FileManifestSlide {
+  title: string;
+  subtitle?: string;
+  bullets?: string[];
+  content?: string;
+  notes?: string;
+  layout?: string;
+}
+
 export interface FileManifest {
   operation?: 'create_project' | 'create_file' | 'create_zip' | 'create_pdf';
-  type: 'zip' | 'pdf' | 'file';
+  type: 'zip' | 'pdf' | 'file' | string;
+  format?: string;
   filename: string;
   title?: string;
+  subtitle?: string;
+  author?: string;
   projectName?: string;
   files?: Array<{ path: string; content: string }>;
   content?: string;
+  sheets?: FileManifestSheet[];
+  slides?: FileManifestSlide[];
+  slideTheme?: string;
+  theme?: string;
+  includeCoverPage?: boolean;
+  includeToc?: boolean;
+  includePageNumbers?: boolean;
+  includeSummarySheet?: boolean;
+  headerText?: string;
+  footerText?: string;
   mimeType?: string;
   output?: {
     format?: string;

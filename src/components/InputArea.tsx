@@ -503,8 +503,38 @@ function InputAreaComponent({
       if (typeof localStorage !== "undefined") {
         localStorage.setItem("adi_ui_selected_aspect_ratio", selectedRatio);
       }
-      const downloadUrls = readyAttachments.map(a => a.downloadURL || a.parsedContent!);
-      const mediaItems = readyAttachments.map(a => a.mediaMetadata).filter(Boolean) as MediaMetadata[];
+      const downloadUrls = readyAttachments.map(a => a.downloadURL || a.parsedContent || "");
+      const mediaItems: MediaMetadata[] = readyAttachments.map((a) => {
+        const baseUrl = a.downloadURL || a.parsedContent || "";
+        const fallbackType: "image" | "video" | "audio" | "file" =
+          a.type.startsWith("image/") || a.convertedFromHeic
+            ? "image"
+            : a.type.startsWith("video/")
+            ? "video"
+            : a.type.startsWith("audio/")
+            ? "audio"
+            : "file";
+        if (a.mediaMetadata) {
+          return {
+            ...a.mediaMetadata,
+            fileName: a.mediaMetadata.fileName || a.name,
+            mimeType: a.mediaMetadata.mimeType || a.type || "application/octet-stream",
+            downloadURL: a.mediaMetadata.downloadURL || baseUrl,
+          };
+        }
+        return {
+          mediaId: `local_${a.id}`,
+          type: fallbackType,
+          mimeType: a.type || "application/octet-stream",
+          storagePath: "memory-only",
+          downloadURL: baseUrl,
+          fileName: a.name,
+          size: a.size,
+          width: a.origWidth,
+          height: a.origHeight,
+          createdAt: Date.now(),
+        };
+      });
 
       const cleanPrompt = input.trim();
       const activeMode = creationMode;
@@ -701,11 +731,24 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
           }
           initialUrl = URL.createObjectURL(file);
         }
+      } else if (!isVideo && file.size <= 5 * 1024 * 1024) {
+        // Encode small/medium documents, spreadsheets, presentations, code, and audio as reliable data URLs
+        // so attachments survive immediately even before background vault upload completes or across reloads/AMAI
+        try {
+          initialUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(reader.error);
+            reader.readAsDataURL(file);
+          });
+        } catch {
+          initialUrl = URL.createObjectURL(file);
+        }
       } else {
         initialUrl = URL.createObjectURL(file);
       }
 
-      // Mark attachment ready with 100% progress and in-memory URL so user can send immediately without lag
+      // Mark attachment ready with 100% progress and reliable URL so user can send immediately without lag
       updateAttachment(id, {
         status: 'ready',
         progress: 100,
@@ -819,9 +862,9 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
 
-    const imgFiles = files.filter(f => f.type.startsWith("image/"));
+    const imgFiles = files.filter(f => f.type.startsWith("image/") || isHeicFileNameOrMime(f.name, f.type));
     const vidFiles = files.filter(f => f.type.startsWith("video/"));
-    const otherFiles = files.filter(f => !f.type.startsWith("image/") && !f.type.startsWith("video/"));
+    const otherFiles = files.filter(f => !f.type.startsWith("image/") && !f.type.startsWith("video/") && !isHeicFileNameOrMime(f.name, f.type));
 
     let warningMsg = "";
     if (imgFiles.length > 12) {

@@ -500,11 +500,38 @@ export async function getMediaBase64ForGemini(
     urlOrMediaId.startsWith("/")
   ) {
     const tryFetch = async (targetUrl: string) => {
-      const res = await fetch(targetUrl);
+      const fetchUrl = targetUrl.startsWith("/") ? resolveApiUrl(targetUrl) : targetUrl;
+      const isInternalApi =
+        targetUrl.startsWith("/api/media/") ||
+        targetUrl.startsWith("/api/files/") ||
+        fetchUrl.includes("/api/media/") ||
+        fetchUrl.includes("/api/files/");
+
+      const headers: Record<string, string> = {};
+      if (isInternalApi) {
+        try {
+          const token = await getSignedInIdToken();
+          if (token) headers["Authorization"] = `Bearer ${token}`;
+        } catch {}
+      }
+
+      const res = await fetch(fetchUrl, Object.keys(headers).length > 0 ? { headers } : undefined);
       if (!res.ok) return null;
       let blob = await res.blob();
       let mimeType = blob.type || res.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
       if (mimeType === "image/jpg") mimeType = "image/jpeg";
+
+      // Convert HEIC/HEIF blobs before sending to vision models
+      if (mimeType.includes("heic") || mimeType.includes("heif")) {
+        try {
+          const { convertHeicToBrowserBlob } = await import("../utils/fileValidation");
+          const conv = await convertHeicToBrowserBlob(blob, { toType: "image/jpeg", quality: 0.9 });
+          if (conv.converted) {
+            blob = conv.blob;
+            mimeType = conv.mimeType || "image/jpeg";
+          }
+        } catch {}
+      }
 
       // Auto-optimize oversized images before encoding for AI vision
       if (mimeType.startsWith("image/") && !mimeType.includes("svg") && blob.size > 1500000) {

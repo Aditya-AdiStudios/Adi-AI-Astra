@@ -2,12 +2,16 @@ import JSZip from 'jszip';
 import { ArtifactFile } from '../types/artifact';
 
 export function sanitizePath(filePath: string): string {
-  // Normalize and prevent path traversal
-  return filePath
-    .replace(/^(\.\/|\/)+/, '')
-    .replace(/\.\.+[/\\]/g, '')
+  // Normalize separators and block path traversal / drive prefixes
+  const normalized = String(filePath || '')
     .replace(/\\/g, '/')
+    .replace(/^[a-zA-Z]:/, '')
     .trim();
+  const safeSegments = normalized
+    .split('/')
+    .map((seg) => seg.trim())
+    .filter((seg) => seg && seg !== '.' && seg !== '..' && !seg.includes('\0'));
+  return safeSegments.join('/');
 }
 
 export function sanitizeFileName(name: string): string {
@@ -36,6 +40,7 @@ export async function createZipArchive(
 
   const zip = new JSZip();
   const sanitizedFiles: ArtifactFile[] = [];
+  const seenPaths = new Set<string>();
 
   const rawProjectName = sanitizeFileName(projectName || 'Adi-Project');
   const zipFileName = rawProjectName.toLowerCase().endsWith('.zip') 
@@ -43,16 +48,20 @@ export async function createZipArchive(
     : `${rawProjectName}.zip`;
 
   for (const file of files) {
+    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(String(file.path || ''))) {
+      throw new Error(`Unsafe archive path rejected: ${file.path}`);
+    }
     const cleanPath = sanitizePath(file.path);
-    if (!cleanPath) continue;
+    if (!cleanPath || seenPaths.has(cleanPath)) continue;
+    seenPaths.add(cleanPath);
 
-    // Add to JSZip
-    zip.file(cleanPath, file.content);
+    const content = typeof file.content === 'string' ? file.content : String(file.content ?? '');
+    zip.file(cleanPath, content);
 
-    const sizeInBytes = new TextEncoder().encode(file.content).length;
+    const sizeInBytes = new TextEncoder().encode(content).length;
     sanitizedFiles.push({
       path: cleanPath,
-      content: file.content,
+      content,
       size: sizeInBytes
     });
   }

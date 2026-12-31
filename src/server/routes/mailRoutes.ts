@@ -1,6 +1,14 @@
+import crypto from "crypto";
 import net from "net";
 import { Router, type Request, type Response } from "express";
+import { sanitizeNotificationDeepLink } from "../../shared/notifications.js";
 import { getAuthAdmin, getDbAdmin } from "../core/firebaseAdmin.js";
+import { dispatchNotificationToUser } from "../notifications/notificationService.js";
+import {
+  listNotificationEnabledUserIds,
+  recordUserActivity,
+} from "../notifications/notificationStore.js";
+import { resolveCallerIdentity } from "../security/firebaseAuth.js";
 import { kvGet, kvListByPrefix, kvSet } from "../storage/persistentStore.js";
 import {
   buildBroadcastEmail,
@@ -177,7 +185,7 @@ async function recordKnownUser(uid: string, email: string): Promise<void> {
   }
 }
 
-async function collectAllKnownUsers(
+export async function collectAllKnownUsers(
   authAdmin: any,
   dbAdmin: any
 ): Promise<Array<{ uid: string; email: string }>> {
@@ -237,7 +245,7 @@ async function collectAllKnownUsers(
   return Array.from(byEmail.values());
 }
 
-async function loadUnsubscribedUids(): Promise<Set<string>> {
+export async function loadUnsubscribedUids(): Promise<Set<string>> {
   const unsub = new Set<string>();
   try {
     const rows = await kvListByPrefix<{ uid?: string }>(EMAIL_KV_NAMESPACE, "unsubscribed:");
@@ -305,6 +313,7 @@ export function createMailRoutes(deps: { authAdmin?: any; dbAdmin?: any } = {}):
     }
 
     await recordKnownUser(uid, email);
+    recordUserActivity(uid);
 
     const appUrl = getBaseAppUrl(req);
     let welcomeSent = false;
@@ -476,6 +485,114 @@ export function createMailRoutes(deps: { authAdmin?: any; dbAdmin?: any } = {}):
       skipped: batchResult.skipped,
       skippedUnsubscribed,
       total: allUsers.length,
+    });
+  });
+
+  // TASK B3: Admin-triggered push notification
+  router.post("/api/admin/push", async (req: Request, res: Response) => {
+    if (!verifyAdminSecretHeader(req.headers["x-admin-secret"])) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    const body = req.body || {};
+    const title = typeof body.title === "string" ? body.title.trim().slice(0, 200) : "";
+    const messageBody = typeof body.body === "string" ? body.body.trim().slice(0, 1000) : "";
+    const deepLink = sanitizeNotificationDeepLink(
+      typeof body.deepLink === "string" && body.deepLink.trim() ? body.deepLink.trim() : "/"
+    );
+    const testOnly = Boolean(body.testOnly);
+    const explicitUid = typeof body.uid === "string" ? body.uid.trim() : "";
+
+    if (!title || !messageBody) {
+      return res.status(400).json({ error: "title and body are required." });
+    }
+
+    const eventId = `admin_push:${crypto.randomUUID()}`;
+
+    if (testOnly) {
+      let targetUid = explicitUid;
+      if (!targetUid) {
+        const caller = await resolveCallerIdentity(req, resolveAuth());
+        if (caller.isAuthenticated && caller.userId) {
+          targetUid = caller.userId;
+        }
+      }
+      if (!targetUid) {
+        return res.status(400).json({
+          error: "A valid 'uid' or Bearer auth token is required when testOnly is true.",
+        });
+      }
+
+      const result = await dispatchNotificationToUser({
+        userId: targetUid,
+        eventId,
+        category: "marketing",
+        eventType: "announcements",
+        title,
+        body: messageBody,
+        deepLink,
+        respectQuietHours: true,
+        forcePush: false,
+      });
+
+      const delivered = result.status === "delivered" ? 1 : 0;
+      const sent = result.status === "sent" || result.status === "delivered" ? 1 : 0;
+      const suppressed = result.status === "suppressed" || result.deduplicated ? 1 : 0;
+      const failed = result.status === "failed" ? 1 : 0;
+
+      return res.json({
+        ok: true,
+        testOnly: true,
+        targeted: 1,
+        sent,
+        delivered,
+        suppressed,
+        failed,
+      });
+    }
+
+    const userIds = await listNotificationEnabledUserIds();
+    let sent = 0;
+    let delivered = 0;
+    let suppressed = 0;
+    let failed = 0;
+
+    for (const userId of userIds) {
+      try {
+        const result = await dispatchNotificationToUser({
+          userId,
+          eventId,
+          category: "marketing",
+          eventType: "announcements",
+          title,
+          body: messageBody,
+          deepLink,
+          respectQuietHours: true,
+          forcePush: false,
+        });
+        if (result.status === "delivered") {
+          delivered++;
+          sent++;
+        } else if (result.status === "sent") {
+          sent++;
+        } else if (result.status === "suppressed" || result.deduplicated) {
+          suppressed++;
+        } else {
+          failed++;
+        }
+      } catch {
+        failed++;
+      }
+    }
+
+    return res.json({
+      ok: true,
+      testOnly: false,
+      targeted: userIds.length,
+      sent,
+      delivered,
+      suppressed,
+      failed,
     });
   });
 
