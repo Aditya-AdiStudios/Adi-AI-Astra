@@ -37,6 +37,9 @@ export interface FalStatusResult {
   queuePosition?: number | null;
   logs?: string[];
   error?: string;
+  code?: string;
+  statusCode?: number;
+  retryable?: boolean;
 }
 
 export interface FalOutputAsset {
@@ -114,6 +117,19 @@ export function buildFalTextTo3DCandidates(
         },
       },
       {
+        endpoint: "tripo3d/h3.1/text-to-3d",
+        payload: {
+          prompt: cleanPrompt,
+          pbr: true,
+        },
+      },
+      {
+        endpoint: "fal-ai/hyper3d/rodin/v2.5/text-to-3d",
+        payload: {
+          prompt: cleanPrompt,
+        },
+      },
+      {
         endpoint: "fal-ai/hunyuan3d-v3/text-to-3d",
         payload: {
           prompt: cleanPrompt,
@@ -136,6 +152,13 @@ export function buildFalTextTo3DCandidates(
       endpoint: "fal-ai/hunyuan-3d/v3.1/pro/text-to-3d",
       payload: {
         prompt: cleanPrompt,
+      },
+    },
+    {
+      endpoint: "tripo3d/h3.1/text-to-3d",
+      payload: {
+        prompt: cleanPrompt,
+        pbr: quality !== "standard",
       },
     },
     {
@@ -313,10 +336,50 @@ async function parseFalError(response: Response): Promise<string> {
   return text.slice(0, 300) || `fal.ai HTTP ${response.status}`;
 }
 
+const FAL_RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
+function classifyFalError(status: number, msg: string): { code: string; retryable: boolean; friendlyMsg: string } {
+  const isBalanceIssue =
+    status === 402 || /exhausted|balance|credit|billing|top up|insufficient/i.test(msg);
+  if (isBalanceIssue) {
+    return {
+      code: "INSUFFICIENT_CREDITS",
+      retryable: false,
+      friendlyMsg: `fal.ai account balance/quota error (${status}): ${msg}. Top up your fal.ai credits or switch to Tripo V3.1 if configured.`,
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      code: "AUTH_ERROR",
+      retryable: false,
+      friendlyMsg: `fal.ai authorization error (${status}): ${msg || "Invalid or unauthorized FAL_KEY"}. Verify FAL_KEY in your environment secrets.`,
+    };
+  }
+  if (status === 429) {
+    return {
+      code: "RATE_LIMITED",
+      retryable: true,
+      friendlyMsg: `fal.ai rate limit reached (${status}): ${msg}`,
+    };
+  }
+  if (status === 404 || status === 422) {
+    return {
+      code: "ENDPOINT_OR_PARAM_ERROR",
+      retryable: false,
+      friendlyMsg: msg,
+    };
+  }
+  return {
+    code: FAL_RETRYABLE_STATUSES.has(status) ? "TRANSIENT_UPSTREAM_ERROR" : "UPSTREAM_ERROR",
+    retryable: FAL_RETRYABLE_STATUSES.has(status),
+    friendlyMsg: msg,
+  };
+}
+
 /**
  * Submits a real 3D generation or enhancement request to the official fal.ai Queue REST API.
- * Retries fallback candidate endpoints only for endpoint/404/422 compatibility issues;
- * immediately raises auth (401/403) or billing/quota (402/429) errors with truthful upstream details.
+ * Retries transient 429/502/503/504 errors with backoff, tries fallback model endpoints for
+ * 404/422 compatibility issues, and immediately fails auth (401/403) or credit (402) errors.
  */
 export async function submitFal3DJob(options: {
   mode: ThreeDGenerationMode;
@@ -333,6 +396,8 @@ export async function submitFal3DJob(options: {
       "fal.ai API key (FAL_KEY) is not configured or contains a placeholder value. Add a valid FAL_KEY in your environment secrets to generate AI 3D models."
     );
     err.statusCode = 503;
+    err.code = "PROVIDER_NOT_CONFIGURED";
+    err.retryable = false;
     throw err;
   }
 
@@ -341,6 +406,8 @@ export async function submitFal3DJob(options: {
     if (!options.sourceMeshUrl) {
       const err: any = new Error("3D asset enhancement requires a valid source 3D mesh URL.");
       err.statusCode = 400;
+      err.code = "INVALID_INPUT";
+      err.retryable = false;
       throw err;
     }
     candidates = buildFalEnhance3DCandidates(options.sourceMeshUrl, options.quality, options.enhanceOptions);
@@ -362,88 +429,150 @@ export async function submitFal3DJob(options: {
 
   let lastError = "Failed to queue 3D generation on fal.ai";
   let lastStatus = 502;
+  let lastCode = "UPSTREAM_ERROR";
+  let lastRetryable = false;
 
   for (const candidate of candidates) {
-    try {
-      const response = await fetch(`${getFalQueueBase()}/${candidate.endpoint}`, {
-        method: "POST",
-        headers: {
-          Authorization: `Key ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(candidate.payload),
-        signal: AbortSignal.timeout(25000),
-      });
+    const maxTransientAttempts = 2;
+    for (let attempt = 0; attempt <= maxTransientAttempts; attempt++) {
+      try {
+        const response = await fetch(`${getFalQueueBase()}/${candidate.endpoint}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Key ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(candidate.payload),
+          signal: AbortSignal.timeout(25000),
+        });
 
-      if (!response.ok) {
-        const msg = await parseFalError(response);
-        lastStatus = response.status;
-        lastError = `${candidate.endpoint}: ${msg}`;
-        if (response.status === 401 || response.status === 402 || response.status === 403 || response.status === 429) {
-          const isBalanceIssue =
-            response.status === 402 || /exhausted|balance|credit|billing|top up|insufficient/i.test(msg);
-          const friendlyMsg = isBalanceIssue
-            ? `fal.ai account balance/quota error (${response.status}): ${msg}. Top up your fal.ai credits or switch to Tripo V3.1 if configured.`
-            : response.status === 401 || response.status === 403
-            ? `fal.ai authorization error (${response.status}): ${msg || "Invalid or unauthorized FAL_KEY"}. Verify FAL_KEY in your environment secrets.`
-            : `fal.ai rate limit reached (${response.status}): ${msg}`;
-          const authErr: any = new Error(friendlyMsg);
-          authErr.statusCode = response.status;
-          throw authErr;
+        if (!response.ok) {
+          const msg = await parseFalError(response);
+          const classified = classifyFalError(response.status, msg);
+          lastStatus = response.status;
+          lastCode = classified.code;
+          lastRetryable = classified.retryable;
+          lastError = `${candidate.endpoint}: ${classified.friendlyMsg}`;
+
+          if (classified.code === "AUTH_ERROR" || classified.code === "INSUFFICIENT_CREDITS") {
+            const authErr: any = new Error(classified.friendlyMsg);
+            authErr.statusCode = response.status;
+            authErr.code = classified.code;
+            authErr.retryable = false;
+            throw authErr;
+          }
+          if (classified.retryable && attempt < maxTransientAttempts) {
+            await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
+            continue;
+          }
+          break;
         }
-        continue;
-      }
 
-      const data: any = await response.json();
-      if (!data?.request_id || !data?.status_url || !data?.response_url) {
-        lastStatus = 502;
-        lastError = `${candidate.endpoint} did not return queue tracking URLs.`;
-        continue;
-      }
+        const data: any = await response.json();
+        if (!data?.request_id || !data?.status_url || !data?.response_url) {
+          lastStatus = 502;
+          lastCode = "MALFORMED_PROVIDER_RESPONSE";
+          lastRetryable = false;
+          lastError = `${candidate.endpoint} did not return queue tracking URLs.`;
+          break;
+        }
 
-      return {
-        endpoint: candidate.endpoint,
-        requestId: String(data.request_id),
-        statusUrl: String(data.status_url),
-        responseUrl: String(data.response_url),
-        cancelUrl: data.cancel_url ? String(data.cancel_url) : undefined,
-        queuePosition: typeof data.queue_position === "number" ? data.queue_position : null,
-      };
-    } catch (err: any) {
-      if (err?.statusCode === 401 || err?.statusCode === 402 || err?.statusCode === 403 || err?.statusCode === 429) {
-        throw err;
+        const safeStatusUrl = assertSafeExternalAssetUrl(String(data.status_url)).toString();
+        const safeResponseUrl = assertSafeExternalAssetUrl(String(data.response_url)).toString();
+        const safeCancelUrl = data.cancel_url
+          ? assertSafeExternalAssetUrl(String(data.cancel_url)).toString()
+          : undefined;
+
+        return {
+          endpoint: candidate.endpoint,
+          requestId: String(data.request_id),
+          statusUrl: safeStatusUrl,
+          responseUrl: safeResponseUrl,
+          cancelUrl: safeCancelUrl,
+          queuePosition: typeof data.queue_position === "number" ? data.queue_position : null,
+        };
+      } catch (err: any) {
+        if (err?.code === "AUTH_ERROR" || err?.code === "INSUFFICIENT_CREDITS") {
+          throw err;
+        }
+        const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+        lastStatus = isTimeout ? 504 : err?.statusCode || 502;
+        lastCode = isTimeout ? "PROVIDER_TIMEOUT" : err?.code || "NETWORK_ERROR";
+        lastRetryable = true;
+        lastError = err?.message || lastError;
+        if (attempt < maxTransientAttempts) {
+          await new Promise((r) => setTimeout(r, 500 * Math.pow(2, attempt)));
+          continue;
+        }
       }
-      lastStatus = err?.name === "TimeoutError" ? 504 : err?.statusCode || 502;
-      lastError = err?.message || lastError;
     }
   }
 
   const finalErr: any = new Error(lastError);
   finalErr.statusCode = lastStatus;
+  finalErr.code = lastCode;
+  finalErr.retryable = lastRetryable;
   throw finalErr;
+}
+
+export async function cancelFal3DJob(cancelUrl?: string): Promise<boolean> {
+  const apiKey = getFalApiKey();
+  if (!apiKey || !cancelUrl) return false;
+  try {
+    const safeUrl = assertSafeExternalAssetUrl(cancelUrl).toString();
+    const res = await fetch(safeUrl, {
+      method: "PUT",
+      headers: { Authorization: `Key ${apiKey}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function pollFal3DStatus(statusUrl: string): Promise<FalStatusResult> {
   const apiKey = getFalApiKey();
   if (!apiKey) {
-    throw new Error("FAL_KEY is not configured.");
+    return {
+      status: "FAILED",
+      code: "PROVIDER_NOT_CONFIGURED",
+      retryable: false,
+      error: "FAL_KEY is not configured.",
+    };
   }
 
   assertSafeExternalAssetUrl(statusUrl);
   const urlWithLogs = statusUrl.includes("?") ? `${statusUrl}&logs=1` : `${statusUrl}?logs=1`;
-  const response = await fetch(urlWithLogs, {
-    method: "GET",
-    headers: {
-      Authorization: `Key ${apiKey}`,
-    },
-    signal: AbortSignal.timeout(15000),
-  });
+  let response: Response;
+  try {
+    response = await fetch(urlWithLogs, {
+      method: "GET",
+      headers: {
+        Authorization: `Key ${apiKey}`,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err: any) {
+    const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+    return {
+      status: "FAILED",
+      code: isTimeout ? "PROVIDER_TIMEOUT" : "NETWORK_ERROR",
+      statusCode: isTimeout ? 504 : 503,
+      retryable: true,
+      error: `fal.ai status check transient error: ${err?.message || "Connection failed"}`,
+    };
+  }
 
   if (!response.ok) {
     const msg = await parseFalError(response);
+    const classified = classifyFalError(response.status, msg);
     return {
       status: "FAILED",
-      error: `fal.ai status check failed (${response.status}): ${msg}`,
+      code: classified.code,
+      statusCode: response.status,
+      retryable: classified.retryable,
+      error: `fal.ai status check failed (${response.status}): ${classified.friendlyMsg}`,
     };
   }
 
@@ -462,6 +591,8 @@ export async function pollFal3DStatus(statusUrl: string): Promise<FalStatusResul
   if (rawStatus === "FAILED" || rawStatus === "CANCELLED" || rawStatus === "ERROR") {
     return {
       status: "FAILED",
+      code: rawStatus === "CANCELLED" ? "PROVIDER_CANCELLED" : "PROVIDER_TASK_FAILED",
+      retryable: false,
       logs,
       error: String(data?.error || data?.detail || "3D model generation failed on fal.ai worker."),
     };
@@ -530,6 +661,8 @@ export async function fetchFal3DOutput(responseUrl: string): Promise<FalOutputAs
   if (!primaryUrl) {
     throw new Error("fal.ai completed the job but returned no downloadable 3D mesh URL.");
   }
+
+  assertSafeExternalAssetUrl(primaryUrl);
 
   const primaryFormat: ThreeDFileFormat = glbUrl
     ? "glb"

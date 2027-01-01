@@ -1,5 +1,6 @@
 export type ThreeDProviderId =
   | "auto"
+  | "tripo-mcp"
   | "gemini-procedural"
   | "gemini-blender"
   | "gemini-fal"
@@ -304,7 +305,12 @@ export interface SemanticValidationReport {
   materialQuality?: number;
   overallSimilarity?: number;
   attachmentIssues?: string[];
-  qaStageStatus?: "semantic_qa_passed" | "semantic_qa_failed" | "semantic_qa_warning" | string;
+  qaStageStatus?:
+    | "semantic_qa_passed"
+    | "semantic_qa_failed"
+    | "semantic_qa_warning"
+    | "semantic_qa_unverified"
+    | string;
 }
 
 export interface ToolExecutionStep {
@@ -333,10 +339,24 @@ export interface AstraPipelineTelemetry {
   componentCount: number;
   validationFailed?: boolean;
   suggestedProviders?: ThreeDProviderId[];
-  qaStageStatus?: "semantic_qa_passed" | "semantic_qa_failed" | "semantic_qa_warning" | string;
+  qaStageStatus?:
+    | "semantic_qa_passed"
+    | "semantic_qa_failed"
+    | "semantic_qa_warning"
+    | "semantic_qa_unverified"
+    | "pending"
+    | string;
+  requestedProvider?: string;
   actualProvider?: string;
+  modelId?: string;
+  queueRequestId?: string;
+  visionVerified?: boolean;
+  technicalValidationPassed?: boolean;
+  finalUrl?: string;
+  failureReason?: string;
   repairAttempts?: number;
   fallbackAttempts?: Array<{ provider: string; status: string; reason?: string }>;
+  requiresCloudUpgrade?: boolean;
 }
 
 export interface Gemini3DSpec {
@@ -491,8 +511,19 @@ export interface ThreeDJobState {
   falRequestId?: string;
   falStatusUrl?: string;
   falResponseUrl?: string;
+  falCancelUrl?: string;
   falEndpoint?: string;
   tripoTaskId?: string;
+  requestId?: string;
+  retryCount?: number;
+  nextRetryAt?: number;
+  heartbeatAt?: number;
+  cancelRequested?: boolean;
+  lastProviderStatus?: string;
+  fallbackAttempts?: Array<{ provider: string; status: string; reason?: string }>;
+  errorCode?: string;
+  errorStatus?: number;
+  errorDiagnostics?: Record<string, unknown>;
   queuePosition?: number | null;
   logs?: string[];
   format?: ThreeDFileFormat;

@@ -47,6 +47,7 @@ import { getBrowserNotificationPermissionState } from "../services/notifications
 import { motion, AnimatePresence } from "motion/react";
 import { apiFetch } from "../config/api";
 import { puterProvider } from "../providers/puterProvider";
+import TripoStudioSettingsCard from "./TripoStudioSettingsCard";
 import { AdiLogo } from "./AdiLogo";
 import { RELEASE_METADATA, RELEASE_CHANGELOG, type ReleaseChangelogEntry } from "../shared/releaseInfo";
 import { PollinationsImagePanel } from "./PollinationsImagePanel";
@@ -1080,6 +1081,13 @@ export default function SettingsModal({
       icon: Database,
       badge: "Cloud",
       keywords: "storage data database backend cloud firebase memory privacy sync",
+    },
+    {
+      id: "connected_services",
+      label: "Connected Services",
+      icon: Plug,
+      badge: "Tripo MCP",
+      keywords: "tripo studio mcp oauth connected services 3d credits free account",
     },
     ...(onOpenPlugins
       ? [
@@ -2410,6 +2418,22 @@ export default function SettingsModal({
                 {expandedSection === 'supabase' && (
                   <div className="p-4 pt-0">
                     <SupabaseStatusCard />
+                  </div>
+                )}
+              </div>
+
+              {/* Connected Services — Tripo Studio MCP OAuth */}
+              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'connected_services' ? 'block' : 'hidden'}`}>
+                <button onClick={() => toggleSection('connected_services')} className="hidden">
+                  <div className="flex items-center gap-3">
+                    <Plug className="w-5 h-5 text-emerald-400" />
+                    <span className="font-medium text-[15px]">Connected Services</span>
+                  </div>
+                  <ChevronDown className={`w-5 h-5 transition-transform ${expandedSection === 'connected_services' ? 'rotate-180' : ''}`} />
+                </button>
+                {expandedSection === 'connected_services' && (
+                  <div className="p-4 pt-0">
+                    <TripoStudioSettingsCard />
                   </div>
                 )}
               </div>

@@ -58,8 +58,9 @@ export function configureCorsMiddleware(app: Express): void {
     res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     res.header(
       "Access-Control-Allow-Headers",
-      "Origin, X-Requested-With, Content-Type, Accept, Authorization, x-api-key, x-gemini-api-keys, x-gemini-api-key, x-adi-uid, x-user-id, x-developer-code, x-puter-auth-token, x-pollinations-api-key, x-adi-webhook-secret, x-adi-confirmed, x-request-id, x-file-name, x-file-mime, x-upload-id, x-upload-final"
+      "Origin, X-Requested-With, Content-Type, Accept, Authorization, x-api-key, x-gemini-api-keys, x-gemini-api-key, x-adi-uid, x-user-id, x-developer-code, x-puter-auth-token, x-pollinations-api-key, x-adi-webhook-secret, x-adi-confirmed, x-adi-job-token, x-adi-allow-paid-3d, x-request-id, x-file-name, x-file-mime, x-upload-id, x-upload-final, Last-Event-ID, Cache-Control"
     );
+    res.header("Access-Control-Expose-Headers", "x-request-id, x-adi-job-token, Retry-After");
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
@@ -128,8 +129,10 @@ export function configureBodyParsers(app: Express): void {
 export function createBaseExpressApp(): Express {
   const app = express();
   app.disable("x-powered-by");
-  configureBodyParsers(app);
+  // CORS must run before body parsers so OPTIONS preflight, 413 payload errors,
+  // and malformed JSON 400 responses always return Access-Control-* headers.
   configureCorsMiddleware(app);
+  configureBodyParsers(app);
   return app;
 }
 
@@ -229,12 +232,28 @@ export function createVercelApiHandler(configureApp: (app: Express) => void | Pr
         }
       }
 
+      const applyFallbackCorsHeaders = () => {
+        const origin = String(req.headers.origin || "").trim();
+        if (origin) {
+          res.setHeader("Access-Control-Allow-Origin", origin);
+          res.setHeader("Access-Control-Allow-Credentials", "true");
+          res.setHeader("Vary", "Origin");
+          res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+          res.setHeader(
+            "Access-Control-Allow-Headers",
+            "Origin, X-Requested-With, Content-Type, Accept, Authorization, x-adi-job-token, x-adi-allow-paid-3d, x-request-id, x-gemini-api-keys, x-gemini-api-key, Last-Event-ID, Cache-Control"
+          );
+          res.setHeader("Access-Control-Expose-Headers", "x-request-id, x-adi-job-token, Retry-After");
+        }
+      };
+
       let app: Express;
       try {
         app = await getApp();
       } catch (bootErr: any) {
         console.error("[Vercel API Boot Error]:", bootErr?.stack || bootErr?.message || bootErr);
         if (!res.headersSent) {
+          applyFallbackCorsHeaders();
           res.statusCode = 500;
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           res.end(
@@ -264,6 +283,7 @@ export function createVercelApiHandler(configureApp: (app: Express) => void | Pr
         } catch (dispatchErr: any) {
           console.error("[Vercel API Dispatch Error]:", dispatchErr?.stack || dispatchErr?.message || dispatchErr);
           if (!res.headersSent) {
+            applyFallbackCorsHeaders();
             res.statusCode = 500;
             res.setHeader("Content-Type", "application/json; charset=utf-8");
             res.end(
@@ -279,6 +299,12 @@ export function createVercelApiHandler(configureApp: (app: Express) => void | Pr
     } catch (err: any) {
       console.error("[Vercel API Handler Error]:", err?.stack || err?.message || err);
       if (!res.headersSent) {
+        const origin = String(req.headers.origin || "").trim();
+        if (origin) {
+          res.setHeader("Access-Control-Allow-Origin", origin);
+          res.setHeader("Access-Control-Allow-Credentials", "true");
+          res.setHeader("Vary", "Origin");
+        }
         res.statusCode = 500;
         res.setHeader("Content-Type", "application/json; charset=utf-8");
         res.end(

@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { Router } from "express";
 import { authAdmin } from "../core/firebaseAdmin.js";
 import { checkUserRateLimit, resolveCallerIdentity } from "../security/firebaseAuth.js";
@@ -45,6 +46,7 @@ import { convertGlbBufferToFormat } from "./tools/astraExportStudio.js";
 import { applyAiModelEdit } from "./tools/astraModelEditor.js";
 import { generateTexturePreviewDataUris } from "./tools/astraTextureStudio.js";
 import type { ProceduralTexturePattern, ThreeDFileFormat, ThreeDProgressivePreviewStage } from "./types.js";
+import { createTripoMcpRoutes } from "./tripoMcp/tripoMcpRoutes.js";
 
 async function getEffective3DUserId(req: any): Promise<string> {
   const caller = await resolveCallerIdentity(req, authAdmin);
@@ -56,6 +58,17 @@ async function getEffective3DUserId(req: any): Promise<string> {
 
 export function createThreeDRoutes(): Router {
   const router = Router();
+
+  router.use("/api/3d", (req, res, next) => {
+    const incoming = String(req.headers["x-request-id"] || "").trim();
+    const requestId = incoming && incoming.length <= 128 ? incoming : `3d_${crypto.randomBytes(6).toString("hex")}`;
+    (req as any).threeDRequestId = requestId;
+    res.setHeader("x-request-id", requestId);
+    next();
+  });
+
+  // Official Tripo Studio MCP OAuth 2.1 & Deep Reasoning endpoints
+  router.use(createTripoMcpRoutes());
 
   router.get("/api/3d/capabilities", async (_req, res) => {
     try {
@@ -237,6 +250,7 @@ export function createThreeDRoutes(): Router {
           ? false
           : true;
 
+      const requestId = String((req as any).threeDRequestId || "");
       const { job, jobToken, deduplicated } = await startThreeDGenerationJob({
         userId,
         mode: typeof mode === "string" ? mode : undefined,
@@ -251,11 +265,13 @@ export function createThreeDRoutes(): Router {
         provider: typeof provider === "string" ? provider : "auto",
         quality: typeof quality === "string" ? quality : "high",
         billingAuthorized,
+        requestId,
       });
 
       const httpStatus = job.status === "completed" ? 200 : 202;
       return res.status(httpStatus).json({
         success: true,
+        requestId: job.requestId || requestId,
         deduplicated,
         engineId: job.engineId,
         jobId: job.jobId,
@@ -288,11 +304,28 @@ export function createThreeDRoutes(): Router {
         modelRecord: job.modelRecord,
       });
     } catch (err: any) {
+      const requestId = String((req as any).threeDRequestId || "");
       const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
+      const code =
+        typeof err?.code === "string" && err.code
+          ? err.code
+          : err?.validationFailed
+          ? "SEMANTIC_VALIDATION_FAILED"
+          : status === 402
+          ? "PAYMENT_REQUIRED"
+          : status === 401 || status === 403
+          ? "AUTH_ERROR"
+          : status === 429
+          ? "RATE_LIMITED"
+          : status >= 500
+          ? "UPSTREAM_OR_SERVER_ERROR"
+          : "REQUEST_ERROR";
       if (err?.validationFailed) {
         return res.status(status).json({
           success: false,
           status: "failed",
+          code,
+          requestId,
           validationFailed: true,
           error: err?.message || "3D semantic validation failed after repair attempts.",
           semanticValidation: err.semanticValidation || null,
@@ -302,6 +335,12 @@ export function createThreeDRoutes(): Router {
         });
       }
       return res.status(status).json({
+        success: false,
+        code,
+        status,
+        requestId,
+        retryable: Boolean(err?.retryable || status === 429 || status === 502 || status === 503 || status === 504),
+        diagnostics: err?.diagnostics || undefined,
         error: err?.message || "Failed to start 3D model generation.",
       });
     }
@@ -334,8 +373,14 @@ export function createThreeDRoutes(): Router {
         jobToken: result.jobToken,
       });
     } catch (err: any) {
+      const requestId = String((req as any).threeDRequestId || "");
       const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
       return res.status(status).json({
+        success: false,
+        code: err?.code || (status === 404 ? "JOB_NOT_FOUND" : status === 403 ? "FORBIDDEN" : "JOB_POLL_ERROR"),
+        status,
+        requestId,
+        retryable: status === 429 || status >= 500,
         error: err?.message || "Failed to check 3D job status.",
       });
     }
@@ -497,8 +542,15 @@ export function createThreeDRoutes(): Router {
         jobToken: result.jobToken,
       });
     } catch (err: any) {
+      const requestId = String((req as any).threeDRequestId || "");
       const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
-      return res.status(status).json({ error: err?.message || "Failed to cancel 3D generation job." });
+      return res.status(status).json({
+        success: false,
+        code: err?.code || "JOB_CANCEL_ERROR",
+        status,
+        requestId,
+        error: err?.message || "Failed to cancel 3D generation job.",
+      });
     }
   });
 
@@ -524,8 +576,15 @@ export function createThreeDRoutes(): Router {
         jobToken: result.jobToken,
       });
     } catch (err: any) {
+      const requestId = String((req as any).threeDRequestId || "");
       const status = typeof err?.statusCode === "number" ? err.statusCode : 500;
-      return res.status(status).json({ error: err?.message || "Failed to retry 3D generation job." });
+      return res.status(status).json({
+        success: false,
+        code: err?.code || "JOB_RETRY_ERROR",
+        status,
+        requestId,
+        error: err?.message || "Failed to retry 3D generation job.",
+      });
     }
   });
 

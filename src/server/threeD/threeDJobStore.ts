@@ -166,12 +166,61 @@ export async function listUserThreeDJobs(userId: string, limit = 30): Promise<Th
     .slice(0, Math.max(1, limit));
 }
 
+export async function listActiveThreeDJobsForRecovery(maxAgeMs = 30 * 60 * 1000): Promise<ThreeDJobState[]> {
+  cleanupExpiredJobsInMemory();
+  const cutoff = Date.now() - maxAgeMs;
+  const byId = new Map<string, ThreeDJobState>();
+  const isRecoverable = (job?: ThreeDJobState | null): job is ThreeDJobState => {
+    if (!job || !job.jobId) return false;
+    if ((job.updatedAt || job.createdAt || 0) < cutoff) return false;
+    return (
+      job.status === "queued" ||
+      job.status === "analyzing" ||
+      job.status === "generating" ||
+      job.status === "repairing" ||
+      job.status === "texturing" ||
+      job.status === "validating" ||
+      job.status === "uploading"
+    );
+  };
+
+  for (const job of inMemoryJobs.values()) {
+    if (isRecoverable(job)) byId.set(job.jobId, job);
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (admin) {
+    try {
+      const rows = await kvListByPrefix<ThreeDJobState>("threeD_jobs", "");
+      for (const row of rows) {
+        if (isRecoverable(row.value) && !byId.has(row.value.jobId)) {
+          byId.set(row.value.jobId, row.value);
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+
+  const localItems = await readLocalJobsIndex();
+  for (const item of localItems) {
+    if (isRecoverable(item) && !byId.has(item.jobId)) {
+      byId.set(item.jobId, item);
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => (a.updatedAt || a.createdAt) - (b.updatedAt || b.createdAt));
+}
+
 export async function getRecentDeduplicatedJob(
   dedupKey: string
 ): Promise<{ job: ThreeDJobState; jobToken: string } | null> {
   cleanupExpiredJobsInMemory();
   const entry = recentDeduplication.get(dedupKey);
   if (!entry) return null;
+  if (Date.now() - entry.createdAt > 15 * 60 * 1000) {
+    return null;
+  }
   const existingJob = await getThreeDJob(entry.jobId);
   if (
     existingJob &&
@@ -204,8 +253,12 @@ export function signJobResumeToken(job: ThreeDJobState): string {
     falRequestId: job.falRequestId,
     falStatusUrl: job.falStatusUrl,
     falResponseUrl: job.falResponseUrl,
+    falCancelUrl: job.falCancelUrl,
     falEndpoint: job.falEndpoint,
     tripoTaskId: job.tripoTaskId,
+    status: job.status,
+    error: job.error,
+    updatedAt: job.updatedAt,
     geminiSpec: job.geminiSpec || null,
     pipelineTelemetry: job.pipelineTelemetry || null,
     createdAt: job.createdAt,

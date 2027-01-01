@@ -125,6 +125,16 @@ import { AstraCopilotDrawer } from "./threeD/AstraCopilotDrawer";
 import { ExportStudioModal } from "./threeD/ExportStudioModal";
 import { StudioWorkspaceViews } from "./threeD/StudioWorkspaceViews";
 import { GenerationActivityCard } from "./threeD/GenerationActivityCard";
+import { TripoMcpConfirmModal } from "./threeD/TripoMcpConfirmModal";
+import {
+  cancelTripoMcpTask,
+  getTripoMcpStatus,
+  planTripoMcpGeneration,
+  pollTripoMcpTask,
+  startTripoMcpGeneration,
+  type TripoPlanResponse,
+  type TripoVisualInspectionReport,
+} from "../services/tripoMcpService";
 
 export interface ThreeDStudioLaunchContext {
   prompt?: string;
@@ -290,6 +300,13 @@ export function ThreeDStudioModal({
   const [activityDismissed, setActivityDismissed] = useState(false);
   const lastAppliedPreviewUrlRef = useRef<string | null>(null);
   const activeJobRef = useRef<{ jobId: string; jobToken: string } | null>(null);
+  const activeTripoMcpTaskRef = useRef<string | null>(null);
+  const [tripoMcpConnected, setTripoMcpConnected] = useState(false);
+  const [deepReasoning, setDeepReasoning] = useState(true);
+  const [tripoPlan, setTripoPlan] = useState<TripoPlanResponse | null>(null);
+  const [tripoConfirmOpen, setTripoConfirmOpen] = useState(false);
+  const [tripoSubmitting, setTripoSubmitting] = useState(false);
+  const [tripoInspection, setTripoInspection] = useState<TripoVisualInspectionReport | null>(null);
 
   // Sync initial app dark mode when modal opens
   useEffect(() => {
@@ -490,6 +507,13 @@ export function ThreeDStudioModal({
       if (cancelled) return;
 
       if (capsRes.status === "fulfilled") setCapabilities(capsRes.value);
+      getTripoMcpStatus()
+        .then((s) => {
+          if (!cancelled) setTripoMcpConnected(Boolean(s?.connected));
+        })
+        .catch(() => {
+          if (!cancelled) setTripoMcpConnected(false);
+        });
       const loadedModels = modelsRes.status === "fulfilled" ? modelsRes.value : [];
       if (modelsRes.status === "fulfilled") {
         setSavedModels(loadedModels);
@@ -1035,6 +1059,64 @@ export function ThreeDStudioModal({
       return;
     }
 
+    // Official Tripo Studio MCP flow: run 12-stage Deep Reasoning first (0 credits), then confirm
+    if (effectiveProvider === "tripo-mcp") {
+      setIsGenerating(true);
+      setLiveProgress({
+        engineId: "adi-astra-3d-ultra",
+        jobId: `tripo_plan_${Date.now()}`,
+        jobToken: "",
+        status: "analyzing",
+        progress: 20,
+        indeterminateProgress: true,
+        statusMessage: deepReasoning
+          ? "Running Astra 12-stage Deep Reasoning planner (0 credits)…"
+          : "Preparing Tripo Studio blueprint & credit estimate…",
+        currentTool: "astra_deep_reasoning",
+        currentProvider: "tripo-mcp",
+        providerUsed: "tripo",
+        modelId: "tripo-studio-mcp",
+        mode: effectiveMode === "image-to-3d" ? "image-to-3d" : "text-to-3d",
+        quality,
+      });
+      try {
+        const plan = await planTripoMcpGeneration({
+          prompt: effectivePrompt,
+          mode: effectiveMode,
+          deepThinking: deepReasoning,
+          hasReferenceImage: Boolean(referenceDataUri),
+          referenceImageData: referenceDataUri,
+        });
+        setTripoMcpConnected(plan.connected);
+        setLiveProgress(null);
+        setIsGenerating(false);
+        if (
+          plan.connected &&
+          plan.toolFound &&
+          !plan.requiresConfirmation &&
+          plan.autoApproveEnabled &&
+          plan.recommendedOption &&
+          plan.recommendedOption.estimatedCredits <= plan.autoApproveMaxCredits
+        ) {
+          await handleConfirmTripoMcp({
+            selectedModel: plan.recommendedOption.id,
+            optimizedPrompt: plan.blueprint.optimizedPrompt,
+            estimatedCredits: plan.recommendedOption.estimatedCredits,
+            mode: plan.mode,
+          });
+        } else {
+          setTripoPlan(plan);
+          setTripoInspection(null);
+          setTripoConfirmOpen(true);
+        }
+      } catch (err: any) {
+        setLiveProgress(null);
+        setIsGenerating(false);
+        setErrorMsg(err?.message || "Failed to prepare Tripo Studio MCP generation plan.");
+      }
+      return;
+    }
+
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1132,10 +1214,127 @@ export function ThreeDStudioModal({
     }
   };
 
+  const handleConfirmTripoMcp = useCallback(
+    async (payload: {
+      selectedModel: string;
+      optimizedPrompt: string;
+      estimatedCredits: number;
+      mode: "text-to-3d" | "image-to-3d" | "hd-model" | "smart-mesh";
+    }) => {
+      setTripoSubmitting(true);
+      setTripoConfirmOpen(false);
+      setTripoPlan(null);
+      setErrorMsg(null);
+      setIsGenerating(true);
+      setActivityDismissed(false);
+
+      const startedJobId = `tripo_mcp_${Date.now()}`;
+      setLiveProgress({
+        engineId: "adi-astra-3d-ultra",
+        jobId: startedJobId,
+        jobToken: "",
+        status: "generating",
+        progress: 15,
+        indeterminateProgress: true,
+        statusMessage: "Submitting confirmed job to your Tripo Studio MCP account…",
+        currentTool: "tripo_studio_mcp",
+        currentProvider: "tripo-mcp",
+        providerUsed: "tripo",
+        modelId: payload.selectedModel,
+        mode: payload.mode === "image-to-3d" ? "image-to-3d" : "text-to-3d",
+        quality,
+      });
+
+      try {
+        const started = await startTripoMcpGeneration({
+          prompt,
+          optimizedPrompt: payload.optimizedPrompt,
+          negativePrompt,
+          mode: payload.mode,
+          selectedModel: payload.selectedModel,
+          estimatedCredits: payload.estimatedCredits,
+          confirmed: true,
+          title: prompt.slice(0, 60),
+        });
+        activeTripoMcpTaskRef.current = started.taskId;
+
+        if (started.modelRecord) {
+          activeTripoMcpTaskRef.current = null;
+          loadModelIntoWorkspace(started.modelRecord, true);
+          setSavedModels((prev) => [started.modelRecord!, ...prev.filter((m) => m.id !== started.modelRecord!.id)]);
+          setSessionHistory((prev) => [started.modelRecord!, ...prev]);
+          setLiveProgress(null);
+          setIsGenerating(false);
+          setTripoSubmitting(false);
+          setMobileTab("none");
+          return;
+        }
+
+        // Poll task until completed, failed, or cancelled (max ~6 minutes)
+        for (let attempt = 0; attempt < 90; attempt++) {
+          await new Promise((r) => setTimeout(r, 4000));
+          if (activeTripoMcpTaskRef.current !== started.taskId) {
+            return;
+          }
+          const polled = await pollTripoMcpTask(started.taskId);
+          if (polled.status === "completed" && polled.modelRecord) {
+            activeTripoMcpTaskRef.current = null;
+            loadModelIntoWorkspace(polled.modelRecord, true);
+            setSavedModels((prev) => [polled.modelRecord!, ...prev.filter((m) => m.id !== polled.modelRecord!.id)]);
+            setSessionHistory((prev) => [polled.modelRecord!, ...prev]);
+            setLiveProgress(null);
+            setMobileTab("none");
+            return;
+          }
+          if (polled.status === "failed") {
+            activeTripoMcpTaskRef.current = null;
+            throw new Error(
+              `${polled.error || "Tripo Studio generation failed."}${
+                polled.refundConfirmed ? " (Credit refund confirmed by Tripo.)" : ""
+              }`
+            );
+          }
+          if (polled.status === "cancelled") {
+            activeTripoMcpTaskRef.current = null;
+            setErrorMsg("Tripo Studio generation was cancelled.");
+            setLiveProgress(null);
+            return;
+          }
+          setLiveProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  progress: polled.progress ?? Math.min(92, 20 + attempt * 2),
+                  indeterminateProgress: polled.progress == null,
+                  statusMessage: polled.statusMessage || `Generating on Tripo Studio (${polled.status})…`,
+                }
+              : prev
+          );
+        }
+        throw new Error("Tripo Studio task timed out while waiting for completion.");
+      } catch (err: any) {
+        setErrorMsg(err?.message || "Tripo Studio generation failed.");
+        setLiveProgress(null);
+      } finally {
+        setTripoSubmitting(false);
+        setIsGenerating(false);
+      }
+    },
+    [loadModelIntoWorkspace, negativePrompt, prompt, quality]
+  );
+
   const handleCancelGenerate = useCallback(() => {
     abortRef.current?.abort();
     clearActive3DJobRef();
     setIsGenerating(false);
+    if (activeTripoMcpTaskRef.current) {
+      const taskId = activeTripoMcpTaskRef.current;
+      activeTripoMcpTaskRef.current = null;
+      void cancelTripoMcpTask(taskId);
+      setLiveProgress(null);
+      setErrorMsg("Tripo Studio generation cancelled.");
+      return;
+    }
     const target = activeJobRef.current || (liveProgress?.jobId ? { jobId: liveProgress.jobId, jobToken: liveProgress.jobToken } : null);
     if (target?.jobId) {
       void cancelThreeDJob(target.jobId, target.jobToken)
@@ -1315,7 +1514,9 @@ export function ThreeDStudioModal({
 
   const activeProviderLabel =
     provider === "auto"
-      ? "Auto Smart Router ($0 Local First)"
+      ? "Astra Auto Router"
+      : provider === "tripo-mcp"
+      ? "Tripo Studio (Connected Account)"
       : provider === "gemini-procedural"
       ? "Gemini Procedural 3D"
       : provider === "gemini-blender"
@@ -1673,6 +1874,9 @@ export function ThreeDStudioModal({
                   onAllowPaidInAutoChange={setAllowPaidInAuto}
                   activityDismissed={activityDismissed}
                   onReopenActivity={() => setActivityDismissed(false)}
+                  tripoMcpConnected={tripoMcpConnected}
+                  deepReasoning={deepReasoning}
+                  onDeepReasoningChange={setDeepReasoning}
                 />
               )}
             </>
@@ -1931,6 +2135,9 @@ export function ThreeDStudioModal({
                   onAllowPaidInAutoChange={setAllowPaidInAuto}
                   activityDismissed={activityDismissed}
                   onReopenActivity={() => setActivityDismissed(false)}
+                  tripoMcpConnected={tripoMcpConnected}
+                  deepReasoning={deepReasoning}
+                  onDeepReasoningChange={setDeepReasoning}
                 />
               )}
 
@@ -2125,6 +2332,20 @@ export function ThreeDStudioModal({
         availableFormats={activeAvailableFormats}
         onExportMesh={handleExportMesh}
         onExportBlenderScript={handleExportBlenderScript}
+      />
+
+      {/* Tripo Studio MCP Deep Reasoning + Credit Confirmation / Visual Inspection Modal */}
+      <TripoMcpConfirmModal
+        open={tripoConfirmOpen}
+        plan={tripoPlan}
+        inspectionReport={tripoInspection}
+        submitting={tripoSubmitting}
+        onConfirm={(p) => void handleConfirmTripoMcp(p)}
+        onClose={() => {
+          setTripoConfirmOpen(false);
+          setTripoPlan(null);
+          setTripoInspection(null);
+        }}
       />
     </div>
   );

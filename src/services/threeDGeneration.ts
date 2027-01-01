@@ -3,6 +3,7 @@ import { auth } from "./firebase";
 
 export type ThreeDProviderId =
   | "auto"
+  | "tripo-mcp"
   | "gemini-procedural"
   | "gemini-blender"
   | "gemini-fal"
@@ -178,7 +179,7 @@ export interface SemanticValidationReport {
   materialQuality?: number;
   overallSimilarity?: number;
   attachmentIssues?: string[];
-  qaStageStatus?: "semantic_qa_passed" | "semantic_qa_failed" | "semantic_qa_warning" | string;
+  qaStageStatus?: "semantic_qa_passed" | "semantic_qa_failed" | "semantic_qa_warning" | "semantic_qa_unverified" | string;
 }
 
 export interface ToolExecutionStep {
@@ -207,10 +208,24 @@ export interface AstraPipelineTelemetry {
   componentCount: number;
   validationFailed?: boolean;
   suggestedProviders?: ThreeDProviderId[];
-  qaStageStatus?: "semantic_qa_passed" | "semantic_qa_failed" | "semantic_qa_warning" | string;
+  qaStageStatus?:
+    | "semantic_qa_passed"
+    | "semantic_qa_failed"
+    | "semantic_qa_warning"
+    | "semantic_qa_unverified"
+    | "pending"
+    | string;
+  requestedProvider?: string;
   actualProvider?: string;
+  modelId?: string;
+  queueRequestId?: string;
+  visionVerified?: boolean;
+  technicalValidationPassed?: boolean;
+  finalUrl?: string;
+  failureReason?: string;
   repairAttempts?: number;
   fallbackAttempts?: Array<{ provider: string; status: string; reason?: string }>;
+  requiresCloudUpgrade?: boolean;
 }
 
 export interface ThreeDAssetFormats extends Partial<Record<ThreeDFileFormat, string>> {
@@ -529,6 +544,10 @@ export interface ThreeDJobProgress {
 
 export class ThreeDGenerationError extends Error {
   status?: number;
+  code?: string;
+  requestId?: string;
+  retryable?: boolean;
+  diagnostics?: Record<string, unknown>;
   validationFailed?: boolean;
   paymentRequired?: boolean;
   cancelled?: boolean;
@@ -544,6 +563,10 @@ export class ThreeDGenerationError extends Error {
     message: string,
     extra?: {
       status?: number;
+      code?: string;
+      requestId?: string;
+      retryable?: boolean;
+      diagnostics?: Record<string, unknown>;
       validationFailed?: boolean;
       paymentRequired?: boolean;
       cancelled?: boolean;
@@ -559,6 +582,10 @@ export class ThreeDGenerationError extends Error {
     super(message);
     this.name = "ThreeDGenerationError";
     this.status = extra?.status;
+    this.code = extra?.code;
+    this.requestId = extra?.requestId;
+    this.retryable = extra?.retryable;
+    this.diagnostics = extra?.diagnostics;
     this.validationFailed = extra?.validationFailed;
     this.paymentRequired = extra?.paymentRequired;
     this.cancelled = extra?.cancelled;
@@ -570,6 +597,174 @@ export class ThreeDGenerationError extends Error {
     this.pipelineTelemetry = extra?.pipelineTelemetry;
     this.suggestedProviders = extra?.suggestedProviders;
   }
+}
+
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+
+function isLikelyTransientNetworkError(err: any): boolean {
+  const msg = String(err?.message || err || "").toLowerCase();
+  const name = String(err?.name || "");
+  if (name === "AbortError") return false;
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("load failed") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("network request failed") ||
+    err?.name === "TypeError"
+  );
+}
+
+async function parseErrorPayload(res: Response): Promise<{
+  message: string;
+  code?: string;
+  requestId?: string;
+  retryable?: boolean;
+  diagnostics?: Record<string, unknown>;
+  raw?: any;
+}> {
+  const requestId = res.headers.get("x-request-id") || undefined;
+  const contentType = String(res.headers.get("content-type") || "").toLowerCase();
+  try {
+    if (contentType.includes("application/json")) {
+      const data = await res.json();
+      const message =
+        data?.error && typeof data.error === "string"
+          ? data.error
+          : data?.message && typeof data.message === "string"
+          ? data.message
+          : `Request failed with HTTP ${res.status}.`;
+      return {
+        message,
+        code: typeof data?.code === "string" ? data.code : undefined,
+        requestId: typeof data?.requestId === "string" ? data.requestId : requestId,
+        retryable: typeof data?.retryable === "boolean" ? data.retryable : RETRYABLE_HTTP_STATUSES.has(res.status),
+        diagnostics: data?.diagnostics && typeof data.diagnostics === "object" ? data.diagnostics : undefined,
+        raw: data,
+      };
+    }
+    const text = (await res.text()).trim();
+    const snippet = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 220);
+    return {
+      message: snippet ? `HTTP ${res.status}: ${snippet}` : `Request failed with HTTP ${res.status}.`,
+      code: RETRYABLE_HTTP_STATUSES.has(res.status) ? "TRANSIENT_HTTP_ERROR" : "HTTP_ERROR",
+      requestId,
+      retryable: RETRYABLE_HTTP_STATUSES.has(res.status),
+      diagnostics: { contentType, status: res.status },
+    };
+  } catch {
+    return {
+      message: `Request failed with HTTP ${res.status}.`,
+      code: "HTTP_ERROR",
+      requestId,
+      retryable: RETRYABLE_HTTP_STATUSES.has(res.status),
+    };
+  }
+}
+
+async function fetchWithTimeoutAndRetry(
+  path: string,
+  init: RequestInit = {},
+  options?: {
+    timeoutMs?: number;
+    maxRetries?: number;
+    retryBaseDelayMs?: number;
+    externalSignal?: AbortSignal;
+  }
+): Promise<Response> {
+  const timeoutMs = options?.timeoutMs ?? 25_000;
+  const maxRetries = options?.maxRetries ?? 2;
+  const retryBaseDelayMs = options?.retryBaseDelayMs ?? 600;
+  const url = resolveApiUrl(path);
+
+  let lastError: any = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (options?.externalSignal?.aborted) {
+      throw new ThreeDGenerationError("Request cancelled by user.", {
+        cancelled: true,
+        code: "USER_ABORTED",
+      });
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const onExternalAbort = () => controller.abort();
+    options?.externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      const res = await apiFetch(path, {
+        ...init,
+        signal: controller.signal,
+      });
+      if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
+        const retryAfterHeader = Number(res.headers.get("retry-after") || "0");
+        const delayMs =
+          retryAfterHeader > 0 && retryAfterHeader <= 15
+            ? retryAfterHeader * 1000
+            : retryBaseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      return res;
+    } catch (err: any) {
+      lastError = err;
+      if (options?.externalSignal?.aborted) {
+        throw new ThreeDGenerationError("Request cancelled by user.", {
+          cancelled: true,
+          code: "USER_ABORTED",
+        });
+      }
+      if (timedOut) {
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, retryBaseDelayMs * Math.pow(2, attempt)));
+          continue;
+        }
+        throw new ThreeDGenerationError(
+          `3D API request timed out after ${Math.round(timeoutMs / 1000)}s (${url}).`,
+          {
+            code: "REQUEST_TIMEOUT",
+            timedOut: true,
+            retryable: true,
+            diagnostics: { url, timeoutMs, attempts: attempt + 1 },
+          }
+        );
+      }
+      if (isLikelyTransientNetworkError(err) && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, retryBaseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 250)));
+        continue;
+      }
+      throw new ThreeDGenerationError(
+        `Network error reaching 3D API (${url}): ${err?.message || "Connection failed"}. Verify CORS, API URL, and server availability.`,
+        {
+          code: "NETWORK_ERROR",
+          retryable: isLikelyTransientNetworkError(err),
+          diagnostics: {
+            url,
+            attempts: attempt + 1,
+            originalMessage: String(err?.message || err || ""),
+          },
+        }
+      );
+    } finally {
+      clearTimeout(timer);
+      options?.externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  throw new ThreeDGenerationError(
+    `3D API request failed after ${maxRetries + 1} attempts (${url}): ${lastError?.message || "Unknown network error"}.`,
+    {
+      code: "NETWORK_RETRY_EXHAUSTED",
+      retryable: true,
+      diagnostics: { url, attempts: maxRetries + 1 },
+    }
+  );
 }
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
@@ -597,9 +792,16 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
 }
 
 export async function fetchThreeDCapabilities(): Promise<ThreeDCapabilitiesResponse> {
-  const res = await apiFetch("/api/3d/capabilities");
+  const res = await fetchWithTimeoutAndRetry("/api/3d/capabilities", {}, { timeoutMs: 12_000, maxRetries: 2 });
   if (!res.ok) {
-    throw new Error(`Failed to fetch 3D capabilities (${res.status}).`);
+    const parsed = await parseErrorPayload(res);
+    throw new ThreeDGenerationError(parsed.message || `Failed to fetch 3D capabilities (${res.status}).`, {
+      status: res.status,
+      code: parsed.code,
+      requestId: parsed.requestId,
+      retryable: parsed.retryable,
+      diagnostics: parsed.diagnostics,
+    });
   }
   return await res.json();
 }
@@ -871,41 +1073,51 @@ function throwForTerminalFailure(latest: ThreeDJobProgress): never {
 
 export async function startThreeDJob(options: StartThreeDJobOptions): Promise<ThreeDJobProgress> {
   const headers = await getAuthHeaders();
-  const res = await apiFetch("/api/3d/generate", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      mode: options.mode,
-      prompt: options.prompt || "",
-      referenceImageData: options.referenceImageData,
-      multiViewImages: options.multiViewImages,
-      sourceModelId: options.sourceModelId,
-      sourceMeshUrl: options.sourceMeshUrl,
-      sourceMeshData: options.sourceMeshData,
-      sourceMeshFormat: options.sourceMeshFormat,
-      enhanceOptions: options.enhanceOptions,
-      provider: options.provider || "auto",
-      quality: options.quality || "high",
-      allowPaid3D: options.allowPaid3D,
-    }),
-  });
+  if (options.allowPaid3D === false) {
+    headers["x-adi-allow-paid-3d"] = "false";
+  }
+  const res = await fetchWithTimeoutAndRetry(
+    "/api/3d/generate",
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        mode: options.mode,
+        prompt: options.prompt || "",
+        referenceImageData: options.referenceImageData,
+        multiViewImages: options.multiViewImages,
+        sourceModelId: options.sourceModelId,
+        sourceMeshUrl: options.sourceMeshUrl,
+        sourceMeshData: options.sourceMeshData,
+        sourceMeshFormat: options.sourceMeshFormat,
+        enhanceOptions: options.enhanceOptions,
+        provider: options.provider || "auto",
+        quality: options.quality || "high",
+        allowPaid3D: options.allowPaid3D,
+      }),
+    },
+    { timeoutMs: 45_000, maxRetries: 1, retryBaseDelayMs: 800 }
+  );
 
-  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new ThreeDGenerationError(
-      data?.error || `3D generation failed to start (${res.status}).`,
-      {
-        status: res.status,
-        validationFailed: Boolean(data?.validationFailed),
-        paymentRequired: res.status === 402 || Boolean(data?.paymentRequired),
-        semanticValidation: data?.semanticValidation || null,
-        inspectionReport: data?.inspectionReport || null,
-        pipelineTelemetry: data?.pipelineTelemetry || null,
-        suggestedProviders: Array.isArray(data?.suggestedProviders) ? data.suggestedProviders : undefined,
-      }
-    );
+    const parsed = await parseErrorPayload(res);
+    const data = parsed.raw || {};
+    throw new ThreeDGenerationError(parsed.message || `3D generation failed to start (${res.status}).`, {
+      status: res.status,
+      code: parsed.code,
+      requestId: parsed.requestId,
+      retryable: parsed.retryable,
+      diagnostics: parsed.diagnostics,
+      validationFailed: Boolean(data?.validationFailed),
+      paymentRequired: res.status === 402 || Boolean(data?.paymentRequired),
+      semanticValidation: data?.semanticValidation || null,
+      inspectionReport: data?.inspectionReport || null,
+      pipelineTelemetry: data?.pipelineTelemetry || null,
+      suggestedProviders: Array.isArray(data?.suggestedProviders) ? data.suggestedProviders : undefined,
+    });
   }
 
+  const data = await res.json().catch(() => ({}));
   return normalizeJobProgressPayload(data, {
     mode: options.mode || (options.referenceImageData ? "image-to-3d" : "text-to-3d"),
     quality: options.quality || "high",
@@ -918,18 +1130,24 @@ export async function pollThreeDJobOnce(jobId: string, jobToken?: string): Promi
   if (jobToken) {
     headers["x-adi-job-token"] = jobToken;
   }
-  const res = await apiFetch(`/api/3d/jobs/${encodeURIComponent(jobId)}`, {
-    method: "GET",
-    headers,
-  });
-  const data = await res.json().catch(() => ({}));
+  const res = await fetchWithTimeoutAndRetry(
+    `/api/3d/jobs/${encodeURIComponent(jobId)}`,
+    { method: "GET", headers },
+    { timeoutMs: 20_000, maxRetries: 2, retryBaseDelayMs: 500 }
+  );
   if (!res.ok) {
-    const err = new ThreeDGenerationError(
-      data?.error || `Failed to check 3D job status (${res.status}).`,
-      { status: res.status, jobId, jobToken }
-    );
-    throw err;
+    const parsed = await parseErrorPayload(res);
+    throw new ThreeDGenerationError(parsed.message || `Failed to check 3D job status (${res.status}).`, {
+      status: res.status,
+      code: parsed.code,
+      requestId: parsed.requestId,
+      retryable: parsed.retryable,
+      diagnostics: parsed.diagnostics,
+      jobId,
+      jobToken,
+    });
   }
+  const data = await res.json().catch(() => ({}));
   return normalizeJobProgressPayload(data, { jobId, jobToken });
 }
 
@@ -938,19 +1156,28 @@ export async function cancelThreeDJob(jobId: string, jobToken?: string): Promise
   if (jobToken) {
     headers["x-adi-job-token"] = jobToken;
   }
-  const res = await apiFetch(`/api/3d/jobs/${encodeURIComponent(jobId)}/cancel`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ jobToken }),
-  });
-  const data = await res.json().catch(() => ({}));
+  const res = await fetchWithTimeoutAndRetry(
+    `/api/3d/jobs/${encodeURIComponent(jobId)}/cancel`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jobToken }),
+    },
+    { timeoutMs: 15_000, maxRetries: 1, retryBaseDelayMs: 500 }
+  );
   if (!res.ok) {
-    throw new ThreeDGenerationError(data?.error || `Failed to cancel 3D job (${res.status}).`, {
+    const parsed = await parseErrorPayload(res);
+    throw new ThreeDGenerationError(parsed.message || `Failed to cancel 3D job (${res.status}).`, {
       status: res.status,
+      code: parsed.code,
+      requestId: parsed.requestId,
+      retryable: parsed.retryable,
+      diagnostics: parsed.diagnostics,
       jobId,
       jobToken,
     });
   }
+  const data = await res.json().catch(() => ({}));
   return normalizeJobProgressPayload(data, { jobId, jobToken });
 }
 
@@ -967,19 +1194,31 @@ export async function retryThreeDJob(
   if (jobToken) {
     headers["x-adi-job-token"] = jobToken;
   }
-  const res = await apiFetch(`/api/3d/jobs/${encodeURIComponent(jobId)}/retry`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ jobToken, allowPaid3D: options?.allowPaid3D }),
-  });
-  const data = await res.json().catch(() => ({}));
+  if (options?.allowPaid3D === false) {
+    headers["x-adi-allow-paid-3d"] = "false";
+  }
+  const res = await fetchWithTimeoutAndRetry(
+    `/api/3d/jobs/${encodeURIComponent(jobId)}/retry`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jobToken, allowPaid3D: options?.allowPaid3D }),
+    },
+    { timeoutMs: 25_000, maxRetries: 1, retryBaseDelayMs: 700, externalSignal: options?.signal }
+  );
   if (!res.ok) {
-    throw new ThreeDGenerationError(data?.error || `Failed to retry 3D job (${res.status}).`, {
+    const parsed = await parseErrorPayload(res);
+    throw new ThreeDGenerationError(parsed.message || `Failed to retry 3D job (${res.status}).`, {
       status: res.status,
+      code: parsed.code,
+      requestId: parsed.requestId,
+      retryable: parsed.retryable,
+      diagnostics: parsed.diagnostics,
       jobId,
       jobToken,
     });
   }
+  const data = await res.json().catch(() => ({}));
   const restarted = normalizeJobProgressPayload(data, { jobId, jobToken });
   options?.onProgress?.(restarted);
   return await streamThreeDJob(restarted.jobId, restarted.jobToken || jobToken, {
@@ -1141,13 +1380,15 @@ export async function streamThreeDJob(
     // Otherwise fall through cleanly to HTTP polling fallback
   }
 
-  // Fallback: adaptive HTTP polling
+  // Fallback: adaptive HTTP polling with transient network blip tolerance
   const maxAttempts = 120;
+  let consecutivePollErrors = 0;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (options?.signal?.aborted) {
       throw new ThreeDGenerationError("3D generation was cancelled.", { cancelled: true, jobId, jobToken: currentToken });
     }
-    const waitMs = attempt < 4 ? 1400 : attempt < 15 ? 2200 : 3200;
+    const baseWaitMs = attempt < 4 ? 1400 : attempt < 15 ? 2200 : 3200;
+    const waitMs = consecutivePollErrors > 0 ? Math.min(8000, baseWaitMs * (consecutivePollErrors + 1)) : baseWaitMs;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(resolve, waitMs);
       const onAbort = () => {
@@ -1157,7 +1398,23 @@ export async function streamThreeDJob(
       options?.signal?.addEventListener("abort", onAbort, { once: true });
     });
 
-    const latest = await pollThreeDJobOnce(jobId, currentToken);
+    let latest: ThreeDJobProgress;
+    try {
+      latest = await pollThreeDJobOnce(jobId, currentToken);
+      consecutivePollErrors = 0;
+    } catch (pollErr: any) {
+      const isRetryable =
+        pollErr?.retryable === true ||
+        pollErr?.code === "NETWORK_ERROR" ||
+        pollErr?.code === "REQUEST_TIMEOUT" ||
+        pollErr?.status === 429 ||
+        (typeof pollErr?.status === "number" && pollErr.status >= 500);
+      consecutivePollErrors++;
+      if (!isRetryable || consecutivePollErrors > 6) {
+        throw pollErr;
+      }
+      continue;
+    }
     applyAndNotify(latest);
 
     if (latest.status === "completed") {

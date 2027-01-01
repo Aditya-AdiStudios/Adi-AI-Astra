@@ -661,8 +661,8 @@ export async function inspectSemantics3D(options: {
   const componentAlignment = Math.max(0, 100 - attachmentIssues.length * 15 - spatialFailures * 20);
   const materialQuality = Math.min(100, 55 + distinctMaterials.size * 10);
 
-  // 4. Render multi-angle 3D preview PNGs
-  const { views, renderedAngles } = renderMultiAnglePreviews(options.root, 240);
+  // 4. Render multi-angle 3D preview PNGs (320px for sharper Vision inspection)
+  const { views, renderedAngles } = renderMultiAnglePreviews(options.root, 320);
 
   // 5. Gemini Vision verification across perspective, top, front, and left renders
   let visionVerified = false;
@@ -805,13 +805,32 @@ Critically check:
     ? Math.round(localBaseline * 0.45 + visionScore * 0.55)
     : localBaseline;
 
-  const passed =
-    !isTrivialSingleBox &&
-    criticalFailures === 0 &&
-    spatialFailures === 0 &&
-    aspectPassed &&
-    combinedScore >= 68 &&
-    (!visionVerified || (matchesRequestedObject && silhouetteMatches));
+  // Strict QA scoring bands:
+  // 90-100 Excellent | 80-89 Good | 70-79 Needs improvement | <70 Reject & repair
+  const technicalOk =
+    !isTrivialSingleBox && criticalFailures === 0 && spatialFailures === 0 && aspectPassed;
+
+  let qaStageStatus: SemanticValidationReport["qaStageStatus"];
+  let passed: boolean;
+
+  if (!technicalOk || combinedScore < 70) {
+    qaStageStatus = "semantic_qa_failed";
+    passed = false;
+  } else if (!visionVerified) {
+    // Do NOT silently claim semantic visual QA passed when Vision was unavailable/failed
+    qaStageStatus = "semantic_qa_unverified";
+    passed = true;
+    const unverifiedNote = "Visual AI inspection was unavailable; technical structural checks passed, but visual fidelity is unverified.";
+    if (!silhouetteNotes.includes("unverified")) {
+      silhouetteNotes = `${silhouetteNotes} ${unverifiedNote}`.trim();
+    }
+  } else if (matchesRequestedObject && silhouetteMatches) {
+    qaStageStatus = "semantic_qa_passed";
+    passed = true;
+  } else {
+    qaStageStatus = "semantic_qa_failed";
+    passed = false;
+  }
 
   return {
     passed,
@@ -835,5 +854,6 @@ Critically check:
     materialQuality,
     overallSimilarity: combinedScore,
     attachmentIssues,
+    qaStageStatus,
   };
 }

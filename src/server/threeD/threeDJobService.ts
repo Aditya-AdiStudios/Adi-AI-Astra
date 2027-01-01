@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { analyzeThreeDRequestWithGemini, type Gemini3DReferenceImageInput } from "./gemini3DOrchestrator.js";
 import {
+  cancelFal3DJob,
   fetchFal3DOutput,
   isFalConfigured,
   pollFal3DStatus,
@@ -461,6 +462,7 @@ export async function startThreeDGenerationJob(options: {
   provider?: string;
   quality?: string;
   billingAuthorized?: boolean;
+  requestId?: string;
 }): Promise<{ job: ThreeDJobState; jobToken: string; deduplicated: boolean }> {
   const rawPrompt = String(options.prompt || "").trim();
   const hasRefImage = Boolean(options.referenceImageData && String(options.referenceImageData).trim());
@@ -697,6 +699,11 @@ export async function startThreeDGenerationJob(options: {
         ? "Multi-view 3D Asset"
         : "Image to 3D Asset"),
     enhancedPrompt: rawPrompt || enhancedTitleFallback,
+    requestId: options.requestId,
+    retryCount: 0,
+    heartbeatAt: now,
+    cancelRequested: false,
+    fallbackAttempts: [],
     createdAt: now,
     updatedAt: now,
   };
@@ -1009,15 +1016,27 @@ async function runAsyncJobWorker(params: {
         blenderScript: localRes.blenderScript,
       });
 
+      if (Array.isArray(job.fallbackAttempts) && job.fallbackAttempts.length > 0) {
+        localRes.telemetry.fallbackAttempts = [...job.fallbackAttempts];
+      }
+      localRes.telemetry.requestedProvider = job.providerRequested;
+      localRes.telemetry.finalUrl = saved.modelUrl;
+
       updateStageInJob(job, "final_export", "completed", {
         detail: `Exported ${(saved.fileSize / 1024).toFixed(1)} KB GLB (${localRes.telemetry.componentCount} parts)`,
         provider: localRes.providerLabel,
       });
 
+      const qaLabel =
+        localRes.semanticValidation.qaStageStatus === "semantic_qa_unverified"
+          ? `Tech OK · Visual QA unverified (${localRes.semanticValidation.score}/100)`
+          : `Semantic ${localRes.semanticValidation.score}/100`;
+
       job.status = "completed";
       job.progress = 100;
       job.indeterminateProgress = false;
-      job.statusMessage = `${localRes.providerLabel} ready (${localRes.telemetry.componentCount} parts · Semantic ${localRes.semanticValidation.score}/100)`;
+      job.heartbeatAt = Date.now();
+      job.statusMessage = `${localRes.providerLabel} ready (${localRes.telemetry.componentCount} parts · ${qaLabel})`;
       job.modelId = localRes.modelId;
       job.enhancedPrompt = localRes.enhancedPrompt;
       job.pipelineTelemetry = localRes.telemetry;
@@ -1096,13 +1115,14 @@ async function runAsyncJobWorker(params: {
       costTier: "external-paid",
       costEstimateLabel: "External Cloud API",
       routingReason: routingDecision.rationale,
-      actualProvider: providerUsed === "tripo" ? "Tripo V3.1" : "fal.ai 3D",
+      requestedProvider: job.providerRequested,
+      actualProvider: providerUsed === "tripo" ? "Tripo V3" : "fal.ai 3D",
       toolsExecuted: [
         {
           tool: "astra_3d_planner",
           label: "Astra 3D Planner",
           status: "completed",
-          detail: `${routingDecision.plannerModel} routed job to ${providerUsed === "tripo" ? "Tripo V3.1" : "fal.ai 3D"}.`,
+          detail: `${routingDecision.plannerModel} routed job to ${providerUsed === "tripo" ? "Tripo V3" : "fal.ai 3D"}.`,
           durationMs: 0,
         },
         ...(geminiImages.length > 0
@@ -1111,7 +1131,7 @@ async function runAsyncJobWorker(params: {
                 tool: "astra_image_to_3d" as const,
                 label: "Astra Image-to-3D",
                 status: "completed" as const,
-                detail: `Sent ${geminiImages.length} reference image(s) to ${providerUsed === "tripo" ? "Tripo V3.1" : "fal.ai 3D"}.`,
+                detail: `Sent ${geminiImages.length} reference image(s) to ${providerUsed === "tripo" ? "Tripo V3" : "fal.ai 3D"}.`,
                 durationMs: 0,
               },
             ]
@@ -1123,10 +1143,13 @@ async function runAsyncJobWorker(params: {
       blenderExecutedNatively: false,
       textureGenerationMode: "cloud-baked",
       exportFormatsReady: ["glb", "gltf", "obj", "stl"],
-      inspectionPassed: true,
-      semanticValidationPassed: true,
+      inspectionPassed: false,
+      technicalValidationPassed: false,
+      semanticValidationPassed: false,
+      visionVerified: false,
+      qaStageStatus: "pending",
       semanticScore: 0,
-      componentCount: geminiSpec?.parts?.length || 1,
+      componentCount: geminiSpec?.parts?.length || 0,
     };
     job.pipelineTelemetry = externalTelemetry;
 
@@ -1153,13 +1176,19 @@ async function runAsyncJobWorker(params: {
         job.falRequestId = submitted.requestId;
         job.falStatusUrl = submitted.statusUrl;
         job.falResponseUrl = submitted.responseUrl;
+        job.falCancelUrl = submitted.cancelUrl;
         job.falEndpoint = submitted.endpoint;
         job.modelId = submitted.endpoint;
         job.queuePosition = submitted.queuePosition ?? null;
+        job.heartbeatAt = Date.now();
         job.status = "queued";
         job.progress = 24;
         job.indeterminateProgress = true;
         job.statusMessage = `Queued on fal.ai (${submitted.endpoint})`;
+        if (job.pipelineTelemetry) {
+          job.pipelineTelemetry.queueRequestId = submitted.requestId;
+          job.pipelineTelemetry.modelId = submitted.endpoint;
+        }
       } else {
         const tripoMultiView = params.hasMultiView
           ? {
@@ -1204,9 +1233,16 @@ async function runAsyncJobWorker(params: {
       emitJobEvent(job.jobId, { type: "log", jobId: job.jobId, entry: subLog });
       await persistAndEmitJob(job, "stage");
       startCloudJobMonitorIfNeeded(job.jobId, job.userId);
-    } catch (externalErr: any) {
+      } catch (externalErr: any) {
+      const errMsg = String(externalErr?.message || "Unknown cloud provider error");
+      job.fallbackAttempts = [
+        ...(job.fallbackAttempts || []),
+        { provider: providerUsed, status: "failed", reason: errMsg.slice(0, 260) },
+      ];
+      job.errorCode = externalErr?.code;
+      job.errorStatus = externalErr?.statusCode;
       if (params.providerRequested === "auto" && !params.modeRequiresCloud) {
-        const fallbackMsg = `Cloud ${providerUsed} unavailable (${externalErr?.message || "error"}); switching to local Gemini Procedural 3D ($0).`;
+        const fallbackMsg = `Cloud ${providerUsed} unavailable (${errMsg}); falling back to local Gemini Procedural 3D ($0). Result will NOT be masked as a cloud AI mesh.`;
         const fbLog = appendLogToJob(job, {
           stage: "routing",
           tool: "astra_3d_planner",
@@ -1260,25 +1296,55 @@ async function downloadAndValidateAsset(options: {
   url: string;
   fallbackFormat?: ThreeDJobState["format"];
 }): Promise<{ buffer: Buffer; format: NonNullable<ThreeDJobState["format"]>; vertexCount?: number }> {
-  const response = await fetch(options.url, {
-    method: "GET",
-    signal: AbortSignal.timeout(45000),
-  });
-  if (!response.ok) {
-    throw new Error(`Failed to download generated 3D file (${response.status}).`);
+  let lastError: any = null;
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await fetch(options.url, {
+        method: "GET",
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!response.ok) {
+        const isExpired = response.status === 403 || response.status === 404 || response.status === 410;
+        const err: any = new Error(
+          isExpired
+            ? `Generated 3D asset URL expired or inaccessible (HTTP ${response.status}). Retry generation to obtain a fresh download URL.`
+            : `Failed to download generated 3D file (HTTP ${response.status}).`
+        );
+        err.statusCode = response.status;
+        err.retryable = response.status === 429 || response.status >= 500;
+        if (!err.retryable || attempt === maxAttempts - 1) throw err;
+        lastError = err;
+        await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
+        continue;
+      }
+      const contentType = response.headers.get("content-type") || "";
+      const format = inferFormatFromUrlOrContentType(options.url, contentType, options.fallbackFormat || "glb");
+      const buffer = Buffer.from(await response.arrayBuffer());
+      const validation = validateThreeDBinary(buffer, format);
+      if (!validation.valid) {
+        const err: any = new Error(validation.reason || "Generated 3D file failed mesh integrity validation.");
+        err.code = "INVALID_MESH_BINARY";
+        err.retryable = false;
+        throw err;
+      }
+      return {
+        buffer,
+        format: validation.format,
+        vertexCount: validation.vertexCount,
+      };
+    } catch (err: any) {
+      if (err?.code === "INVALID_MESH_BINARY" || err?.retryable === false) {
+        throw err;
+      }
+      lastError = err;
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 700 * Math.pow(2, attempt)));
+        continue;
+      }
+    }
   }
-  const contentType = response.headers.get("content-type") || "";
-  const format = inferFormatFromUrlOrContentType(options.url, contentType, options.fallbackFormat || "glb");
-  const buffer = Buffer.from(await response.arrayBuffer());
-  const validation = validateThreeDBinary(buffer, format);
-  if (!validation.valid) {
-    throw new Error(validation.reason || "Generated 3D file failed mesh integrity validation.");
-  }
-  return {
-    buffer,
-    format: validation.format,
-    vertexCount: validation.vertexCount,
-  };
+  throw lastError || new Error("Failed to download generated 3D asset.");
 }
 
 async function fetchOptionalThumbnail(url?: string): Promise<Buffer | null> {
@@ -1370,16 +1436,33 @@ export async function pollThreeDJobProgress(options: {
     const statusRes = await pollFal3DStatus(job.falStatusUrl);
     if (statusRes.logs) job.logs = statusRes.logs;
     job.queuePosition = statusRes.queuePosition ?? null;
+    job.heartbeatAt = Date.now();
+    job.lastProviderStatus = statusRes.status;
 
     if (statusRes.status === "FAILED") {
+      const nextRetry = (job.retryCount || 0) + 1;
+      if (statusRes.retryable && nextRetry <= 5) {
+        job.retryCount = nextRetry;
+        job.nextRetryAt = Date.now() + Math.min(20_000, 2000 * Math.pow(2, nextRetry - 1));
+        job.statusMessage = `Temporary fal.ai connection issue (${statusRes.code || "retry"}); retrying poll (${nextRetry}/5)...`;
+        await persistAndEmitJob(job, "progress");
+        return { job, jobToken: signJobResumeToken(job) };
+      }
       job.status = "failed";
       job.indeterminateProgress = false;
       job.error = statusRes.error || "fal.ai generation failed.";
+      job.errorCode = statusRes.code || "PROVIDER_TASK_FAILED";
+      job.errorStatus = statusRes.statusCode;
       job.statusMessage = job.error;
+      if (job.pipelineTelemetry) {
+        job.pipelineTelemetry.failureReason = job.error;
+      }
       updateStageInJob(job, "clay_assembly", "failed", { detail: job.error, provider: "fal" });
       await persistAndEmitJob(job, "error");
       return { job, jobToken: signJobResumeToken(job) };
     }
+    job.retryCount = 0;
+    job.nextRetryAt = undefined;
 
     if (statusRes.status === "IN_QUEUE") {
       job.status = "queued";
@@ -1445,14 +1528,19 @@ export async function pollThreeDJobProgress(options: {
             );
           }
           if (job.pipelineTelemetry) {
-            job.pipelineTelemetry.inspectionPassed = meshCheck.nanVertices === 0 && meshCheck.totalTriangles > 48;
-            job.pipelineTelemetry.semanticValidationPassed = semanticValidation.passed;
+            const techOk = meshCheck.nanVertices === 0 && meshCheck.totalTriangles > 48;
+            job.pipelineTelemetry.inspectionPassed = techOk;
+            job.pipelineTelemetry.technicalValidationPassed = techOk;
+            job.pipelineTelemetry.visionVerified = semanticValidation.visionVerified;
+            job.pipelineTelemetry.qaStageStatus = semanticValidation.qaStageStatus;
+            job.pipelineTelemetry.semanticValidationPassed =
+              semanticValidation.qaStageStatus === "semantic_qa_passed" && semanticValidation.visionVerified;
             job.pipelineTelemetry.semanticScore = semanticValidation.score;
             job.pipelineTelemetry.componentCount = meshCheck.totalMeshes;
             job.pipelineTelemetry.toolsExecuted.push({
               tool: "astra_mesh_inspector",
               label: "Astra Mesh Inspector",
-              status: job.pipelineTelemetry.inspectionPassed ? "completed" : "failed",
+              status: techOk ? "completed" : "failed",
               detail: `${meshCheck.totalMeshes} mesh(es), ${meshCheck.totalTriangles.toLocaleString()} triangles.`,
               durationMs: 0,
             });
@@ -1460,7 +1548,7 @@ export async function pollThreeDJobProgress(options: {
               tool: "astra_semantic_3d_inspector",
               label: "Astra Semantic 3D Inspector",
               status: semanticValidation.passed ? "completed" : "failed",
-              detail: `Score ${semanticValidation.score}/100 — ${semanticValidation.detectedObjectLabel}.`,
+              detail: `Score ${semanticValidation.score}/100 (${semanticValidation.qaStageStatus || "checked"}) — ${semanticValidation.detectedObjectLabel}.`,
               durationMs: 0,
             });
           }
@@ -1552,23 +1640,50 @@ export async function pollThreeDJobProgress(options: {
   try {
     tripoStatus = await pollTripoTask(job.tripoTaskId);
   } catch (pollErr: any) {
+    const nextRetry = (job.retryCount || 0) + 1;
+    if (nextRetry <= 5) {
+      job.retryCount = nextRetry;
+      job.nextRetryAt = Date.now() + Math.min(20_000, 2000 * Math.pow(2, nextRetry - 1));
+      job.heartbeatAt = Date.now();
+      job.statusMessage = `Temporary Tripo status check error; retrying (${nextRetry}/5)...`;
+      await persistAndEmitJob(job, "progress");
+      return { job, jobToken: signJobResumeToken(job) };
+    }
     job.status = "failed";
     job.indeterminateProgress = false;
-    job.error = pollErr?.message || "Tripo V3.1 status error.";
+    job.error = pollErr?.message || "Tripo V3 status error.";
     job.statusMessage = job.error;
     await persistAndEmitJob(job, "error");
     return { job, jobToken: signJobResumeToken(job) };
   }
 
+  job.heartbeatAt = Date.now();
+  job.lastProviderStatus = tripoStatus.status;
+
   if (tripoStatus.status === "failed") {
+    const nextRetry = (job.retryCount || 0) + 1;
+    if (tripoStatus.retryable && nextRetry <= 5) {
+      job.retryCount = nextRetry;
+      job.nextRetryAt = Date.now() + Math.min(20_000, 2000 * Math.pow(2, nextRetry - 1));
+      job.statusMessage = `Temporary Tripo V3 error (${tripoStatus.code || "retry"}); retrying poll (${nextRetry}/5)...`;
+      await persistAndEmitJob(job, "progress");
+      return { job, jobToken: signJobResumeToken(job) };
+    }
     job.status = "failed";
     job.indeterminateProgress = false;
-    job.error = tripoStatus.error || "Tripo V3.1 task failed.";
-    job.statusMessage = job.error || "Tripo V3.1 failed";
+    job.error = tripoStatus.error || "Tripo V3 task failed.";
+    job.errorCode = tripoStatus.code || "PROVIDER_TASK_FAILED";
+    job.errorStatus = tripoStatus.statusCode;
+    job.statusMessage = job.error || "Tripo V3 failed";
+    if (job.pipelineTelemetry) {
+      job.pipelineTelemetry.failureReason = job.error;
+    }
     updateStageInJob(job, "clay_assembly", "failed", { detail: job.error, provider: "tripo" });
     await persistAndEmitJob(job, "error");
     return { job, jobToken: signJobResumeToken(job) };
   }
+  job.retryCount = 0;
+  job.nextRetryAt = undefined;
 
   if (tripoStatus.status !== "success") {
     job.status = tripoStatus.status === "queued" ? "queued" : "generating";
@@ -1632,14 +1747,19 @@ export async function pollThreeDJobProgress(options: {
           );
         }
         if (job.pipelineTelemetry) {
-          job.pipelineTelemetry.inspectionPassed = meshCheck.nanVertices === 0 && meshCheck.totalTriangles > 48;
-          job.pipelineTelemetry.semanticValidationPassed = semanticValidation.passed;
+          const techOk = meshCheck.nanVertices === 0 && meshCheck.totalTriangles > 48;
+          job.pipelineTelemetry.inspectionPassed = techOk;
+          job.pipelineTelemetry.technicalValidationPassed = techOk;
+          job.pipelineTelemetry.visionVerified = semanticValidation.visionVerified;
+          job.pipelineTelemetry.qaStageStatus = semanticValidation.qaStageStatus;
+          job.pipelineTelemetry.semanticValidationPassed =
+            semanticValidation.qaStageStatus === "semantic_qa_passed" && semanticValidation.visionVerified;
           job.pipelineTelemetry.semanticScore = semanticValidation.score;
           job.pipelineTelemetry.componentCount = meshCheck.totalMeshes;
           job.pipelineTelemetry.toolsExecuted.push({
             tool: "astra_mesh_inspector",
             label: "Astra Mesh Inspector",
-            status: job.pipelineTelemetry.inspectionPassed ? "completed" : "failed",
+            status: techOk ? "completed" : "failed",
             detail: `${meshCheck.totalMeshes} mesh(es), ${meshCheck.totalTriangles.toLocaleString()} triangles.`,
             durationMs: 0,
           });
@@ -1647,7 +1767,7 @@ export async function pollThreeDJobProgress(options: {
             tool: "astra_semantic_3d_inspector",
             label: "Astra Semantic 3D Inspector",
             status: semanticValidation.passed ? "completed" : "failed",
-            detail: `Score ${semanticValidation.score}/100 — ${semanticValidation.detectedObjectLabel}.`,
+            detail: `Score ${semanticValidation.score}/100 (${semanticValidation.qaStageStatus || "checked"}) — ${semanticValidation.detectedObjectLabel}.`,
             durationMs: 0,
           });
         }
@@ -1749,6 +1869,12 @@ export async function cancelThreeDJob(options: {
 
   abortJobExecution(job.jobId, "Cancelled by user");
   activeCloudPollers.delete(job.jobId);
+
+  job.cancelRequested = true;
+  if (job.falCancelUrl) {
+    // Best-effort upstream cancellation on fal.ai without blocking or failing local cancel
+    void cancelFal3DJob(job.falCancelUrl);
+  }
 
   job.status = "cancelled";
   job.cancelledAt = Date.now();

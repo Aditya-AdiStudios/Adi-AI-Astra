@@ -777,6 +777,27 @@ export const ThreeDViewer = forwardRef<ThreeDViewerHandle, ThreeDViewerProps>(fu
   const shadowIntensity = controlledShadowIntensity ?? 0.48;
   const [lightAzimuth, setLightAzimuth] = useState(45);
   const [exposure, setExposure] = useState(1.05);
+  const [previewQuality, setPreviewQuality] = useState<"auto" | "high" | "performance">("auto");
+  const isLowRamDevice = useMemo(() => {
+    try {
+      const nav = typeof navigator !== "undefined" ? (navigator as any) : null;
+      return Boolean(nav && typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4);
+    } catch {
+      return false;
+    }
+  }, []);
+  const effectivePerfMode =
+    softwareGl || previewQuality === "performance" || (previewQuality === "auto" && isLowRamDevice);
+  const effectiveDpr: number | [number, number] = effectivePerfMode
+    ? 1
+    : previewQuality === "high"
+    ? [1.5, 2]
+    : [1, 2];
+  const effectiveShadowMapSize: [number, number] = effectivePerfMode
+    ? [512, 512]
+    : previewQuality === "high"
+    ? [2048, 2048]
+    : [1024, 1024];
 
   const isControlledExternally =
     externalModelUrl !== undefined || isGeneratingExternal !== undefined || externalError !== undefined;
@@ -1633,11 +1654,11 @@ export const ThreeDViewer = forwardRef<ThreeDViewerHandle, ThreeDViewerProps>(fu
         {loadedAsset && (
           <>
             <Canvas
-              shadows={!softwareGl}
-              dpr={softwareGl ? 1 : [1, 2]}
+              shadows={!effectivePerfMode}
+              dpr={effectiveDpr}
               gl={{
-                antialias: !softwareGl,
-                powerPreference: "high-performance",
+                antialias: !effectivePerfMode,
+                powerPreference: effectivePerfMode ? "default" : "high-performance",
                 preserveDrawingBuffer: true,
                 toneMapping: THREE.ACESFilmicToneMapping,
                 toneMappingExposure: exposure,
@@ -1676,8 +1697,8 @@ export const ThreeDViewer = forwardRef<ThreeDViewerHandle, ThreeDViewerProps>(fu
                 position={keyLightPosition}
                 intensity={keyIntensity}
                 color={activeLightConfig.keyColor}
-                castShadow={!softwareGl}
-                shadow-mapSize={[1024, 1024]}
+                castShadow={!effectivePerfMode}
+                shadow-mapSize={effectiveShadowMapSize}
                 shadow-bias={-0.0004}
                 shadow-normalBias={0.02}
               />
@@ -1732,14 +1753,14 @@ export const ThreeDViewer = forwardRef<ThreeDViewerHandle, ThreeDViewerProps>(fu
                 </mesh>
               )}
 
-              {!softwareGl && (
+              {!effectivePerfMode && (
                 <ContactShadows
                   position={[0, 0.002, 0]}
                   opacity={Math.max(0, Math.min(1, shadowIntensity))}
                   scale={9}
                   blur={2.1}
                   far={4}
-                  resolution={512}
+                  resolution={previewQuality === "high" ? 512 : 256}
                 />
               )}
 
@@ -2016,6 +2037,33 @@ export const ThreeDViewer = forwardRef<ThreeDViewerHandle, ThreeDViewerProps>(fu
                       {LIGHTING_PRESETS[presetKey].label}
                     </button>
                   ))}
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px] text-slate-400">
+                    <span>Preview Quality</span>
+                    <span className="text-[10px] text-slate-500">Viewport only</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {([
+                      ["auto", "Auto"],
+                      ["high", "High"],
+                      ["performance", "Perf"],
+                    ] as const).map(([modeKey, label]) => (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        onClick={() => setPreviewQuality(modeKey)}
+                        className={`px-1.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          previewQuality === modeKey
+                            ? "bg-cyan-500 text-slate-950 border-cyan-400 font-semibold"
+                            : "bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="space-y-2">

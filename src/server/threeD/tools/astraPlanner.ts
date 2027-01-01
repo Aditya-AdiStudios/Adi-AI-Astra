@@ -272,6 +272,7 @@ export interface PipelineRoutingDecision {
   rationale: string;
   isOrganicOrComplexSculpt: boolean;
   plannerModel: string;
+  requiresCloudUpgrade?: boolean;
 }
 
 const VALID_GEOM_TYPES = new Set<ProceduralGeometryType>([
@@ -499,27 +500,61 @@ export async function selectPipelineAndToolsWithGemini(options: {
     };
   }
 
-  // Fast deterministic routing for known specialized engineering categories
+  const complexCloudPreferredCategories = new Set<ObjectCategoryId>([
+    "quadcopter_drone",
+    "astronomical_telescope",
+    "car_vehicle",
+    "tractor_vehicle",
+    "construction_vehicle",
+    "agricultural_machinery",
+    "heavy_truck_bus",
+    "tracked_vehicle",
+    "helicopter_rotorcraft",
+    "scientific_instrument",
+    "watercraft",
+    "robot",
+    "fixed_wing_aircraft",
+    "spacecraft",
+    "mechanical_assembly",
+    "building_architecture",
+  ]);
+  const isComplexMechanicalOrVehicle = complexCloudPreferredCategories.has(objectCategory);
+
+  // Quality-first routing: route complex vehicles, machinery, aircraft, robots, drones,
+  // and high/ultra prompts to cloud AI 3D mesh providers first when configured & authorized.
+  if (
+    !options.hasReferenceImage &&
+    !options.hasMultiView &&
+    (isComplexMechanicalOrVehicle || isOrganicCreatureOrHuman) &&
+    quality !== "standard" &&
+    (falUsable || tripoUsable)
+  ) {
+    const cloudMethod: AstraPipelineMethod = falUsable ? "gemini-fal" : "gemini-tripo";
+    return {
+      selectedMethod: cloudMethod,
+      costTier: "external-paid",
+      toolsToInvoke: [
+        "astra_3d_planner",
+        "astra_mesh_inspector",
+        "astra_semantic_3d_inspector",
+        "astra_export_studio",
+      ],
+      rationale: `Quality-first routing: ${objectCategory} (quality=${quality}) routed to ${cloudMethod} for realistic detailed 3D mesh synthesis.`,
+      isOrganicOrComplexSculpt: true,
+      plannerModel: "policy-quality-first",
+    };
+  }
+
+  // Fallback local routing when cloud AI is unavailable/unauthorized or quality=standard
   if (objectCategory !== "generic_prop" && !options.hasReferenceImage && !options.hasMultiView) {
-    const wantsBlender =
-      quality !== "standard" &&
-      (objectCategory === "quadcopter_drone" ||
-        objectCategory === "astronomical_telescope" ||
-        objectCategory === "car_vehicle" ||
-        objectCategory === "tractor_vehicle" ||
-        objectCategory === "construction_vehicle" ||
-        objectCategory === "agricultural_machinery" ||
-        objectCategory === "heavy_truck_bus" ||
-        objectCategory === "tracked_vehicle" ||
-        objectCategory === "helicopter_rotorcraft" ||
-        objectCategory === "scientific_instrument" ||
-        objectCategory === "watercraft" ||
-        objectCategory === "robot" ||
-        objectCategory === "fixed_wing_aircraft" ||
-        objectCategory === "spacecraft" ||
-        objectCategory === "mechanical_assembly" ||
-        objectCategory === "building_architecture");
+    const wantsBlender = quality !== "standard" && isComplexMechanicalOrVehicle;
     const selectedMethod: AstraPipelineMethod = wantsBlender ? "gemini-blender" : "gemini-procedural";
+    const cloudMissingNote =
+      quality !== "standard" && (isComplexMechanicalOrVehicle || isOrganicCreatureOrHuman) && !falUsable && !tripoUsable
+        ? options.falConfigured || options.tripoConfigured
+          ? " Cloud AI 3D is configured but paid authorization is disabled; using local procedural assembly. Enable paid 3D for photorealistic AI meshes."
+          : " Cloud AI 3D (FAL_KEY / TRIPO_API_KEY) is not configured; using local procedural assembly as fallback."
+        : "";
     return {
       selectedMethod,
       costTier: "free-local",
@@ -533,9 +568,11 @@ export async function selectPipelineAndToolsWithGemini(options: {
         "astra_mesh_repair",
         "astra_export_studio",
       ],
-      rationale: `Classified subject as ${objectCategory} (quality=${quality}); routed to ${selectedMethod} + Geometry Builder + PBR Texture Studio + Semantic Inspector.`,
+      rationale: `Classified subject as ${objectCategory} (quality=${quality}); routed to ${selectedMethod} + Geometry Builder + PBR Texture Studio + Semantic Inspector.${cloudMissingNote}`,
       isOrganicOrComplexSculpt: isOrganicCreatureOrHuman,
       plannerModel: "policy-routing",
+      requiresCloudUpgrade:
+        quality !== "standard" && (isComplexMechanicalOrVehicle || isOrganicCreatureOrHuman) && !falUsable && !tripoUsable,
     };
   }
 
@@ -665,24 +702,24 @@ Routing & Quality Policy:
     console.warn("[Astra 3D Planner] Fallback routing engaged after Gemini timeout/quota:", lastRoutingError);
   }
 
-  const wantsMechanical =
-    quality !== "standard" &&
-    (objectCategory === "quadcopter_drone" ||
-      objectCategory === "astronomical_telescope" ||
-      objectCategory === "car_vehicle" ||
-      objectCategory === "tractor_vehicle" ||
-      objectCategory === "construction_vehicle" ||
-      objectCategory === "agricultural_machinery" ||
-      objectCategory === "heavy_truck_bus" ||
-      objectCategory === "tracked_vehicle" ||
-      objectCategory === "helicopter_rotorcraft" ||
-      objectCategory === "scientific_instrument" ||
-      objectCategory === "watercraft" ||
-      objectCategory === "robot" ||
-      objectCategory === "fixed_wing_aircraft" ||
-      objectCategory === "spacecraft" ||
-      objectCategory === "mechanical_assembly" ||
-      objectCategory === "building_architecture");
+  if (quality !== "standard" && (isComplexMechanicalOrVehicle || isOrganicCreatureOrHuman) && (falUsable || tripoUsable)) {
+    const cloudMethod: AstraPipelineMethod = falUsable ? "gemini-fal" : "gemini-tripo";
+    return {
+      selectedMethod: cloudMethod,
+      costTier: "external-paid",
+      toolsToInvoke: [
+        "astra_3d_planner",
+        "astra_mesh_inspector",
+        "astra_semantic_3d_inspector",
+        "astra_export_studio",
+      ],
+      rationale: `Quality-first fallback routed ${objectCategory} to ${cloudMethod}.`,
+      isOrganicOrComplexSculpt: true,
+      plannerModel: "policy-quality-first",
+    };
+  }
+
+  const wantsMechanical = quality !== "standard" && isComplexMechanicalOrVehicle;
   const selectedMethod: AstraPipelineMethod = wantsMechanical ? "gemini-blender" : "gemini-procedural";
   return {
     selectedMethod,
@@ -700,6 +737,8 @@ Routing & Quality Policy:
     rationale: `Routed ${objectCategory} to ${selectedMethod} + Geometry Builder + Semantic Inspector.`,
     isOrganicOrComplexSculpt: isOrganicCreatureOrHuman,
     plannerModel: "policy-default",
+    requiresCloudUpgrade:
+      quality !== "standard" && (isComplexMechanicalOrVehicle || isOrganicCreatureOrHuman) && !falUsable && !tripoUsable,
   };
 }
 

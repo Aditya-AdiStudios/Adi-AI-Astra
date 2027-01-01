@@ -57,6 +57,9 @@ interface AiGenerationDockProps {
   onAllowPaidInAutoChange?: (allow: boolean) => void;
   activityDismissed?: boolean;
   onReopenActivity?: () => void;
+  tripoMcpConnected?: boolean;
+  deepReasoning?: boolean;
+  onDeepReasoningChange?: (enabled: boolean) => void;
 }
 
 export function AiGenerationDock({
@@ -93,6 +96,9 @@ export function AiGenerationDock({
   onAllowPaidInAutoChange,
   activityDismissed = false,
   onReopenActivity,
+  tripoMcpConnected = false,
+  deepReasoning = true,
+  onDeepReasoningChange,
 }: AiGenerationDockProps) {
   const [showNegative, setShowNegative] = useState(false);
 
@@ -101,7 +107,14 @@ export function AiGenerationDock({
     id: ThreeDProviderId;
     label: string;
     costLabel: string;
-  }> = [{ id: "auto", label: "Auto Smart Router", costLabel: "Free Local First" }];
+  }> = [
+    { id: "auto", label: "Astra Auto", costLabel: "Smart Router" },
+    {
+      id: "tripo-mcp",
+      label: "Tripo Studio (Connected Account)",
+      costLabel: tripoMcpConnected ? "Free Studio Credits" : "Connect in Settings",
+    },
+  ];
 
   if (capabilities?.providers["gemini-procedural"]?.available) {
     providerOptions.push({
@@ -267,6 +280,21 @@ export function AiGenerationDock({
                 </button>
               ))}
             </div>
+
+            {provider === "tripo-mcp" && onDeepReasoningChange && (
+              <label
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-teal-500/35 bg-teal-500/10 text-[10px] font-medium text-teal-700 dark:text-teal-300 cursor-pointer select-none"
+                title="Run 12-stage Astra Deep Reasoning planner before submitting to Tripo Studio MCP"
+              >
+                <input
+                  type="checkbox"
+                  checked={deepReasoning}
+                  onChange={(e) => onDeepReasoningChange(e.target.checked)}
+                  className="accent-teal-500 w-3 h-3"
+                />
+                <span>Deep Reasoning</span>
+              </label>
+            )}
 
             {provider === "auto" && capabilities?.billingEstimate?.cloudAvailable && onAllowPaidInAutoChange && (
               <label

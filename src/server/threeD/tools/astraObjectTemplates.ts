@@ -83,7 +83,7 @@ export function classifyObjectCategory(prompt: string, hintCategory?: string): O
   if (/\b(boat|yacht|ship|speedboat|cruiser|sailboat|submarine|catamaran|ferry|watercraft|kayak)\b/.test(text)) {
     return "watercraft";
   }
-  if (/\b(sports?\s*car|supercar|coupe|sedan|suv|race\s*car|car|vehicle|automobile|motorcycle|motorbike|scooter|bike)\b/.test(text)) {
+  if (/\b(jeep|off-?road|4x4|humvee|wrangler|land\s*rover|defender|military\s*vehicle|armored\s*suv|sports?\s*car|supercar|coupe|sedan|suv|race\s*car|car|vehicle|automobile|motorcycle|motorbike|scooter|bike)\b/.test(text)) {
     return "car_vehicle";
   }
   if (/\b(robot|humanoid|android|cyborg|mech|mecha|automaton|droid)\b/.test(text)) {
@@ -1113,8 +1113,10 @@ function buildCarVehicleTemplate(
   prompt: string,
   pipeline: AstraPipelineMethod
 ): ProceduralAssemblyBlueprint {
-  const isMotorcycle = /\b(motorcycle|motorbike|chopper|scooter)\b/.test(prompt.toLowerCase());
-  const paintHex = inferColorFromPrompt(prompt, "#c81e2b");
+  const lower = prompt.toLowerCase();
+  const isMotorcycle = /\b(motorcycle|motorbike|chopper|scooter)\b/.test(lower);
+  const isMilitaryOrOffroad = /\b(jeep|off-?road|4x4|humvee|wrangler|land\s*rover|defender|military|armored|army|tactical)\b/.test(lower);
+  const paintHex = inferColorFromPrompt(prompt, isMilitaryOrOffroad ? "#4b5538" : "#c81e2b");
 
   if (isMotorcycle) {
     const materials: ProceduralMaterialSpec[] = [
@@ -1154,6 +1156,151 @@ function buildCarVehicleTemplate(
       components,
       preferredPipeline: pipeline,
       routingRationale: "Motorcycle template selected with ground-aligned tires and articulated steering fork.",
+    };
+  }
+
+  if (isMilitaryOrOffroad) {
+    const materials: ProceduralMaterialSpec[] = [
+      makeMat("olive_armor", "Matte Tactical Armor Paint", paintHex, 0.62, 0.24, "painted_metal"),
+      makeMat("chassis_steel", "Heavy Chassis Steel", "#242830", 0.52, 0.78, "rustic_iron"),
+      makeMat("tire_rubber", "All-Terrain Tread Rubber", "#14161a", 0.9, 0.04, "rubber_tread"),
+      makeMat("steel_rim", "Stamped Steel Wheel Rim", "#3f463c", 0.38, 0.85, "brushed_metal"),
+      makeMat("windshield_glass", "Armored Tinted Glass", "#1f3448", 0.08, 0.16, "glass_optic", { opacity: 0.42, clearcoat: 0.9 }),
+      makeMat("seat_canvas", "Heavy Canvas Seat Fabric", "#383429", 0.86, 0.03, "fabric"),
+      makeMat("roof_canvas", "Tactical Canvas Soft-Top", "#464838", 0.88, 0.02, "fabric"),
+      makeMat("trim_dark", "Black Rubber & Bumper Trim", "#1a1d22", 0.72, 0.15, "anodized"),
+      makeMat("exhaust_metal", "Exhaust Pipe Steel", "#5c6066", 0.42, 0.88, "brushed_metal"),
+      makeMat("headlight_lamp", "Halogen Headlight Optic", "#fef9c3", 0.08, 0.1, "glass_optic", {
+        emissiveHex: "#fef08a",
+        emissiveIntensity: 1.4,
+      }),
+      makeMat("taillight_lamp", "Red Tail Lamp", "#dc2626", 0.16, 0.1, "glass_optic", {
+        emissiveHex: "#ef4444",
+        emissiveIntensity: 1.25,
+      }),
+    ];
+
+    const wheelR = 0.44;
+    const wheelW = 0.3;
+    const chassisY = 0.56;
+    const components: ProceduralComponentSpec[] = [
+      // Undercarriage Ladder Chassis Frame
+      comp("chassis_frame", "Ladder_Chassis_Frame", "beveled_panel", "chassis_steel", [0, chassisY, 0], [0, 0, 0], { width: 1.28, height: 0.16, depth: 3.46, bevel: 0.02 }, { role: "primary", semanticRole: "body" }),
+      // Front & Rear Solid Axles + Suspension Differentials
+      comp("axle_front", "Front_Solid_Axle", "cylinder", "chassis_steel", [0, wheelR, 1.18], [0, 0, 90], { radius: 0.065, height: 1.62, segments: 18 }, { role: "secondary", semanticRole: "suspension" }),
+      comp("axle_rear", "Rear_Solid_Axle", "cylinder", "chassis_steel", [0, wheelR, -1.16], [0, 0, 90], { radius: 0.065, height: 1.62, segments: 18 }, { role: "secondary", semanticRole: "suspension" }),
+      comp("diff_front", "Front_Differential_Housing", "sphere", "chassis_steel", [0.12, 0, 0], [0, 0, 0], { radius: 0.13, segments: 16 }, { parentId: "axle_front", role: "accent", semanticRole: "suspension" }),
+      comp("diff_rear", "Rear_Differential_Housing", "sphere", "chassis_steel", [0, 0, 0], [0, 0, 0], { radius: 0.14, segments: 16 }, { parentId: "axle_rear", role: "accent", semanticRole: "suspension" }),
+
+      // Lower Armored Tub / Body Shell
+      comp("body_tub", "Armored_Body_Tub", "beveled_panel", "olive_armor", [0, 0.3, -0.22], [0, 0, 0], { width: 1.68, height: 0.48, depth: 2.98, bevel: 0.04 }, { parentId: "chassis_frame", role: "primary", semanticRole: "body" }),
+      // Sculpted Flat-Top Tapered Hood
+      comp("engine_hood", "Armored_Engine_Hood", "loft", "olive_armor", [0, 0.52, 1.06], [0, 0, 0], {
+        segments: 20,
+        loftSections: [
+          { z: -0.62, y: 0.04, width: 1.48, height: 0.38, bevelRatio: 0.16 },
+          { z: 0.0, y: 0.02, width: 1.42, height: 0.36, bevelRatio: 0.18 },
+          { z: 0.58, y: -0.02, width: 1.24, height: 0.32, bevelRatio: 0.2 },
+        ],
+      }, { parentId: "chassis_frame", role: "primary", semanticRole: "body" }),
+
+      // Slatted Front Grille Panel
+      comp("front_grille", "Front_Slatted_Grille", "beveled_panel", "olive_armor", [0, 0.44, 1.68], [0, 0, 0], { width: 1.22, height: 0.42, depth: 0.08, bevel: 0.02 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+      ...([-0.36, -0.24, -0.12, 0, 0.12, 0.24, 0.36].map((gx, i) =>
+        comp(`grille_slot_${i}`, `Grille_Vent_Slat_${i + 1}`, "box", "chassis_steel", [gx, 0, 0.045], [0, 0, 0], { width: 0.048, height: 0.26, depth: 0.02 }, { parentId: "front_grille", role: "accent", semanticRole: "body" })
+      )),
+
+      // Heavy Steel Front Winch Bumper + Winch Drum + Rear Bumper
+      comp("front_bumper", "Heavy_Front_Winch_Bumper", "beveled_panel", "chassis_steel", [0, 0.08, 1.82], [0, 0, 0], { width: 1.82, height: 0.16, depth: 0.24, bevel: 0.025 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "bumper" }),
+      comp("front_winch", "Front_Recovery_Winch", "cylinder", "exhaust_metal", [0, 0.12, 0.06], [0, 0, 90], { radius: 0.085, height: 0.36, segments: 18 }, { parentId: "front_bumper", role: "accent", semanticRole: "bumper" }),
+      comp("bull_bar", "Front_Brush_Guard", "tube", "chassis_steel", [0, 0.18, 0.08], [0, 0, 0], { tubeRadius: 0.028, curvePoints: [[-0.58, -0.06, -0.04], [-0.46, 0.36, 0.02], [0.46, 0.36, 0.02], [0.58, -0.06, -0.04]] }, { parentId: "front_bumper", role: "accent", semanticRole: "bumper" }),
+      comp("rear_bumper", "Heavy_Rear_Bumper", "beveled_panel", "chassis_steel", [0, 0.08, -1.8], [0, 0, 0], { width: 1.8, height: 0.16, depth: 0.2, bevel: 0.02 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "bumper" }),
+
+      // Flared Wheel Arches / Fenders
+      comp("fender_fr", "Wheel_Fender_Front_Right", "beveled_panel", "olive_armor", [0.84, 0.42, 1.18], [0, 0, -4], { width: 0.36, height: 0.08, depth: 0.96, bevel: 0.02 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+      comp("fender_fl", "Wheel_Fender_Front_Left", "beveled_panel", "olive_armor", [-0.84, 0.42, 1.18], [0, 0, 4], { width: 0.36, height: 0.08, depth: 0.96, bevel: 0.02 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+      comp("fender_rr", "Wheel_Fender_Rear_Right", "beveled_panel", "olive_armor", [0.84, 0.44, -1.16], [0, 0, 0], { width: 0.28, height: 0.12, depth: 0.96, bevel: 0.02 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+      comp("fender_rl", "Wheel_Fender_Rear_Left", "beveled_panel", "olive_armor", [-0.84, 0.44, -1.16], [0, 0, 0], { width: 0.28, height: 0.12, depth: 0.96, bevel: 0.02 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+
+      // Windshield Frame + Armored Glass + Roll Cage + Canvas Soft-Top Roof
+      comp("windshield_frame", "Windshield_Frame", "beveled_panel", "olive_armor", [0, 0.88, 0.42], [-18, 0, 0], { width: 1.56, height: 0.56, depth: 0.08, bevel: 0.02 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+      comp("windshield_glass_l", "Windshield_Glass_Left", "beveled_panel", "windshield_glass", [-0.36, 0.02, 0.02], [0, 0, 0], { width: 0.62, height: 0.4, depth: 0.05, bevel: 0.01 }, { parentId: "windshield_frame", role: "secondary", semanticRole: "glass" }),
+      comp("windshield_glass_r", "Windshield_Glass_Right", "beveled_panel", "windshield_glass", [0.36, 0.02, 0.02], [0, 0, 0], { width: 0.62, height: 0.4, depth: 0.05, bevel: 0.01 }, { parentId: "windshield_frame", role: "secondary", semanticRole: "glass" }),
+      comp("cab_roll_cage", "Tubular_Roll_Cage", "cab_frame", "chassis_steel", [0, 0.88, -0.58], [0, 0, 0], { width: 1.5, height: 0.66, depth: 1.92, windowInset: 0.08 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+      comp("roof_canopy", "Canvas_Hardtop_Roof", "beveled_panel", "roof_canvas", [0, 1.21, -0.58], [0, 0, 0], { width: 1.56, height: 0.1, depth: 2.04, bevel: 0.03 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "body" }),
+      comp("side_windows", "Side_Cabin_Glass", "beveled_panel", "windshield_glass", [0, 0.9, -0.55], [0, 0, 0], { width: 1.48, height: 0.44, depth: 1.56, bevel: 0.015 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "glass" }),
+
+      // Doors + Handles + Side Mirrors
+      comp("door_right", "Door_Panel_Right", "beveled_panel", "olive_armor", [0.85, 0.44, -0.02], [0, 0, 0], { width: 0.06, height: 0.52, depth: 0.94, bevel: 0.018 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "door" }),
+      comp("door_left", "Door_Panel_Left", "beveled_panel", "olive_armor", [-0.85, 0.44, -0.02], [0, 0, 0], { width: 0.06, height: 0.52, depth: 0.94, bevel: 0.018 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "door" }),
+      comp("door_handle_r", "Door_Handle_Right", "box", "trim_dark", [0.04, 0.12, -0.26], [0, 0, 0], { width: 0.035, height: 0.04, depth: 0.14 }, { parentId: "door_right", role: "fastener", semanticRole: "door" }),
+      comp("door_handle_l", "Door_Handle_Left", "box", "trim_dark", [-0.04, 0.12, -0.26], [0, 0, 0], { width: 0.035, height: 0.04, depth: 0.14 }, { parentId: "door_left", role: "fastener", semanticRole: "door" }),
+      comp("mirror_r", "Side_Mirror_Right", "beveled_panel", "trim_dark", [0.96, 0.72, 0.34], [0, -10, 0], { width: 0.14, height: 0.2, depth: 0.05, bevel: 0.01 }, { parentId: "chassis_frame", role: "accent", semanticRole: "body" }),
+      comp("mirror_l", "Side_Mirror_Left", "beveled_panel", "trim_dark", [-0.96, 0.72, 0.34], [0, 10, 0], { width: 0.14, height: 0.2, depth: 0.05, bevel: 0.01 }, { parentId: "chassis_frame", role: "accent", semanticRole: "body" }),
+
+      // Interior Seats, Dashboard & Steering Wheel
+      comp("seat_front_r", "Driver_Seat_Right", "beveled_panel", "seat_canvas", [0.36, 0.56, -0.14], [-8, 0, 0], { width: 0.44, height: 0.52, depth: 0.44, bevel: 0.03 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "interior" }),
+      comp("seat_front_l", "Driver_Seat_Left", "beveled_panel", "seat_canvas", [-0.36, 0.56, -0.14], [-8, 0, 0], { width: 0.44, height: 0.52, depth: 0.44, bevel: 0.03 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "interior" }),
+      comp("seat_rear_bench", "Rear_Bench_Seat", "beveled_panel", "seat_canvas", [0, 0.54, -0.96], [-6, 0, 0], { width: 1.24, height: 0.48, depth: 0.44, bevel: 0.03 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "interior" }),
+      comp("dashboard", "Instrument_Dashboard", "beveled_panel", "chassis_steel", [0, 0.58, 0.34], [0, 0, 0], { width: 1.38, height: 0.2, depth: 0.26, bevel: 0.02 }, { parentId: "chassis_frame", role: "accent", semanticRole: "interior" }),
+      comp("steering_wheel", "Steering_Wheel", "torus", "trim_dark", [-0.36, 0.68, 0.18], [-28, 0, 0], { radius: 0.16, tubeRadius: 0.022, segments: 20 }, { parentId: "chassis_frame", role: "accent", semanticRole: "interior" }),
+
+      // Round Military Headlights, Tail Lamps, Exhaust Pipe, Jerry Can & Radio Antenna
+      comp("headlight_r", "Headlight_Round_Right", "cylinder", "headlight_lamp", [0.46, 0.48, 1.72], [90, 0, 0], { radius: 0.105, height: 0.06, segments: 20 }, { parentId: "chassis_frame", role: "accent", semanticRole: "light" }),
+      comp("headlight_l", "Headlight_Round_Left", "cylinder", "headlight_lamp", [-0.46, 0.48, 1.72], [90, 0, 0], { radius: 0.105, height: 0.06, segments: 20 }, { parentId: "chassis_frame", role: "accent", semanticRole: "light" }),
+      comp("taillight_r", "Taillight_Right", "beveled_panel", "taillight_lamp", [0.64, 0.44, -1.72], [0, 0, 0], { width: 0.18, height: 0.12, depth: 0.06, bevel: 0.01 }, { parentId: "chassis_frame", role: "accent", semanticRole: "light" }),
+      comp("taillight_l", "Taillight_Left", "beveled_panel", "taillight_lamp", [-0.64, 0.44, -1.72], [0, 0, 0], { width: 0.18, height: 0.12, depth: 0.06, bevel: 0.01 }, { parentId: "chassis_frame", role: "accent", semanticRole: "light" }),
+      comp("exhaust_pipe", "Side_Exhaust_Pipe", "tube", "exhaust_metal", [0.58, -0.06, -0.6], [0, 0, 0], { tubeRadius: 0.04, curvePoints: [[0, 0.05, 1.1], [0.06, 0, 0.2], [0.1, -0.02, -0.8], [0.18, -0.04, -1.12]] }, { parentId: "chassis_frame", role: "accent", semanticRole: "exhaust" }),
+      comp("jerry_can", "Rear_Fuel_Jerry_Can", "beveled_panel", "olive_armor", [-0.54, 0.46, -1.8], [0, 0, 0], { width: 0.3, height: 0.42, depth: 0.16, bevel: 0.02 }, { parentId: "chassis_frame", role: "accent", semanticRole: "body" }),
+      comp("radio_antenna", "Whip_Radio_Antenna", "cylinder", "chassis_steel", [-0.72, 1.12, -1.52], [0, 0, 0], { radiusTop: 0.008, radiusBottom: 0.018, height: 1.32, segments: 10 }, { parentId: "chassis_frame", role: "fastener", semanticRole: "body" }),
+
+      // Rear-Mounted Full-Size Spare Tire
+      comp("spare_tire", "Spare_Wheel_Tire", "treaded_tire", "tire_rubber", [0.18, 0.52, -1.86], [90, 0, 0], { radius: wheelR * 0.9, innerRadius: wheelR * 0.5, height: wheelW * 0.85, lugCount: 16, lugHeight: 0.026 }, { parentId: "chassis_frame", role: "secondary", semanticRole: "wheel" }),
+      comp("spare_rim", "Spare_Wheel_Rim", "wheel_rim", "steel_rim", [0, 0, 0], [0, 0, 0], { radius: wheelR * 0.52, height: wheelW * 0.55, spokeCount: 6, dishDepth: 0.06 }, { parentId: "spare_tire", role: "accent", semanticRole: "wheel" }),
+    ];
+
+    // 4 Heavy All-Terrain Treaded Wheels + Steel Rims resting flush on y = 0
+    const jeepWheels: Array<{ key: string; label: string; x: number; z: number }> = [
+      { key: "fr", label: "Front_Right", x: 0.88, z: 1.18 },
+      { key: "fl", label: "Front_Left", x: -0.88, z: 1.18 },
+      { key: "rr", label: "Rear_Right", x: 0.88, z: -1.16 },
+      { key: "rl", label: "Rear_Left", x: -0.88, z: -1.16 },
+    ];
+    for (const w of jeepWheels) {
+      components.push(
+        comp(
+          `wheel_${w.key}`,
+          `Wheel_Tire_${w.label}`,
+          "treaded_tire",
+          "tire_rubber",
+          [w.x, wheelR, w.z],
+          [0, 0, 90],
+          { radius: wheelR, innerRadius: wheelR * 0.54, height: wheelW, lugCount: 18, lugHeight: 0.032 },
+          { role: "secondary", semanticRole: "wheel", groundContact: true }
+        ),
+        comp(
+          `rim_${w.key}`,
+          `Steel_Rim_${w.label}`,
+          "wheel_rim",
+          "steel_rim",
+          [0, 0, 0],
+          [0, 0, 0],
+          { radius: wheelR * 0.56, height: wheelW * 0.62, spokeCount: 6, dishDepth: 0.07 },
+          { parentId: `wheel_${w.key}`, role: "accent", semanticRole: "wheel" }
+        )
+      );
+    }
+
+    return {
+      title: "Military 4x4 Tactical Jeep",
+      category: "military_jeep",
+      objectCategory: "car_vehicle",
+      summary: "Heavy-duty 4x4 military jeep with ladder chassis, solid axles & differentials, slatted grille, winch bumper & brush guard, armored hood, split windshield, roll cage, canvas roof, doors with handles & mirrors, seats, dashboard, exhaust, jerry can, spare tire, and 4 all-terrain treaded wheels.",
+      overallDimensions: { width: 2.08, height: 1.88, depth: 3.92 },
+      materials,
+      components,
+      preferredPipeline: pipeline,
+      routingRationale: "Dedicated military jeep / 4x4 off-road template with realistic suspension, slatted grille, winch bumper, full cabin interior, spare tire, and ground-aligned treaded tires.",
     };
   }
 

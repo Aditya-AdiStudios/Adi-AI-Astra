@@ -580,17 +580,23 @@ export async function runLocalAstraMultiToolPipeline(options: {
         routingReason: options.routingReason,
         toolsExecuted,
         correctionAttempts,
+        repairAttempts: correctionAttempts,
         maxCorrectionAttempts: MAX_CORRECTION_ATTEMPTS,
         blenderScriptGenerated: Boolean(blenderScript),
         blenderExecutedNatively: false,
         textureGenerationMode: "none",
         exportFormatsReady: [],
         inspectionPassed: meshReport.passed,
-        semanticValidationPassed: semanticReport.passed,
+        technicalValidationPassed: meshReport.passed,
+        semanticValidationPassed: false,
+        visionVerified: semanticReport.visionVerified,
+        qaStageStatus: "semantic_qa_failed",
         semanticScore: semanticReport.score,
         componentCount: meshReport.totalMeshes,
         validationFailed: true,
         suggestedProviders: ["gemini-fal", "gemini-tripo"],
+        actualProvider: options.method === "gemini-blender" ? "Gemini + Blender 3D (local compiler)" : "Gemini Procedural 3D",
+        failureReason: missingList.slice(0, 3).join("; ") || semanticReport.silhouetteNotes,
       };
 
       throw new ThreeDValidationError({
@@ -706,6 +712,13 @@ export async function runLocalAstraMultiToolPipeline(options: {
       `Validated GLB (${(glbBuffer.length / 1024).toFixed(1)} KB, ${meshReport.totalMeshes} parts).`
     );
 
+    const honestProviderLabel =
+      options.method === "gemini-blender"
+        ? blenderExecutedNatively
+          ? "Gemini + Blender 3D (Native CLI)"
+          : "Gemini + Blender Script (Local Mesh Compiler)"
+        : "Gemini Procedural 3D";
+
     const telemetry: AstraPipelineTelemetry = {
       selectedMethod: options.method,
       costTier: "free-local",
@@ -713,15 +726,26 @@ export async function runLocalAstraMultiToolPipeline(options: {
       routingReason: options.routingReason,
       toolsExecuted,
       correctionAttempts,
+      repairAttempts: correctionAttempts,
       maxCorrectionAttempts: MAX_CORRECTION_ATTEMPTS,
       blenderScriptGenerated: Boolean(blenderScript),
       blenderExecutedNatively,
       textureGenerationMode: "procedural-pbr",
       exportFormatsReady: ["glb", "gltf", "obj", "stl"],
       inspectionPassed: meshReport.passed,
-      semanticValidationPassed: semanticReport.passed,
+      technicalValidationPassed: meshReport.passed,
+      semanticValidationPassed:
+        semanticReport.qaStageStatus === "semantic_qa_passed" && semanticReport.visionVerified,
+      visionVerified: semanticReport.visionVerified,
+      qaStageStatus:
+        semanticReport.qaStageStatus ||
+        (semanticReport.visionVerified && semanticReport.passed
+          ? "semantic_qa_passed"
+          : "semantic_qa_unverified"),
       semanticScore: semanticReport.score,
       componentCount: meshReport.totalMeshes,
+      actualProvider: honestProviderLabel,
+      modelId: `${plannerModel}+${options.method}`,
     };
 
     return {
@@ -737,7 +761,7 @@ export async function runLocalAstraMultiToolPipeline(options: {
       telemetry,
       blenderScript,
       modelId: `${plannerModel}+${options.method}`,
-      providerLabel: options.method === "gemini-blender" ? "Gemini + Blender 3D" : "Gemini Procedural 3D",
+      providerLabel: honestProviderLabel,
     };
   } finally {
     disposeSceneResources(root);
