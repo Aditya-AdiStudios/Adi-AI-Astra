@@ -76,13 +76,13 @@ async function run() {
 
   // 2. Natural-language intent detector
   await test('Intent detector classifies creation, edit, convert, PDF, and project intents', () => {
-    assert.equal(detectFileIntent('Create a professional PDF report about solar energy').intent, 'CREATE_FILE');
-    assert.equal(detectFileIntent('Convert this DOCX file to PDF').intent, 'CONVERT_FILE');
-    assert.equal(detectFileIntent('Merge these two PDF files together').intent, 'MERGE_FILES');
-    assert.equal(detectFileIntent('Split report.pdf pages 1-2').intent, 'SPLIT_FILE');
-    assert.equal(detectFileIntent('Compress my large PDF document').intent, 'COMPRESS_FILE');
-    assert.equal(detectFileIntent('Build a multi-file React starter project zip').intent, 'GENERATE_PROJECT');
-    assert.equal(detectFileIntent('Update the second slide of deck.pptx').intent, 'EDIT_FILE');
+    assert.equal(detectFileIntent('Create a professional PDF report about solar energy').operation, 'create');
+    assert.equal(detectFileIntent('Convert this DOCX file to PDF').operation, 'convert');
+    assert.equal(detectFileIntent('Merge these two PDF files together').operation, 'merge_pdf');
+    assert.equal(detectFileIntent('Split report.pdf pages 1-2').operation, 'split_pdf');
+    assert.equal(detectFileIntent('Compress my large PDF document').operation, 'compress_pdf');
+    assert.equal(detectFileIntent('Build a multi-file React starter project zip').operation, 'create_zip');
+    assert.equal(detectFileIntent('Update the second slide of deck.pptx').operation, 'edit');
   });
 
   // 3. Styled PDF generation

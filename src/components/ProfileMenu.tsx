@@ -19,6 +19,7 @@ import { ModelsCatalogSection } from './ModelsCatalogSection';
 import { SecurityPrivacyView } from './SecurityPrivacyView';
 import { ModelTrainingCard } from './ModelTrainingCard';
 import { SkillsSettingsCard } from './SkillsSettingsCard';
+import { CelebrationPreferencesSection } from './CelebrationPreferencesSection';
 import { RELEASE_METADATA, RELEASE_CHANGELOG, type ReleaseChangelogEntry } from '../shared/releaseInfo';
 
 interface ProfileMenuProps {
@@ -939,6 +940,9 @@ export default function ProfileMenu({
                     </div>
                   </div>
                 </div>
+
+                {/* Location-based Experiences & Daily Companion */}
+                <CelebrationPreferencesSection userId={user?.uid} isDarkMode={isDarkMode} />
 
                 {/* Adaptive Personalization & Model Training */}
                 <ModelTrainingCard userId={user?.uid} isDarkMode={isDarkMode} />

@@ -571,17 +571,17 @@ export async function readFilePaginated(
 
   if (record.ext.toLowerCase() === '.ods') {
     const zip = await JSZip.loadAsync(fs.readFileSync(absPath));
-    const xml = (await zip.file('content.xml')?.async('string')) || '';
+    const xml: string = (await zip.file('content.xml')?.async('string')) || '';
     const tables: Array<{ name: string; headers: string[]; rows: string[][] }> = [];
     const lines: string[] = [];
-    const tableBlocks = xml.match(/<table:table\b[\s\S]*?<\/table:table>/gi) || [];
-    tableBlocks.forEach((tbl, tIdx) => {
+    const tableBlocks: string[] = xml.match(/<table:table\b[\s\S]*?<\/table:table>/gi) || [];
+    tableBlocks.forEach((tbl: string, tIdx: number) => {
       const nameMatch = tbl.match(/table:name="([^"]+)"/i);
       const sheetName = nameMatch ? nameMatch[1] : `Sheet${tIdx + 1}`;
-      const rowMatches = tbl.match(/<table:table-row\b[\s\S]*?<\/table:table-row>/gi) || [];
+      const rowMatches: string[] = tbl.match(/<table:table-row\b[\s\S]*?<\/table:table-row>/gi) || [];
       const sheetRows: string[][] = [];
       for (const rowXml of rowMatches) {
-        const cellMatches = rowXml.match(/<table:table-cell\b[\s\S]*?(?:\/>|<\/table:table-cell>)/gi) || [];
+        const cellMatches: string[] = rowXml.match(/<table:table-cell\b[\s\S]*?(?:\/>|<\/table:table-cell>)/gi) || [];
         const vals = cellMatches.map((c) => stripXmlTags(c).replace(/\s+/g, ' ').trim());
         if (vals.some(Boolean)) {
           sheetRows.push(vals);

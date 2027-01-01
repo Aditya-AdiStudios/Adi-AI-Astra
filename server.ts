@@ -106,6 +106,8 @@ async function startServer() {
     { createNotificationRoutes },
     { startNotificationScheduler, startLifecycleScheduler },
     { createMailRoutes },
+    { createCelebrationRoutes },
+    { startCelebrationScheduler },
   ] = await Promise.all([
     import("./src/server/plugins/pluginRoutes.js"),
     import("./src/server/codexRoutes.js"),
@@ -143,6 +145,8 @@ async function startServer() {
     import("./src/server/notifications/notificationRoutes.js"),
     import("./src/server/notifications/notificationService.js"),
     import("./src/server/routes/mailRoutes.js"),
+    import("./src/server/celebrations/celebrationRoutes.js"),
+    import("./src/server/celebrations/celebrationNotificationService.js"),
   ]).catch((err) => {
     bootstrapError = err instanceof Error ? err : new Error(String(err));
     isBootstrapped = true;
@@ -211,8 +215,10 @@ async function startServer() {
   app.use(createAuteRoutes({ authAdmin: resolvedAuthAdmin }));
   app.use(createNotificationRoutes({ authAdmin: resolvedAuthAdmin }));
   app.use(createMailRoutes({ authAdmin: resolvedAuthAdmin, dbAdmin }));
+  app.use(createCelebrationRoutes({ authAdmin: resolvedAuthAdmin }));
   startNotificationScheduler();
   startLifecycleScheduler({ authAdmin: resolvedAuthAdmin, dbAdmin });
+  startCelebrationScheduler({ authAdmin: resolvedAuthAdmin });
 
   // =========================================================================
   // Codex 2.0 Autonomous Coding Agent & Multi-Framework Sandbox Routes

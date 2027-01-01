@@ -37,6 +37,58 @@ import {
   performLiveWebSearch,
 } from "../core/webSearch.js";
 import { MODEL_NOT_FOUND_COOLDOWN_MS } from "../config/limits.js";
+import { detectCelebrationQueryIntent } from "../../shared/celebrations.js";
+import { getLocalDateParts } from "../celebrations/locationContextService.js";
+import { getOccasionsForWindow } from "../celebrations/occasionDiscoveryService.js";
+
+async function maybeBuildCelebrationContextBlock(contents: any): Promise<string | null> {
+  try {
+    const latestText = extractLatestUserText(contents);
+    const intent = detectCelebrationQueryIntent(latestText);
+    if (!intent.isCelebrationQuery) return null;
+
+    const tz = "Asia/Kolkata";
+    const parts = getLocalDateParts(tz);
+    const location = {
+      permissionMode: "disabled" as const,
+      countryCode: "IN",
+      country: "India",
+      state: intent.mentionedRegion || "",
+      city: "",
+      timezone: tz,
+      source: intent.mentionedRegion ? ("profile_manual" as const) : ("default" as const),
+      updatedAt: Date.now(),
+    };
+
+    const windowDays = intent.wantsToday ? 7 : 30;
+    const data = await Promise.race([
+      getOccasionsForWindow({
+        todayKey: parts.dateKey,
+        windowDays: windowDays as 7 | 15 | 30,
+        location,
+        allowLiveSearch: false,
+      }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+
+    if (!data || data.occasions.length === 0) {
+      return `[ADI CELEBRATION CONTEXT — Today is ${parts.dateKey} (${tz}). Verify moon-dependent dates carefully and mark unconfirmed dates as tentative.]`;
+    }
+
+    const lines = data.occasions.slice(0, 12).map((o) => {
+      const status = o.confidence === "tentative" ? "Tentative (moon-dependent)" : o.confidence === "confirmed" ? "Confirmed" : "Scheduled";
+      return `- ${o.date}: ${o.name} (${o.locationRelevance}) — ${status}. ${o.shortDescription}`;
+    });
+
+    return [
+      `[ADI CELEBRATION & DATE CONTEXT — Today is ${parts.dateKey} (${tz})${intent.mentionedRegion ? `, Region focus: ${intent.mentionedRegion}` : ""}]`,
+      "Use these verified upcoming dates accurately. For moon-dependent festivals marked Tentative, note that exact dates depend on moon sighting. Never assume the user's religion.",
+      ...lines,
+    ].join("\n");
+  } catch {
+    return null;
+  }
+}
 
 interface ContentsMediaInfo {
   hasVideo: boolean;
@@ -276,6 +328,11 @@ export function createGeminiRoutes(): Router {
         }
         reqConfig.tools = reqConfig.tools.filter((t: any) => !t.googleSearch);
         if (reqConfig.tools.length === 0) delete reqConfig.tools;
+      }
+
+      const celebrationCtxBlock = await maybeBuildCelebrationContextBlock(requestContents);
+      if (celebrationCtxBlock) {
+        requestContents = appendSearchContextToContents(requestContents, celebrationCtxBlock);
       }
 
       const rawList = Array.from(
@@ -795,6 +852,11 @@ export function createGeminiRoutes(): Router {
         if (sanitizedConfig.tools.length === 0) delete sanitizedConfig.tools;
         hasGoogleSearch = false;
         switchedToLiveSearch = true;
+      }
+
+      const streamCelebrationCtxBlock = await maybeBuildCelebrationContextBlock(effectiveContents);
+      if (streamCelebrationCtxBlock) {
+        effectiveContents = appendSearchContextToContents(effectiveContents, streamCelebrationCtxBlock);
       }
 
       let droppedMaxOutputTokens = false;

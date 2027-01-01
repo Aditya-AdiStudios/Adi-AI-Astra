@@ -70,6 +70,7 @@ import VoiceOutputPlayer from "./components/VoiceOutputPlayer";
 import ErrorBoundary from "./components/ErrorBoundary";
 import SettingsModal from "./components/SettingsModal";
 import ProfileMenu from "./components/ProfileMenu";
+import { fetchCelebrationDashboard } from "./services/celebrationsClient";
 import CodexMode from "./components/CodexMode";
 import { normalizeVoiceId } from "./utils/voice";
 import { unlockCallAudio } from "./utils/callSounds";
@@ -1004,6 +1005,52 @@ export default function App() {
   const [isTemporaryChat, setIsTemporaryChat] = useState(false);
   const isTemporaryChatRef = useRef(false);
   isTemporaryChatRef.current = isTemporaryChat;
+
+  useEffect(() => {
+    if (isTemporaryChat) return;
+    let active = true;
+    fetchCelebrationDashboard({ days: 7, userName: userName || "" })
+      .then((res) => {
+        if (!active) return;
+        const primary = res.todayOccasions?.[0];
+        if (!primary) return;
+        const featured = res.featuredGreeting;
+        const lower = primary.name.toLowerCase();
+        const fallbackTitle = lower.includes("new year")
+          ? "Happy New Year, {firstName}!"
+          : lower.includes("christmas")
+          ? "Merry Christmas, {firstName}!"
+          : lower.includes("eid")
+          ? "Eid Mubarak, {firstName}!"
+          : `Happy ${primary.name}, {firstName}!`;
+        const cleanTitle = (featured?.shortTitle || fallbackTitle)
+          .replace(/^\s*\[|\]\s*$/g, "")
+          .trim();
+        const cleanSubtitle = (featured?.greetingText || primary.shortDescription)
+          .split(/\n+/)
+          .filter(Boolean)
+          .slice(featured?.greetingText ? 1 : 0)
+          .join(" ")
+          .trim() || featured?.greetingText || primary.shortDescription;
+
+        const nextGreeting = GreetingManager.applyCelebrationGreeting(userName, {
+          id: primary.id,
+          title: cleanTitle,
+          subtitle: cleanSubtitle,
+          emoji: primary.emoji,
+          dateKey: res.dateKey,
+        });
+        if (nextGreeting) {
+          setGreeting(nextGreeting);
+        }
+      })
+      .catch(() => {
+        // Silent fail: keep existing GreetingManager greeting intact
+      });
+    return () => {
+      active = false;
+    };
+  }, [userName, isTemporaryChat]);
   const [tempChatMode, setTempChatMode] = useState<'personalized' | 'unpersonalized'>('unpersonalized');
   const [isTempChatSettingsOpen, setIsTempChatSettingsOpen] = useState(false);
 
@@ -4588,7 +4635,18 @@ export default function App() {
                               color: 'transparent'
                             }}
                           >
-                            {greeting.title}
+                            {greeting.isCelebration && greeting.emoji
+                              ? greeting.title.replace(greeting.emoji, '').trim()
+                              : greeting.title}
+                            {greeting.isCelebration && greeting.emoji && (
+                              <span
+                                aria-hidden="true"
+                                className="inline-block ml-2"
+                                style={{ WebkitTextFillColor: 'initial', color: 'initial' }}
+                              >
+                                {greeting.emoji}
+                              </span>
+                            )}
                           </h1>
                           <h3
                             className={`text-xl sm:text-2xl md:text-3xl font-medium tracking-tight ${

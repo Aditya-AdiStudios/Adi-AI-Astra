@@ -5,6 +5,7 @@ import {
   BarChart3,
   Bell,
   BellOff,
+  CalendarHeart,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -54,6 +55,7 @@ import {
 
 const CATEGORY_ICONS: Record<NotificationCategory, React.ComponentType<{ className?: string }>> = {
   codex: Code2,
+  celebrations: CalendarHeart,
   group_chats: Users,
   health: HeartPulse,
   library: Library,

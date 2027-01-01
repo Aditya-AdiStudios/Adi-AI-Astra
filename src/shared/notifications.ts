@@ -1,4 +1,5 @@
 export type NotificationCategory =
+  | "celebrations"
   | "codex"
   | "group_chats"
   | "health"
@@ -30,6 +31,60 @@ export interface NotificationCategoryDefinition {
 }
 
 export const NOTIFICATION_CATEGORIES: NotificationCategoryDefinition[] = [
+  {
+    id: "celebrations",
+    label: "Celebrations & Special Days",
+    description: "Festival greetings and special occasion notifications for New Year, Makar Sankranti, Holi, Diwali, Chhath Puja, and more.",
+    defaultEnabled: true,
+    defaultPush: true,
+    defaultInApp: true,
+    defaultSound: true,
+    defaultVibration: false,
+    subEvents: [
+      {
+        key: "festival_greetings",
+        label: "Festival greetings",
+        description: "Personalized wishes on major festivals like Makar Sankranti, Holi, Diwali, Chhath Puja, Eid, and Christmas.",
+        defaultEnabled: true,
+      },
+      {
+        key: "national_occasions",
+        label: "National occasions",
+        description: "Greetings on New Year, Republic Day, Independence Day, Gandhi Jayanti, and national observances.",
+        defaultEnabled: true,
+      },
+      {
+        key: "international_days",
+        label: "International observances",
+        description: "Notable worldwide awareness and celebration days.",
+        defaultEnabled: false,
+      },
+      {
+        key: "daily_morning",
+        label: "Daily morning greetings",
+        description: "Friendly good morning message at your preferred time.",
+        defaultEnabled: false,
+      },
+      {
+        key: "english_practice",
+        label: "English practice reminders",
+        description: "Daily conversation topic and word-of-the-day nudges.",
+        defaultEnabled: false,
+      },
+      {
+        key: "motivation",
+        label: "Motivational messages",
+        description: "Short daily encouragement and study motivation.",
+        defaultEnabled: false,
+      },
+      {
+        key: "upcoming_reminders",
+        label: "Upcoming festival reminders",
+        description: "Advance heads-up reminders you choose to schedule.",
+        defaultEnabled: false,
+      },
+    ],
+  },
   {
     id: "codex",
     label: "Codex",
