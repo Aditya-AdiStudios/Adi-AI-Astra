@@ -2,9 +2,12 @@ import crypto from 'crypto';
 import path from 'path';
 import type JSZip from 'jszip';
 import {
+  detectDangerousBinarySignature,
+  detectMimeBySignature,
   extractExtension,
   isBlockedExecutableExtension,
   isBlockedUploadExtension,
+  normalizeMimeType,
   resolveFormatFromFilename,
 } from '../../shared/fileFormatRegistry.js';
 
@@ -12,6 +15,7 @@ export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 export const MAX_ZIP_ENTRIES = 500;
 export const MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
 export const MAX_ZIP_COMPRESSION_RATIO = 120;
+export const MAX_ZIP_DEPTH = 3;
 export const SIGNED_DOWNLOAD_DEFAULT_TTL_MS = 15 * 60 * 1000;
 
 let ephemeralFallbackSecret: string | null = null;
@@ -68,7 +72,7 @@ export function sanitizeSafeRelativePath(rawEntryPath: string): string {
 export function validateUploadedFile(
   filename: string,
   sizeBytes: number,
-  options?: { allowScripts?: boolean; maxBytes?: number }
+  options?: { allowScripts?: boolean; maxBytes?: number; buffer?: Uint8Array }
 ): { safeFilename: string; ext: string; mimeType: string } {
   const safeFilename = sanitizeSafeFilename(filename);
   const ext = extractExtension(safeFilename);
@@ -78,33 +82,69 @@ export function validateUploadedFile(
   if (options?.allowScripts ? isBlockedExecutableExtension(safeFilename) : isBlockedUploadExtension(safeFilename)) {
     throw new Error(`File type ".${ext || 'unknown'}" is blocked from upload for security reasons.`);
   }
+  if (options?.buffer && options.buffer.length >= 4) {
+    const danger = detectDangerousBinarySignature(options.buffer);
+    if (danger) {
+      throw new Error(`Upload rejected for "${safeFilename}": detected disguised ${danger}.`);
+    }
+  }
   const spec = resolveFormatFromFilename(safeFilename);
-  return { safeFilename, ext: spec.ext, mimeType: spec.mimeType };
+  let mimeType = spec.mimeType;
+  if (options?.buffer && options.buffer.length >= 4) {
+    const sigMime = detectMimeBySignature(options.buffer);
+    if (sigMime) {
+      if (sigMime === 'application/zip' && /\.(docx|xlsx|pptx|odt|ods|odp|epub)$/i.test(safeFilename)) {
+        mimeType = spec.mimeType;
+      } else if (sigMime === 'application/x-ole-storage' && /\.(doc|xls|ppt)$/i.test(safeFilename)) {
+        mimeType = spec.mimeType;
+      } else if (sigMime === 'video/mp4' && /\.m4a$/i.test(safeFilename)) {
+        mimeType = 'audio/mp4';
+      } else if (spec.category === 'other' || spec.mimeType === 'application/octet-stream') {
+        mimeType = normalizeMimeType(sigMime);
+      }
+    }
+  }
+  return { safeFilename, ext: spec.ext, mimeType: normalizeMimeType(mimeType) };
 }
 
 export function inspectZipSafety(
   zip: JSZip,
   compressedSizeBytes: number,
-  limits?: { maxEntries?: number; maxUncompressedBytes?: number; maxRatio?: number }
-): { entries: Array<{ name: string; dir: boolean; uncompressedSize: number }>; totalUncompressed: number } {
+  limits?: { maxEntries?: number; maxUncompressedBytes?: number; maxRatio?: number; maxDepth?: number }
+): { entries: Array<{ name: string; dir: boolean; uncompressedSize: number; depth: number }>; totalUncompressed: number } {
   const maxEntries = limits?.maxEntries ?? MAX_ZIP_ENTRIES;
   const maxUncompressed = limits?.maxUncompressedBytes ?? MAX_ZIP_UNCOMPRESSED_BYTES;
   const maxRatio = limits?.maxRatio ?? MAX_ZIP_COMPRESSION_RATIO;
+  const maxDepth = limits?.maxDepth ?? MAX_ZIP_DEPTH;
 
   const files = Object.values(zip.files);
   if (files.length > maxEntries) throw new Error(`ZIP archive rejected: contains ${files.length} entries (limit is ${maxEntries}).`);
 
   let totalUncompressed = 0;
-  const entries: Array<{ name: string; dir: boolean; uncompressedSize: number }> = [];
+  const entries: Array<{ name: string; dir: boolean; uncompressedSize: number; depth: number }> = [];
   for (const entry of files) {
-    const safeName = sanitizeSafeRelativePath(entry.name.replace(/\/+$/, '') || 'entry');
+    const rawName = String(entry.name || '');
+    const normalizedRaw = rawName.replace(/\\/g, '/');
+    if (
+      normalizedRaw.startsWith('/') ||
+      /^[a-zA-Z]:/.test(normalizedRaw) ||
+      normalizedRaw.split('/').includes('..')
+    ) {
+      throw new Error(`ZIP archive rejected: unsafe path "${rawName}".`);
+    }
+    const safeName = sanitizeSafeRelativePath(rawName.replace(/\/+$/, '') || 'entry');
+    const depth = safeName.split('/').length;
+    // Allow reasonable directory nesting for projects while guarding against zip-nesting bombs
+    if (depth > Math.max(12, maxDepth * 4)) {
+      throw new Error(`ZIP archive rejected: path nesting exceeds maximum depth (${depth}).`);
+    }
     const dataMeta = (entry as any)._data;
     const uncompressedSize = typeof dataMeta?.uncompressedSize === 'number' ? dataMeta.uncompressedSize : 0;
     totalUncompressed += Math.max(0, uncompressedSize);
     if (totalUncompressed > maxUncompressed) {
       throw new Error(`ZIP archive rejected: uncompressed size exceeds ${Math.round(maxUncompressed / (1024 * 1024))} MB limit.`);
     }
-    entries.push({ name: entry.dir ? `${safeName}/` : safeName, dir: entry.dir, uncompressedSize });
+    entries.push({ name: entry.dir ? `${safeName}/` : safeName, dir: entry.dir, uncompressedSize, depth });
   }
   if (compressedSizeBytes > 0 && totalUncompressed > 10 * 1024 * 1024) {
     const ratio = totalUncompressed / compressedSizeBytes;

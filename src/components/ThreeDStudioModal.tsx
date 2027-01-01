@@ -129,9 +129,11 @@ import { TripoMcpConfirmModal } from "./threeD/TripoMcpConfirmModal";
 import {
   cancelTripoMcpTask,
   getTripoMcpStatus,
+  inspectTripoMcpModel,
   planTripoMcpGeneration,
   pollTripoMcpTask,
   startTripoMcpGeneration,
+  type TripoDeepReasoningBlueprint,
   type TripoPlanResponse,
   type TripoVisualInspectionReport,
 } from "../services/tripoMcpService";
@@ -301,6 +303,7 @@ export function ThreeDStudioModal({
   const lastAppliedPreviewUrlRef = useRef<string | null>(null);
   const activeJobRef = useRef<{ jobId: string; jobToken: string } | null>(null);
   const activeTripoMcpTaskRef = useRef<string | null>(null);
+  const lastTripoBlueprintRef = useRef<TripoDeepReasoningBlueprint | null>(null);
   const [tripoMcpConnected, setTripoMcpConnected] = useState(false);
   const [deepReasoning, setDeepReasoning] = useState(true);
   const [tripoPlan, setTripoPlan] = useState<TripoPlanResponse | null>(null);
@@ -1088,6 +1091,7 @@ export function ThreeDStudioModal({
           referenceImageData: referenceDataUri,
         });
         setTripoMcpConnected(plan.connected);
+        lastTripoBlueprintRef.current = plan.blueprint;
         setLiveProgress(null);
         setIsGenerating(false);
         if (
@@ -1099,6 +1103,7 @@ export function ThreeDStudioModal({
           plan.recommendedOption.estimatedCredits <= plan.autoApproveMaxCredits
         ) {
           await handleConfirmTripoMcp({
+            planToken: plan.planToken,
             selectedModel: plan.recommendedOption.id,
             optimizedPrompt: plan.blueprint.optimizedPrompt,
             estimatedCredits: plan.recommendedOption.estimatedCredits,
@@ -1214,8 +1219,73 @@ export function ThreeDStudioModal({
     }
   };
 
+  const runPostDownloadTripoInspection = useCallback(
+    async (modelRecord: StoredThreeDModel, promptText: string) => {
+      try {
+        await new Promise((r) => setTimeout(r, 1500));
+        const dataUrl = viewerRef.current?.captureThumbnailDataUrl() || "";
+        const telemetry = modelRecord.pipelineTelemetry;
+        const report = await inspectTripoMcpModel({
+          modelId: modelRecord.id,
+          prompt: promptText,
+          blueprint: lastTripoBlueprintRef.current,
+          renderedViews: dataUrl ? [{ angle: "3/4 front", dataUri: dataUrl }] : [],
+          meshStats: {
+            vertexCount: modelRecord.vertexCount,
+            meshCount: telemetry?.componentCount,
+            format: modelRecord.format,
+          },
+        });
+        setTripoInspection(report);
+        const passed = report.overallAssessment === "pass" && report.visionVerified;
+        const patchRecord = (m: StoredThreeDModel): StoredThreeDModel =>
+          m.id === modelRecord.id
+            ? {
+                ...m,
+                pipelineTelemetry: m.pipelineTelemetry
+                  ? {
+                      ...m.pipelineTelemetry,
+                      inspectionPassed: passed,
+                      semanticValidationPassed: passed,
+                      visionVerified: report.visionVerified,
+                      qaStageStatus:
+                        report.overallAssessment === "pass"
+                          ? "semantic_qa_passed"
+                          : report.overallAssessment === "needs_improvement"
+                          ? "semantic_qa_warning"
+                          : "semantic_qa_unverified",
+                    }
+                  : m.pipelineTelemetry,
+              }
+            : m;
+        setSavedModels((prev) => prev.map(patchRecord));
+        setSessionHistory((prev) => prev.map(patchRecord));
+        setActiveModelRecord((prev) => (prev ? patchRecord(prev) : prev));
+      } catch {
+        setTripoInspection({
+          inspected: false,
+          visionVerified: false,
+          overallAssessment: "unverified",
+          summary: "Post-download visual inspection could not be completed; model remains unverified.",
+          objectIdentity: "Unverified",
+          silhouetteCheck: "Unverified",
+          componentPresence: "Unverified",
+          proportionsCheck: "Unverified",
+          geometryQuality: "Unverified",
+          surfaceAndMaterials: "Unverified",
+          missingOrDisconnectedParts: [],
+          defects: [],
+          targetedImprovements: [],
+          viewsAnalyzed: [],
+        });
+      }
+    },
+    []
+  );
+
   const handleConfirmTripoMcp = useCallback(
     async (payload: {
+      planToken?: string;
       selectedModel: string;
       optimizedPrompt: string;
       estimatedCredits: number;
@@ -1247,6 +1317,7 @@ export function ThreeDStudioModal({
 
       try {
         const started = await startTripoMcpGeneration({
+          planToken: payload.planToken,
           prompt,
           optimizedPrompt: payload.optimizedPrompt,
           negativePrompt,
@@ -1267,6 +1338,7 @@ export function ThreeDStudioModal({
           setIsGenerating(false);
           setTripoSubmitting(false);
           setMobileTab("none");
+          void runPostDownloadTripoInspection(started.modelRecord, payload.optimizedPrompt || prompt);
           return;
         }
 
@@ -1284,6 +1356,7 @@ export function ThreeDStudioModal({
             setSessionHistory((prev) => [polled.modelRecord!, ...prev]);
             setLiveProgress(null);
             setMobileTab("none");
+            void runPostDownloadTripoInspection(polled.modelRecord, payload.optimizedPrompt || prompt);
             return;
           }
           if (polled.status === "failed") {
@@ -1320,7 +1393,7 @@ export function ThreeDStudioModal({
         setIsGenerating(false);
       }
     },
-    [loadModelIntoWorkspace, negativePrompt, prompt, quality]
+    [loadModelIntoWorkspace, negativePrompt, prompt, quality, runPostDownloadTripoInspection]
   );
 
   const handleCancelGenerate = useCallback(() => {

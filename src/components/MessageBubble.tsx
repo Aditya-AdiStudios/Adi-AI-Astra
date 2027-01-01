@@ -19,14 +19,50 @@ import { APP_FULL_VERSION } from "../utils/versionCheck";
 import { RELEASE_METADATA } from "../shared/releaseInfo";
 import { useResolvedMediaState, useResolvedMediaUrl } from "../hooks/useResolvedMediaUrl";
 
+import { matchMediaMetadata } from "../services/attachmentPipeline";
+
+function formatBubbleDuration(seconds?: number): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)}:${(total % 60).toString().padStart(2, "0")}`;
+}
+
+function getBubbleFileVisual(fileName: string, mimeType?: string) {
+  const lower = (fileName || "").toLowerCase();
+  const mime = (mimeType || "").toLowerCase();
+  const ext = lower.includes(".") ? lower.split(".").pop() || "" : "";
+  if (ext === "pdf" || mime === "application/pdf") {
+    return { Icon: FileText, colorClass: "text-rose-500" };
+  }
+  if (["zip", "7z", "tar", "gz", "tgz", "rar"].includes(ext) || mime.includes("zip") || mime.includes("tar") || mime.includes("gzip") || mime.includes("7z")) {
+    return { Icon: FileArchive, colorClass: "text-amber-500" };
+  }
+  if (["xlsx", "xls", "csv", "tsv", "ods"].includes(ext) || mime.includes("spreadsheet") || mime.includes("excel") || mime === "text/csv") {
+    return { Icon: FileSpreadsheet, colorClass: "text-emerald-600" };
+  }
+  if (["pptx", "ppt", "odp"].includes(ext) || mime.includes("presentation") || mime.includes("powerpoint")) {
+    return { Icon: Presentation, colorClass: "text-orange-500" };
+  }
+  if (["doc", "docx", "odt", "rtf", "epub"].includes(ext) || mime.includes("wordprocessing") || mime === "application/msword") {
+    return { Icon: FileText, colorClass: "text-blue-600" };
+  }
+  if (["js", "jsx", "ts", "tsx", "mjs", "py", "java", "c", "cpp", "h", "cs", "go", "rs", "rb", "php", "sql", "html", "htm", "css", "scss", "json", "xml", "yaml", "yml", "toml", "sh", "bash", "zsh", "kt", "swift"].includes(ext)) {
+    return { Icon: Code2, colorClass: "text-indigo-500" };
+  }
+  return { Icon: FileText, colorClass: "text-slate-500" };
+}
+
 const ResolvedAttachmentItem: React.FC<{
   att: string;
   isImage: boolean;
   isVideo: boolean;
   isAudio: boolean;
   fileName: string;
+  mimeType?: string;
+  thumbnailURL?: string;
+  durationSeconds?: number;
   onImageClick: (rawUrl: string) => void;
-}> = ({ att, isImage, isVideo, isAudio, fileName, onImageClick }) => {
+}> = ({ att, isImage, isVideo, isAudio, fileName, mimeType, thumbnailURL, durationSeconds, onImageClick }) => {
   const { url: resolved, loading, error, retry } = useResolvedMediaState(att, { thumbnail: isImage });
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -34,39 +70,61 @@ const ResolvedAttachmentItem: React.FC<{
     setImgFailed(false);
   }, [att, resolved]);
 
-  const src = resolved || (att.startsWith("idb-") || att.startsWith("/api/files/") ? "" : att);
+  const src = resolved || (att.startsWith("idb-") || att.startsWith("/api/files/") || att.startsWith("local-att:") ? "" : att);
+  const durationLabel = formatBubbleDuration(durationSeconds);
 
   if (isVideo) {
     return (
-      <div className="flex flex-col gap-1 w-48 rounded-xl border border-premium-border bg-black/40 overflow-hidden shadow">
-        {src ? (
-          <video src={src} controls className="w-full h-28 object-cover bg-black" />
-        ) : (
-          <div className={`w-full h-28 bg-black/60 flex items-center justify-center ${loading ? "animate-pulse" : ""}`}>
-            {error && (
-              <button
-                type="button"
-                onClick={(e) => { e.stopPropagation(); retry(); }}
-                className="text-[10px] px-2 py-1 rounded bg-white/15 text-white cursor-pointer"
-              >
-                Retry
-              </button>
-            )}
-          </div>
-        )}
-        <span className="text-[10px] text-premium-text-dim px-2 pb-1 truncate">{fileName}</span>
+      <div className="flex flex-col w-40 shrink-0 gap-1">
+        <div className="relative w-40 h-24 rounded-2xl border border-premium-border/60 bg-black/50 overflow-hidden shadow-sm">
+          {src ? (
+            <video src={src} poster={thumbnailURL} controls className="w-full h-full object-cover bg-black" />
+          ) : thumbnailURL ? (
+            <>
+              <img src={thumbnailURL} alt={fileName} className="w-full h-full object-cover opacity-80" />
+              <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+                <Play className="w-5 h-5 text-white fill-current" />
+              </div>
+            </>
+          ) : (
+            <div className={`w-full h-full bg-black/60 flex items-center justify-center ${loading ? "animate-pulse" : ""}`}>
+              {error ? (
+                <button
+                  type="button"
+                  onClick={(e) => { e.stopPropagation(); retry(); }}
+                  className="text-[10px] px-2 py-1 rounded-full bg-white/15 text-white cursor-pointer"
+                >
+                  Retry
+                </button>
+              ) : (
+                <Play className="w-5 h-5 text-white/70" />
+              )}
+            </div>
+          )}
+          {durationLabel && !src && (
+            <span className="absolute bottom-1 left-1.5 px-1.5 py-0.5 rounded bg-black/65 text-[9px] font-semibold text-white">
+              {durationLabel}
+            </span>
+          )}
+        </div>
+        <span className="text-[11px] text-premium-text-dim truncate">{fileName}</span>
       </div>
     );
   }
 
   if (isAudio) {
     return (
-      <div className="flex flex-col gap-1 w-56 p-2 rounded-xl border border-premium-border bg-premium-surface shadow">
-        <div className="flex items-center gap-2">
-          <Music className="w-4 h-4 text-premium-blue shrink-0" />
-          <span className="text-xs text-premium-text font-medium truncate">{fileName}</span>
+      <div className="flex flex-col gap-1.5 w-52 p-2.5 rounded-2xl border border-premium-border/70 bg-premium-surface/80 shadow-sm">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 rounded-xl bg-violet-500/15 flex items-center justify-center shrink-0">
+            <Music className="w-3.5 h-3.5 text-violet-500" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] text-premium-text font-medium truncate">{fileName}</div>
+            {durationLabel && <div className="text-[9px] text-premium-text-dim">{durationLabel}</div>}
+          </div>
         </div>
-        {src && <audio src={src} controls className="w-full h-8 mt-1" />}
+        {src && <audio src={src} controls className="w-full h-7" />}
       </div>
     );
   }
@@ -74,60 +132,75 @@ const ResolvedAttachmentItem: React.FC<{
   if (isImage) {
     const failed = imgFailed || error;
     return (
-      <div
-        className="w-24 h-24 rounded-lg border-2 border-premium-blue overflow-hidden relative cursor-pointer group/att bg-black/30"
-        onClick={() => {
-          if (failed) {
-            setImgFailed(false);
-            retry();
-          } else {
-            onImageClick(att);
-          }
-        }}
-      >
-        {failed ? (
-          <div className="w-full h-full flex flex-col items-center justify-center gap-1 p-1 text-center text-gray-300 bg-slate-900/90">
-            <AlertCircle className="w-4 h-4 text-amber-400" />
-            <span className="text-[9px] leading-tight">Preview unavailable</span>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setImgFailed(false);
-                retry();
-              }}
-              className="text-[9px] px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25 text-white cursor-pointer"
-            >
-              Retry
-            </button>
-          </div>
-        ) : src ? (
-          <img
-            src={src}
-            alt={fileName || "Attachment"}
-            className="w-full h-full object-cover transition-transform group-hover/att:scale-105"
-            loading="lazy"
-            onError={() => setImgFailed(true)}
-          />
-        ) : (
-          <div className={`w-full h-full bg-white/5 ${loading ? "animate-pulse" : ""}`} />
-        )}
-        <div className="absolute bottom-0 w-full bg-premium-blue text-[8px] text-white text-center font-bold py-0.5 uppercase">
-          IMAGE
+      <div className="flex flex-col w-[76px] sm:w-[84px] shrink-0">
+        <div
+          className="w-[76px] h-[76px] sm:w-[84px] sm:h-[84px] rounded-2xl border border-black/10 dark:border-white/10 overflow-hidden relative cursor-pointer group/att bg-black/10 dark:bg-white/5 shadow-sm"
+          onClick={() => {
+            if (failed) {
+              setImgFailed(false);
+              retry();
+            } else {
+              onImageClick(att);
+            }
+          }}
+          title={fileName || "View image"}
+        >
+          {failed ? (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-1 p-1 text-center text-gray-300 bg-slate-900/85">
+              <AlertCircle className="w-4 h-4 text-amber-400" />
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setImgFailed(false);
+                  retry();
+                }}
+                className="text-[9px] px-1.5 py-0.5 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : src ? (
+            <img
+              src={src}
+              alt={fileName || "Attachment"}
+              className="w-full h-full object-cover transition-transform duration-200 group-hover/att:scale-105"
+              loading="lazy"
+              onError={() => setImgFailed(true)}
+            />
+          ) : (
+            <div className={`w-full h-full bg-white/10 ${loading ? "animate-pulse" : ""}`} />
+          )}
         </div>
+        {fileName && fileName !== "Attachment" && (
+          <span className="mt-1 text-[11px] text-premium-text-dim truncate leading-tight" title={fileName}>
+            {fileName}
+          </span>
+        )}
       </div>
     );
   }
 
+  const visual = getBubbleFileVisual(fileName, mimeType);
+  const TileIcon = visual.Icon;
+
   return (
     <a
       href={src || "#"}
-      target="_blank"
+      target={src ? "_blank" : undefined}
       rel="noopener noreferrer"
-      className="flex items-center gap-2 p-2 rounded-xl border border-premium-border bg-premium-surface text-premium-text hover:bg-premium-border/30 transition-colors shadow-sm"
+      onClick={(e) => {
+        if (!src) e.preventDefault();
+      }}
+      title={fileName}
+      className="flex flex-col w-[76px] sm:w-[84px] shrink-0 group/file"
     >
-      <FileText className="w-5 h-5 text-premium-blue shrink-0" />
-      <span className="text-xs font-medium truncate max-w-[140px]">{fileName}</span>
+      <div className="w-[76px] h-[76px] sm:w-[84px] sm:h-[84px] rounded-2xl border border-black/5 dark:border-white/10 bg-[#f3f3f3] dark:bg-[#2a2d3a] flex items-center justify-center shadow-sm transition-colors group-hover/file:bg-[#e8e8e8] dark:group-hover/file:bg-[#333747]">
+        <TileIcon className={`w-7 h-7 ${visual.colorClass}`} strokeWidth={1.75} />
+      </div>
+      <span className="mt-1 text-[11px] font-medium text-premium-text truncate leading-tight">
+        {fileName}
+      </span>
     </a>
   );
 };
@@ -170,6 +243,10 @@ import {
   Search,
   AlertCircle,
   Archive,
+  FileArchive,
+  FileSpreadsheet,
+  Presentation,
+  Play,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { Message, ChatSession, WebSource, FileArtifact, AgentEvent, MediaMetadata } from "../types";
@@ -3243,14 +3320,14 @@ const MessageBubble = ({
             }`}
           >
             {message.attachments && message.attachments.length > 0 && (
-              <div className="flex gap-2 mb-4 flex-wrap">
+              <div className="flex gap-2.5 mb-3 flex-wrap items-start">
                 {message.attachments.filter(att => !att.includes("PHN2ZyB4bX")).map((att, idx) => {
-                  const matchedMeta = message.mediaItems?.find(m => m.downloadURL === att || (m.mediaId && att.includes(m.mediaId)));
+                  const matchedMeta = matchMediaMetadata(att, message.mediaItems);
                   const mime = (matchedMeta?.mimeType || "").toLowerCase();
-                  const isImage = matchedMeta?.type === "image" || mime.startsWith("image/") || att.startsWith("idb-img:") || att.startsWith("data:image/") || /\.(png|jpg|jpeg|webp|gif|svg)($|\?)/i.test(att);
-                  const isVideo = matchedMeta?.type === "video" || mime.startsWith("video/") || att.startsWith("data:video/") || /\.(mp4|webm|mov|m4v)($|\?)/i.test(att);
-                  const isAudio = matchedMeta?.type === "audio" || mime.startsWith("audio/") || att.startsWith("data:audio/") || /\.(mp3|wav|ogg|m4a)($|\?)/i.test(att);
-                  const fileName = matchedMeta?.fileName || (att.split("/").pop()?.split("?")[0] || "Attachment");
+                  const isImage = matchedMeta?.type === "image" || mime.startsWith("image/") || att.startsWith("idb-img:") || att.startsWith("data:image/") || /\.(png|jpg|jpeg|webp|gif|svg|bmp|heic|heif|tiff?|avif)($|\?)/i.test(att);
+                  const isVideo = matchedMeta?.type === "video" || mime.startsWith("video/") || att.startsWith("data:video/") || /\.(mp4|webm|mov|m4v|mkv|avi)($|\?)/i.test(att);
+                  const isAudio = matchedMeta?.type === "audio" || mime.startsWith("audio/") || att.startsWith("data:audio/") || /\.(mp3|wav|ogg|m4a|aac|flac|opus|wma)($|\?)/i.test(att);
+                  const fileName = matchedMeta?.fileName || (att.startsWith("data:") || att.startsWith("blob:") || att.startsWith("local-att:") ? "Attachment" : (att.split("/").pop()?.split("?")[0] || "Attachment"));
 
                   return (
                     <ResolvedAttachmentItem
@@ -3260,6 +3337,9 @@ const MessageBubble = ({
                       isVideo={isVideo}
                       isAudio={isAudio}
                       fileName={fileName}
+                      mimeType={matchedMeta?.mimeType}
+                      thumbnailURL={matchedMeta?.thumbnailURL}
+                      durationSeconds={matchedMeta?.durationSeconds}
                       onImageClick={(rawUrl) => {
                         setFullscreenIsGenerated(false);
                         setFullscreenImage(rawUrl);

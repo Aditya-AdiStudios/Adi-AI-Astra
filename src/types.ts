@@ -120,14 +120,23 @@ export interface WebSource {
 
 export interface MediaMetadata {
   mediaId: string;
+  fileId?: string;
   type: "image" | "video" | "audio" | "file";
+  category?: "image" | "video" | "audio" | "document" | "code" | "archive" | "unknown";
   mimeType: string;
   storagePath: string;
   downloadURL: string;
+  thumbnailURL?: string;
   fileName?: string;
   size?: number;
   width?: number;
   height?: number;
+  durationSeconds?: number;
+  uploadStatus?: "queued" | "preparing" | "processing" | "ready" | "failed" | "cancelled";
+  processingStatus?: "queued" | "preparing" | "processing" | "ready" | "failed" | "cancelled";
+  extractionStatus?: "not_applicable" | "pending" | "completed" | "partial" | "unsupported" | "failed";
+  storageProvider?: "memory" | "indexeddb" | "supabase" | "server_vault" | "firebase";
+  extractedPreview?: string;
   createdAt: number;
 }
 

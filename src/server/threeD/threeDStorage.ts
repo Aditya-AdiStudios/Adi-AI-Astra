@@ -847,6 +847,94 @@ export async function updateUser3DModelMeta(options: {
   return updated;
 }
 
+export async function updateUser3DModelTelemetry(options: {
+  modelId: string;
+  userId: string;
+  pipelineTelemetryPatch: Partial<NonNullable<StoredThreeDModel["pipelineTelemetry"]>>;
+}): Promise<StoredThreeDModel | null> {
+  const nowIso = new Date().toISOString();
+  const admin = getSupabaseAdminClient();
+
+  if (admin) {
+    const existing = await getStored3DModelById({ modelId: options.modelId, userId: options.userId });
+    if (!existing) return null;
+    const mergedTelemetry = {
+      ...(existing.pipelineTelemetry || {}),
+      ...options.pipelineTelemetryPatch,
+    } as NonNullable<StoredThreeDModel["pipelineTelemetry"]>;
+
+    const { error: dErr } = await admin
+      .from("adi_3d_models")
+      .update({
+        pipeline_telemetry: mergedTelemetry,
+        updated_at: nowIso,
+      })
+      .eq("id", options.modelId)
+      .eq("user_id", options.userId);
+
+    if (dErr) {
+      const { data: mRow } = await admin
+        .from("media_assets")
+        .select("metadata")
+        .eq("id", options.modelId)
+        .eq("user_id", options.userId)
+        .maybeSingle();
+      if (mRow) {
+        await admin
+          .from("media_assets")
+          .update({
+            metadata: {
+              ...(mRow.metadata || {}),
+              pipelineTelemetry: mergedTelemetry,
+            },
+            updated_at: nowIso,
+          })
+          .eq("id", options.modelId)
+          .eq("user_id", options.userId);
+      }
+    }
+
+    return {
+      ...existing,
+      pipelineTelemetry: mergedTelemetry,
+      updatedAt: nowIso,
+    };
+  }
+
+  let updated: StoredThreeDModel | null = null;
+  await withStoreMutex("3d-local-index", async () => {
+    const items = await readLocalModelsIndex();
+    const idx = items.findIndex((i) => i.id === options.modelId && i.userId === options.userId);
+    if (idx === -1) return;
+    const mergedTelemetry = {
+      ...(items[idx].pipelineTelemetry || {}),
+      ...options.pipelineTelemetryPatch,
+    } as NonNullable<StoredThreeDModel["pipelineTelemetry"]>;
+    items[idx] = {
+      ...items[idx],
+      pipelineTelemetry: mergedTelemetry,
+      updatedAt: nowIso,
+    };
+    await writeLocalModelsIndex(items);
+    const urls = buildProtectedModelUrls(
+      items[idx].id,
+      options.userId,
+      items[idx].format,
+      Boolean(items[idx].blenderScript)
+    );
+    updated = {
+      ...items[idx],
+      modelUrl: urls.modelUrl,
+      downloadUrl: urls.downloadUrl,
+      availableFormats: {
+        ...(items[idx].availableFormats || {}),
+        ...(urls.multiFormats || {}),
+      },
+    };
+  });
+  return updated;
+}
+
 export async function updateStored3DModelBinary(options: {
   modelId: string;
   userId: string;

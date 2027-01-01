@@ -1,25 +1,161 @@
 import {
-  TRIPO_MCP_FREE_MONTHLY_CREDITS,
+  TRIPO_PRICING_POLICY_SOURCE_URL,
+  TRIPO_PRICING_POLICY_VERIFIED_AT,
   type DeepReasoningBlueprint,
   type StoredTripoMcpConnection,
   type TripoMcpToolInfo,
   type TripoModelOption,
+  type TripoPricingModelKey,
 } from "./types.js";
-import { computeMonthlyCreditsUsed, getEffectiveMonthlyAllowance } from "./tripoMcpVault.js";
+import { computeMonthlyCreditsUsed, getVerifiedMonthlyAllowance } from "./tripoMcpVault.js";
 
 /**
- * Policy reference credit ranges ONLY used when Tripo MCP does not expose a live cost estimate.
- * Clearly tagged with costSource: "policy_reference" so UI never presents estimates as guaranteed quotes.
+ * Verified current Tripo Studio standard generation pricing (credits) from tripo3d.ai/pricing.
+ * Tagged strictly as costSource: "policy_reference" and isGuaranteedQuote: false unless the
+ * connected Tripo MCP server returns a live per-job quote.
  */
-function inferEstimatedCredits(tier: TripoModelOption["tier"], modelLabel: string): number {
-  const lower = modelLabel.toLowerCase();
-  if (lower.includes("3.5") || lower.includes("ultra") || tier === "hd") {
-    return 30;
+export const TRIPO_VERIFIED_POLICY_PRICING: Record<
+  Exclude<TripoPricingModelKey, "unknown">,
+  { credits: number; label: string; tier: TripoModelOption["tier"]; note: string }
+> = {
+  "h3.5-preview": {
+    credits: 30,
+    label: "H3.5 Preview",
+    tier: "hd",
+    note: `Tripo Studio policy reference (30 credits standard; add-ons may apply). Verified ${TRIPO_PRICING_POLICY_VERIFIED_AT.slice(0, 10)} at ${TRIPO_PRICING_POLICY_SOURCE_URL}. Not a live guaranteed quote.`,
+  },
+  "h3.1": {
+    credits: 15,
+    label: "H3.1",
+    tier: "hd",
+    note: `Tripo Studio policy reference (15 credits standard; H3.1/H3.0/H2.5). Verified ${TRIPO_PRICING_POLICY_VERIFIED_AT.slice(0, 10)} at ${TRIPO_PRICING_POLICY_SOURCE_URL}. Not a live guaranteed quote.`,
+  },
+  "smart-mesh-p1": {
+    credits: 35,
+    label: "Smart Mesh P1.0",
+    tier: "smart_mesh",
+    note: `Tripo Studio policy reference (35 credits standard generation). Verified ${TRIPO_PRICING_POLICY_VERIFIED_AT.slice(0, 10)} at ${TRIPO_PRICING_POLICY_SOURCE_URL}. Not a live guaranteed quote.`,
+  },
+  "smart-mesh-p2": {
+    credits: 100,
+    label: "Smart Mesh P2.0",
+    tier: "smart_mesh",
+    note: `Tripo Studio policy reference (100 credits standard generation). Verified ${TRIPO_PRICING_POLICY_VERIFIED_AT.slice(0, 10)} at ${TRIPO_PRICING_POLICY_SOURCE_URL}. Not a live guaranteed quote.`,
+  },
+  "mcp-default": {
+    credits: 30,
+    label: "Tripo Studio MCP Default",
+    tier: "standard",
+    note: `Conservative policy reference (30 credits, matching H3.5 Preview standard) used when Tripo MCP does not enumerate model versions or live quotes. Not a guaranteed quote.`,
+  },
+};
+
+export function classifyTripoPricingKey(modelIdOrLabel: string): TripoPricingModelKey {
+  const s = String(modelIdOrLabel || "").toLowerCase().trim();
+  if (!s || s === "default-mcp-model") return "mcp-default";
+  // Order specific checks before generic ones
+  if (/(smart.?mesh.*p2|\bp2(?:\.0)?\b)/i.test(s)) return "smart-mesh-p2";
+  if (/(smart.?mesh.*p1|\bp1(?:\.0)?\b)/i.test(s)) return "smart-mesh-p1";
+  if (/h3\.5|v3\.5|3\.5.?preview/i.test(s)) return "h3.5-preview";
+  if (/h3\.1|v3\.1|h3\.0|v3\.0|h2\.5|v2\.5/i.test(s)) return "h3.1";
+  return "unknown";
+}
+
+export interface LiveMcpCostQuote {
+  credits: number;
+  timestamp: string;
+  note: string;
+}
+
+/**
+ * Extracts a live estimate if exposed directly on tool annotations/metadata.
+ */
+export function extractAnnotationCreditQuote(
+  tool: TripoMcpToolInfo | null,
+  modelId: string
+): LiveMcpCostQuote | null {
+  if (!tool?.annotations) return null;
+  const ann = tool.annotations as Record<string, any>;
+  const perModel = ann.creditCosts || ann.pricing || ann.estimated_credits_by_model;
+  if (perModel && typeof perModel === "object" && modelId in perModel) {
+    const val = Number(perModel[modelId]);
+    if (Number.isFinite(val) && val >= 0) {
+      return {
+        credits: Math.round(val),
+        timestamp: new Date().toISOString(),
+        note: `Live credit estimate reported by Tripo MCP tool "${tool.name}" annotation.`,
+      };
+    }
   }
-  if (tier === "smart_mesh") {
-    return 20;
+  const direct = ann.estimatedCredits ?? ann.estimated_credits ?? ann.credit_cost;
+  if (typeof direct === "number" && Number.isFinite(direct) && direct >= 0) {
+    return {
+      credits: Math.round(direct),
+      timestamp: new Date().toISOString(),
+      note: `Live credit estimate reported by Tripo MCP tool "${tool.name}" annotation.`,
+    };
   }
-  return 20;
+  return null;
+}
+
+export function resolveAuthoritativeModelCost(params: {
+  modelId: string;
+  tool: TripoMcpToolInfo | null;
+  liveQuotes?: Record<string, LiveMcpCostQuote>;
+}): {
+  pricingKey: TripoPricingModelKey;
+  tier: TripoModelOption["tier"];
+  estimatedCredits: number;
+  costSource: "mcp_live_estimate" | "policy_reference";
+  estimateTimestamp: string;
+  estimateNote: string;
+  isGuaranteedQuote: boolean;
+} {
+  const { modelId, tool, liveQuotes } = params;
+  const pricingKey = classifyTripoPricingKey(modelId);
+  const policyEntry =
+    pricingKey === "unknown"
+      ? TRIPO_VERIFIED_POLICY_PRICING["mcp-default"]
+      : TRIPO_VERIFIED_POLICY_PRICING[pricingKey];
+
+  // 1. Prefer explicit live quote returned by an MCP estimate tool
+  const liveToolQuote = liveQuotes?.[modelId] || extractAnnotationCreditQuote(tool, modelId);
+  if (liveToolQuote && Number.isFinite(liveToolQuote.credits) && liveToolQuote.credits >= 0) {
+    return {
+      pricingKey,
+      tier: policyEntry.tier,
+      estimatedCredits: Math.round(liveToolQuote.credits),
+      costSource: "mcp_live_estimate",
+      estimateTimestamp: liveToolQuote.timestamp,
+      estimateNote: liveToolQuote.note,
+      isGuaranteedQuote: true,
+    };
+  }
+
+  // 2. Fall back transparently to verified policy reference (never labeled as a guaranteed quote)
+  return {
+    pricingKey,
+    tier: policyEntry.tier,
+    estimatedCredits: policyEntry.credits,
+    costSource: "policy_reference",
+    estimateTimestamp: TRIPO_PRICING_POLICY_VERIFIED_AT,
+    estimateNote:
+      pricingKey === "unknown"
+        ? `Unrecognized model "${modelId}" — using conservative policy reference (${policyEntry.credits} credits). Not a guaranteed quote; confirm actual pricing inside Tripo Studio.`
+        : policyEntry.note,
+    isGuaranteedQuote: false,
+  };
+}
+
+export function findEstimateTool(tools: TripoMcpToolInfo[]): TripoMcpToolInfo | null {
+  return (
+    tools.find(
+      (t) =>
+        (t.capabilityTags.includes("billing") || /estimate|quote|price|cost/i.test(t.name)) &&
+        /(estimate|quote|price|cost|credit)/i.test(t.name) &&
+        !/(balance|wallet|history|invoice|buy|purchase)/i.test(t.name)
+    ) || null
+  );
 }
 
 export function findGenerationTool(
@@ -42,7 +178,13 @@ export function findGenerationTool(
   }
   return (
     tools.find((t) => t.capabilityTags.includes("text_to_3d")) ||
-    tools.find((t) => /generate|create|model|3d/i.test(t.name) && !/list|get|status|cancel|export|download|upload|balance|credit|delete/i.test(t.name)) ||
+    tools.find(
+      (t) =>
+        /generate|create|model|3d/i.test(t.name) &&
+        !/list|get|status|cancel|export|download|upload|balance|credit|delete|estimate|quote/i.test(
+          t.name
+        )
+    ) ||
     null
   );
 }
@@ -51,8 +193,7 @@ export function findTaskStatusTool(tools: TripoMcpToolInfo[]): TripoMcpToolInfo 
   return (
     tools.find(
       (t) =>
-        t.capabilityTags.includes("task_monitoring") &&
-        !/cancel|delete|list/i.test(t.name)
+        t.capabilityTags.includes("task_monitoring") && !/cancel|delete|list/i.test(t.name)
     ) ||
     tools.find((t) => /(get|check|poll).*task|task.*(status|info|detail)/i.test(t.name)) ||
     null
@@ -75,99 +216,164 @@ export function findDownloadOrExportTool(tools: TripoMcpToolInfo[]): TripoMcpToo
   );
 }
 
+/**
+ * Inspects actual connected MCP generation tool schemas to inform prompt optimization.
+ */
+export function inspectTripoToolInputCapabilities(tool: TripoMcpToolInfo | null): {
+  toolName: string | null;
+  promptMaxLength: number | null;
+  supportsNegativePrompt: boolean;
+  supportsImageTo3D: boolean;
+  supportsModelSelection: boolean;
+  supportsTextureToggle: boolean;
+  supportedFormats: string[];
+} {
+  if (!tool) {
+    return {
+      toolName: null,
+      promptMaxLength: null,
+      supportsNegativePrompt: false,
+      supportsImageTo3D: false,
+      supportsModelSelection: false,
+      supportsTextureToggle: false,
+      supportedFormats: [],
+    };
+  }
+  const props = tool.inputSchema?.properties || {};
+  let promptMaxLength: number | null = null;
+  let supportsNegativePrompt = false;
+  let supportsImageTo3D = tool.capabilityTags.includes("image_to_3d");
+  let supportsModelSelection = false;
+  let supportsTextureToggle = false;
+  const supportedFormats: string[] = [];
+
+  for (const [key, prop] of Object.entries(props)) {
+    const k = key.toLowerCase();
+    if (/(^prompt$|text_?prompt|description|query)/.test(k) && !/neg/.test(k)) {
+      if (typeof prop?.maxLength === "number" && prop.maxLength > 0) {
+        promptMaxLength = prop.maxLength;
+      }
+    }
+    if (/negative/.test(k)) supportsNegativePrompt = true;
+    if (/(image_?url|image|input_?image|photo|file_?url)/.test(k)) supportsImageTo3D = true;
+    if (/(model|version|engine|variant)/.test(k)) supportsModelSelection = true;
+    if (/(texture|enable_?texture|pbr)/.test(k)) supportsTextureToggle = true;
+    if (/(format|output_?format|export_?format)/.test(k) && Array.isArray(prop?.enum)) {
+      for (const v of prop.enum) supportedFormats.push(String(v).toLowerCase());
+    }
+  }
+
+  return {
+    toolName: tool.name,
+    promptMaxLength,
+    supportsNegativePrompt,
+    supportsImageTo3D,
+    supportsModelSelection,
+    supportsTextureToggle,
+    supportedFormats,
+  };
+}
+
 export function buildTripoModelOptions(params: {
   conn: StoredTripoMcpConnection;
   blueprint: DeepReasoningBlueprint;
   mode: "text-to-3d" | "image-to-3d" | "hd-model" | "smart-mesh";
   userWantsSmartMesh?: boolean;
+  liveQuotes?: Record<string, LiveMcpCostQuote>;
 }): {
   options: TripoModelOption[];
   recommendedOption: TripoModelOption | null;
   verifiedBalance: number | null;
-  monthlyAllowance: number;
+  monthlyAllowance: number | null;
   monthlyUsedEstimate: number;
   estimatedRemaining: number | null;
   toolFound: boolean;
 } {
-  const { conn, blueprint, mode, userWantsSmartMesh } = params;
+  const { conn, blueprint, mode, userWantsSmartMesh, liveQuotes } = params;
   const tools = conn.discoveredTools || [];
   const genTool = findGenerationTool(tools, mode);
-  const monthlyAllowance = getEffectiveMonthlyAllowance(conn);
+  const monthlyAllowance = getVerifiedMonthlyAllowance(conn);
   const monthlyUsedEstimate = computeMonthlyCreditsUsed(conn.usageHistory || []);
   const verifiedBalance = conn.balance?.verified ? conn.balance.availableCredits : null;
-  const budgetCredits =
-    verifiedBalance !== null
-      ? verifiedBalance
-      : Math.max(0, monthlyAllowance - monthlyUsedEstimate);
 
   const exposedModels = conn.capabilities?.exposedModels || [];
   const options: TripoModelOption[] = [];
 
+  const pushModelOption = (id: string, labelOverride?: string, descriptionOverride?: string) => {
+    const cost = resolveAuthoritativeModelCost({ modelId: id, tool: genTool, liveQuotes });
+    const affordable =
+      verifiedBalance !== null ? verifiedBalance >= cost.estimatedCredits : null;
+    const costTag =
+      cost.costSource === "mcp_live_estimate"
+        ? `Live MCP estimate: ${cost.estimatedCredits} credits.`
+        : `Policy reference estimate (~${cost.estimatedCredits} credits; not a live quote).`;
+
+    options.push({
+      id,
+      label:
+        labelOverride ||
+        (cost.pricingKey !== "unknown" && cost.pricingKey !== "mcp-default"
+          ? `${TRIPO_VERIFIED_POLICY_PRICING[cost.pricingKey].label} (${id})`
+          : id),
+      description:
+        descriptionOverride ||
+        (cost.tier === "hd"
+          ? "High-detail realistic mesh generation exposed by your Tripo Studio account."
+          : cost.tier === "smart_mesh"
+          ? "Clean topology / game-ready Smart Mesh option."
+          : "Standard Tripo Studio generation model."),
+      pricingKey: cost.pricingKey,
+      tier: cost.tier,
+      estimatedCredits: cost.estimatedCredits,
+      costSource: cost.costSource,
+      estimateTimestamp: cost.estimateTimestamp,
+      estimateNote: cost.estimateNote,
+      isGuaranteedQuote: cost.isGuaranteedQuote,
+      available: Boolean(genTool),
+      affordable,
+      recommended: false,
+      reason:
+        affordable === false
+          ? `Estimated cost (${cost.estimatedCredits} credits) exceeds verified balance (${verifiedBalance} credits). ${costTag}`
+          : affordable === true
+          ? `Fits verified balance (${verifiedBalance} credits). ${costTag}`
+          : `Account balance is unverified — check remaining credits in Tripo Studio before confirming. ${costTag}`,
+      toolName: genTool?.name,
+    });
+  };
+
   if (exposedModels.length > 0) {
     for (const modelName of exposedModels) {
-      const lower = modelName.toLowerCase();
-      const tier: TripoModelOption["tier"] =
-        /h3\.5|h3\.1|hd|ultra|v3\.5|v3\.1/.test(lower)
-          ? "hd"
-          : /smart|low.?poly|p2|quad/.test(lower)
-          ? "smart_mesh"
-          : "standard";
-      const est = inferEstimatedCredits(tier, modelName);
-      const affordable = budgetCredits >= est;
-      options.push({
-        id: modelName,
-        label: modelName,
-        description:
-          tier === "hd"
-            ? "High-detail realistic mesh generation exposed by your Tripo Studio account."
-            : tier === "smart_mesh"
-            ? "Clean topology / game-ready Smart Mesh option."
-            : "Standard Tripo Studio generation model.",
-        tier,
-        estimatedCredits: est,
-        costSource: "policy_reference",
-        available: Boolean(genTool),
-        affordable,
-        recommended: false,
-        reason: affordable
-          ? `Exposed by your connected account and fits remaining estimate (${budgetCredits} credits).`
-          : `Estimated cost (${est} credits) exceeds available budget (${budgetCredits} credits).`,
-        toolName: genTool?.name,
-      });
+      pushModelOption(modelName);
     }
   } else if (genTool) {
-    // Only expose honest runtime-tool option when server doesn't enumerate model enums
-    const defaultEst = inferEstimatedCredits("standard", genTool.name);
-    options.push({
-      id: "default-mcp-model",
-      label: `Tripo Studio Default (${genTool.name})`,
-      description:
-        genTool.description?.slice(0, 140) ||
-        "Uses the default generation model configured by Tripo Studio MCP for your account.",
-      tier: blueprint.domainType === "mechanical" ? "hd" : "standard",
-      estimatedCredits: defaultEst,
-      costSource: "policy_reference",
-      available: true,
-      affordable: budgetCredits >= defaultEst,
-      recommended: true,
-      reason:
-        "Tripo MCP did not list explicit model version enums on this tool; using the server's default model. Confirm credit usage before running.",
-      toolName: genTool.name,
-    });
+    pushModelOption(
+      "default-mcp-model",
+      `Tripo Studio Default (${genTool.name})`,
+      genTool.description?.slice(0, 140) ||
+        "Uses the default generation model configured by Tripo Studio MCP for your account."
+    );
   }
 
-  // Quality-first selection logic
+  // Quality-first selection logic respecting verified balance when available
   let recommendedOption: TripoModelOption | null = null;
   if (options.length > 0) {
-    const affordable = options.filter((o) => o.available && o.affordable);
-    const pool = affordable.length > 0 ? affordable : options;
+    const knownAffordable = options.filter((o) => o.available && o.affordable !== false);
+    const pool = knownAffordable.length > 0 ? knownAffordable : options;
 
     if (userWantsSmartMesh || blueprint.recommendedMode === "smart-mesh") {
-      recommendedOption = pool.find((o) => o.tier === "smart_mesh") || pool[0];
-    } else if (blueprint.domainType === "mechanical" || blueprint.domainType === "architectural" || conn.settings?.preferHdForRealistic !== false) {
       recommendedOption =
-        pool.find((o) => /h3\.5/i.test(o.id)) ||
-        pool.find((o) => /h3\.1/i.test(o.id)) ||
+        pool.find((o) => o.pricingKey === "smart-mesh-p1") ||
+        pool.find((o) => o.tier === "smart_mesh") ||
+        pool[0];
+    } else if (
+      blueprint.domainType === "mechanical" ||
+      blueprint.domainType === "architectural" ||
+      conn.settings?.preferHdForRealistic !== false
+    ) {
+      recommendedOption =
+        pool.find((o) => o.pricingKey === "h3.5-preview") ||
+        pool.find((o) => o.pricingKey === "h3.1") ||
         pool.find((o) => o.tier === "hd") ||
         pool[0];
     } else {
@@ -177,17 +383,25 @@ export function buildTripoModelOptions(params: {
     for (const o of options) {
       if (recommendedOption && o.id === recommendedOption.id) {
         o.recommended = true;
-        if (options.some((x) => /h3\.5/i.test(x.id) && !x.affordable) && !/h3\.5/i.test(o.id)) {
-          o.reason = `Selected ${o.label} because H3.5 Preview exceeds your remaining credit estimate (${budgetCredits} credits).`;
-        } else if (/h3\.5/i.test(o.id)) {
-          o.reason = "Highest-detail HD option exposed by your Tripo Studio account within budget.";
-        } else if (/h3\.1/i.test(o.id)) {
-          o.reason = "Strong HD detail-to-credit value within your available Studio balance.";
+        if (
+          options.some((x) => x.pricingKey === "h3.5-preview" && x.affordable === false) &&
+          o.pricingKey !== "h3.5-preview"
+        ) {
+          o.reason = `Selected ${o.label} because H3.5 Preview exceeds your verified balance (${verifiedBalance} credits).`;
+        } else if (o.pricingKey === "h3.5-preview") {
+          o.reason = `Highest-detail HD option (${o.estimatedCredits} credits ${
+            o.costSource === "mcp_live_estimate" ? "live MCP estimate" : "policy ref"
+          }).`;
+        } else if (o.pricingKey === "h3.1") {
+          o.reason = `Strong HD detail-to-credit value (${o.estimatedCredits} credits ${
+            o.costSource === "mcp_live_estimate" ? "live MCP estimate" : "policy ref"
+          }).`;
         }
       }
     }
   }
 
+  // Only compute remaining balance when balance is verified by Tripo
   const estimatedRemaining =
     verifiedBalance !== null && recommendedOption
       ? Math.max(0, verifiedBalance - recommendedOption.estimatedCredits)
@@ -197,7 +411,7 @@ export function buildTripoModelOptions(params: {
     options,
     recommendedOption,
     verifiedBalance,
-    monthlyAllowance: monthlyAllowance || TRIPO_MCP_FREE_MONTHLY_CREDITS,
+    monthlyAllowance,
     monthlyUsedEstimate,
     estimatedRemaining,
     toolFound: Boolean(genTool),
@@ -227,12 +441,17 @@ export function buildArgumentsForDiscoveredTool(
   for (const [key, prop] of Object.entries(props)) {
     const k = key.toLowerCase();
     if (inputs.prompt && /(^prompt$|text_?prompt|description|query)/.test(k) && !/neg/.test(k)) {
-      args[key] = inputs.prompt;
+      const maxLen = typeof prop.maxLength === "number" && prop.maxLength > 0 ? prop.maxLength : null;
+      args[key] = maxLen ? inputs.prompt.slice(0, maxLen) : inputs.prompt;
     } else if (inputs.negativePrompt && /negative/.test(k)) {
       args[key] = inputs.negativePrompt;
     } else if (inputs.imageUrl && /(image_?url|image|input_?image|photo|file_?url)/.test(k)) {
       args[key] = inputs.imageUrl;
-    } else if (inputs.model && inputs.model !== "default-mcp-model" && /(model|version|engine|variant)/.test(k)) {
+    } else if (
+      inputs.model &&
+      inputs.model !== "default-mcp-model" &&
+      /(model|version|engine|variant)/.test(k)
+    ) {
       if (!Array.isArray(prop.enum) || prop.enum.includes(inputs.model)) {
         args[key] = inputs.model;
       }
@@ -244,7 +463,11 @@ export function buildArgumentsForDiscoveredTool(
       args[key] = inputs.taskId;
     } else if (inputs.assetId && /(asset_?id|model_?id|^id$)/.test(k)) {
       args[key] = inputs.assetId;
-    } else if (typeof inputs.texture === "boolean" && /(texture|enable_?texture|pbr)/.test(k) && prop.type === "boolean") {
+    } else if (
+      typeof inputs.texture === "boolean" &&
+      /(texture|enable_?texture|pbr)/.test(k) &&
+      prop.type === "boolean"
+    ) {
       args[key] = inputs.texture;
     }
   }
@@ -307,7 +530,7 @@ export function extractDownloadUrlFromMcpResult(parsed: { text: string; json: an
       refundConfirmed = true;
     }
 
-    if (obj.error || obj.message && status === "failed") {
+    if (obj.error || (obj.message && status === "failed")) {
       error = String(obj.error?.message || obj.error || obj.message);
     }
 
@@ -336,7 +559,9 @@ export function extractDownloadUrlFromMcpResult(parsed: { text: string; json: an
   }
 
   if (!url && parsed.text) {
-    const m = parsed.text.match(/https?:\/\/[^\s"')>\]]+\.(?:glb|gltf|obj|fbx|usdz|stl|3mf)(?:\?[^\s"')>\]]*)?/i);
+    const m = parsed.text.match(
+      /https?:\/\/[^\s"')>\]]+\.(?:glb|gltf|obj|fbx|usdz|stl|3mf)(?:\?[^\s"')>\]]*)?/i
+    );
     if (m) url = m[0];
   }
 

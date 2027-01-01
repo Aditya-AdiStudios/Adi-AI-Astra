@@ -35,6 +35,12 @@ export const HarmBlockThreshold = {
 import { Message, MediaMetadata, AgentEvent, AgentEventType, AgentEventStatus, AgentEventSource, WebSource, PluginProvenanceSource, PluginConfirmationRequest, FileArtifact } from "../types";
 import { ImageGenerationService, ImageProviderParams } from "./imageProviders";
 import { apiFetch, resolveApiUrl } from "../config/api";
+import { normalizeMimeType } from "../shared/fileFormatRegistry";
+import {
+  isValidNonEmptyBase64,
+  logAttachmentEvent,
+  matchMediaMetadata,
+} from "./attachmentPipeline";
 import {
   ADI_ASTRA_CHAT_FAMILIES,
   AdiAstraChatFamily,
@@ -1294,19 +1300,41 @@ ${formattedHistory}
   for (const msg of conversationContext) {
     if (msg.attachments && msg.attachments.length > 0) {
        for (const attach of msg.attachments) {
+           const meta = matchMediaMetadata(attach, msg.mediaItems);
+           const isTitleSafeInlineMime = (m: string) =>
+             /^(?:image\/(?!svg)|application\/pdf$)/i.test(m);
            if (attach.startsWith("data:")) {
-               const [metadata, base64Data] = attach.split(",");
-               const mimeType = metadata.split(":")[1].split(";")[0];
-               parts.push({
-                 inlineData: { mimeType, data: base64Data }
-               });
-           } else if (attach.startsWith("http://") || attach.startsWith("https://") || attach.startsWith("/") || attach.startsWith("blob:")) {
+               const commaIdx = attach.indexOf(",");
+               if (commaIdx !== -1) {
+                 const header = attach.slice(0, commaIdx);
+                 const base64Data = attach.slice(commaIdx + 1).trim();
+                 const rawMime = header.match(/data:([^;]+)/i)?.[1] || "";
+                 const mimeType = normalizeMimeType(rawMime);
+                 if (isTitleSafeInlineMime(mimeType) && isValidNonEmptyBase64(base64Data)) {
+                   parts.push({
+                     inlineData: { mimeType, data: base64Data }
+                   });
+                 }
+               }
+           } else if (
+             attach.startsWith("http://") ||
+             attach.startsWith("https://") ||
+             attach.startsWith("/") ||
+             attach.startsWith("blob:") ||
+             attach.startsWith("idb-") ||
+             attach.startsWith("local-att:")
+           ) {
                try {
                  const { getMediaBase64ForGemini } = await import("./mediaStorage");
-                 const res = await getMediaBase64ForGemini(attach);
-                 if (res) {
+                 const res = await getMediaBase64ForGemini(attach, {
+                   fileName: meta?.fileName,
+                   mimeType: meta?.mimeType,
+                   attachmentId: meta?.fileId || meta?.mediaId,
+                 });
+                 const normMime = normalizeMimeType(res?.mimeType || "");
+                 if (res && isValidNonEmptyBase64(res.data) && isTitleSafeInlineMime(normMime)) {
                    parts.push({
-                     inlineData: { mimeType: res.mimeType, data: res.data }
+                     inlineData: { mimeType: normMime, data: res.data }
                    });
                  }
                } catch {}
@@ -1476,14 +1504,13 @@ function decodeBase64ToUtf8(base64: string): string {
 }
 
 function inferMimeFromUrlOrMeta(attUrl: string, detectedMime: string, mediaMeta?: MediaMetadata): string {
-  let mime = (mediaMeta?.mimeType || detectedMime || "").trim().toLowerCase();
-  if (mime === "image/jpg") mime = "image/jpeg";
+  let mime = normalizeMimeType(mediaMeta?.mimeType || detectedMime || "");
   const fileName = mediaMeta?.fileName || attUrl.split("/").pop()?.split("?")[0] || "";
   const ext = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() || "" : "";
 
   if (!mime || mime === "application/octet-stream" || mime === "binary/octet-stream") {
     if (ext && MIME_BY_EXTENSION[ext]) {
-      mime = MIME_BY_EXTENSION[ext];
+      mime = normalizeMimeType(MIME_BY_EXTENSION[ext]);
     }
   }
   return mime || "application/octet-stream";
@@ -1496,38 +1523,74 @@ function isTextLikeAttachment(mime: string, fileName?: string): boolean {
   if (m === "application/json" || m === "application/javascript" || m === "application/xml" || m === "application/x-yaml" || m === "image/svg+xml") return true;
   return [
     "txt", "md", "csv", "tsv", "json", "jsonl", "js", "mjs", "ts", "tsx", "jsx", "py", "pyw",
-    "rb", "go", "rs", "kt", "kts", "swift", "cs", "php", "sh", "bash", "zsh", "ps1", "bat",
-    "java", "c", "cpp", "h", "html", "htm", "css", "scss", "less", "xml", "yaml", "yml",
-    "toml", "ini", "cfg", "conf", "sql", "log", "env", "srt", "vtt", "vue", "svelte",
+    "rb", "go", "rs", "kt", "kts", "swift", "cs", "php", "sh", "bash", "zsh", "java",
+    "c", "cpp", "h", "html", "htm", "css", "scss", "less", "xml", "yaml", "yml",
+    "toml", "ini", "cfg", "conf", "sql", "log", "srt", "vtt", "vue", "svelte",
     "graphql", "gql", "svg",
   ].includes(ext);
+}
+
+function isLegacyBinaryOfficeAttachment(mime: string, fileName?: string): boolean {
+  const m = mime.toLowerCase();
+  const lowerName = (fileName || "").toLowerCase();
+  return (
+    m === "application/msword" ||
+    m === "application/vnd.ms-excel" ||
+    m === "application/vnd.ms-powerpoint" ||
+    (/\.(doc|xls|ppt)$/i.test(lowerName) && !/\.(docx|xlsx|pptx)$/i.test(lowerName))
+  );
 }
 
 function isDocxAttachment(mime: string, fileName?: string): boolean {
   const m = mime.toLowerCase();
   const lowerName = (fileName || "").toLowerCase();
-  return m.includes("wordprocessingml") || m === "application/msword" || lowerName.endsWith(".docx");
+  if (isLegacyBinaryOfficeAttachment(m, lowerName)) return false;
+  return m.includes("wordprocessingml") || lowerName.endsWith(".docx");
 }
 
 function isSpreadsheetAttachment(mime: string, fileName?: string): boolean {
   const m = mime.toLowerCase();
   const lowerName = (fileName || "").toLowerCase();
+  if (isLegacyBinaryOfficeAttachment(m, lowerName)) return false;
   return (
     m.includes("spreadsheetml") ||
-    m === "application/vnd.ms-excel" ||
     m === "application/vnd.oasis.opendocument.spreadsheet" ||
-    /\.(xlsx|xls|ods)$/i.test(lowerName)
+    /\.(xlsx|ods)$/i.test(lowerName)
   );
 }
 
 function isPresentationAttachment(mime: string, fileName?: string): boolean {
   const m = mime.toLowerCase();
   const lowerName = (fileName || "").toLowerCase();
+  if (isLegacyBinaryOfficeAttachment(m, lowerName)) return false;
   return (
     m.includes("presentationml") ||
-    m === "application/vnd.ms-powerpoint" ||
     m === "application/vnd.oasis.opendocument.presentation" ||
-    /\.(pptx|ppt|odp)$/i.test(lowerName)
+    /\.(pptx|odp)$/i.test(lowerName)
+  );
+}
+
+function isZipAttachment(mime: string, fileName?: string): boolean {
+  const m = mime.toLowerCase();
+  const lowerName = (fileName || "").toLowerCase();
+  return (
+    m === "application/zip" ||
+    m === "application/x-zip-compressed" ||
+    lowerName.endsWith(".zip")
+  );
+}
+
+function isUnsupportedArchiveAttachment(mime: string, fileName?: string): boolean {
+  const m = mime.toLowerCase();
+  const lowerName = (fileName || "").toLowerCase();
+  return (
+    m === "application/x-7z-compressed" ||
+    m === "application/x-tar" ||
+    m === "application/gzip" ||
+    m === "application/x-gzip" ||
+    m === "application/vnd.rar" ||
+    m === "application/x-rar-compressed" ||
+    /\.(7z|tar|gz|tgz|rar)$/i.test(lowerName)
   );
 }
 
@@ -1708,6 +1771,82 @@ function extractTextFromRtfBase64(base64: string): string | null {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return cleaned || null;
+}
+
+const ZIP_TEXT_EXTS = new Set([
+  "txt", "md", "csv", "tsv", "json", "jsonl", "js", "mjs", "ts", "tsx", "jsx", "py",
+  "rb", "go", "rs", "kt", "swift", "cs", "php", "sh", "java", "c", "cpp", "h",
+  "html", "htm", "css", "scss", "xml", "yaml", "yml", "toml", "ini", "cfg", "conf",
+  "sql", "log", "srt", "vtt", "svg",
+]);
+
+async function extractZipContentsFromBase64(base64: string, fileName?: string): Promise<string | null> {
+  try {
+    const bytes = base64ToUint8Array(base64);
+    const JSZip = (await import("jszip")).default;
+    const zip = await JSZip.loadAsync(bytes);
+    const allNames = Object.keys(zip.files).filter((n) => !zip.files[n].dir);
+    const safeNames: string[] = [];
+    const skippedUnsafe: string[] = [];
+
+    for (const rawName of allNames.slice(0, 150)) {
+      const normalized = rawName.replace(/\\/g, "/");
+      if (
+        normalized.startsWith("/") ||
+        normalized.split("/").includes("..") ||
+        /^[A-Za-z]:/.test(normalized)
+      ) {
+        skippedUnsafe.push(rawName);
+        continue;
+      }
+      safeNames.push(rawName);
+    }
+
+    const lines: string[] = [
+      `[ZIP Archive: ${fileName || "archive.zip"}]`,
+      `Entries listed: ${safeNames.length}${allNames.length > 150 ? ` (of ${allNames.length} total)` : ""}`,
+    ];
+    if (skippedUnsafe.length > 0) {
+      lines.push(`Skipped ${skippedUnsafe.length} unsafe path entries.`);
+    }
+
+    let extractedBudget = 28_000;
+    const previewList: string[] = [];
+    const extractedSnippets: string[] = [];
+
+    for (const entryName of safeNames) {
+      const ext = entryName.includes(".") ? entryName.split(".").pop()?.toLowerCase() || "" : "";
+      if (["exe", "dll", "bat", "cmd", "ps1", "msi", "so", "dylib", "app"].includes(ext)) {
+        previewList.push(`- ${entryName} [executable - skipped]`);
+        continue;
+      }
+      previewList.push(`- ${entryName}`);
+      if (extractedBudget > 400 && ZIP_TEXT_EXTS.has(ext)) {
+        try {
+          const text = await zip.file(entryName)!.async("string");
+          if (text && text.trim()) {
+            const sliceLen = Math.min(text.length, 6000, extractedBudget);
+            const snippet = text.slice(0, sliceLen);
+            extractedBudget -= snippet.length;
+            extractedSnippets.push(
+              `--- ${entryName} ---\n${snippet}${text.length > sliceLen ? "\n...[truncated]" : ""}`
+            );
+          }
+        } catch {}
+      }
+    }
+
+    lines.push("Contents:\n" + previewList.join("\n"));
+    if (extractedSnippets.length > 0) {
+      lines.push("Extracted safe text files:\n" + extractedSnippets.join("\n\n"));
+    } else {
+      lines.push("Note: No readable plain-text files were extracted from this archive (binary entries are listed above).");
+    }
+    return lines.join("\n\n");
+  } catch (err) {
+    console.warn("[Attachment] ZIP inspection failed:", err);
+    return null;
+  }
 }
 
 async function extractPdfContentFromBase64(base64: string): Promise<{
@@ -2442,6 +2581,7 @@ export async function chatWithAdi(
     pdfPageImages?: Array<{ mimeType: string; data: string }>;
   };
   const resolvedAttachmentsMap = new Map<string, ResolvedAttachmentEntry>();
+  const failedAttachmentsMap = new Map<string, { fileName: string; reason: string }>();
 
   const uniqueAttTasks: Array<{ att: string; mediaMeta?: MediaMetadata; fileName?: string }> = [];
   const seenAttKeys = new Set<string>();
@@ -2451,10 +2591,12 @@ export async function chatWithAdi(
         const att = msg.attachments[i];
         if (!att || seenAttKeys.has(att)) continue;
         seenAttKeys.add(att);
-        const mediaMeta = msg.mediaItems?.find(
-          (m) => m.downloadURL === att || (m.mediaId && att.includes(m.mediaId))
-        ) || msg.mediaItems?.[i];
-        const fileName = mediaMeta?.fileName || (!att.startsWith("data:") && !att.startsWith("blob:") ? att.split("/").pop()?.split("?")[0] : undefined);
+        const mediaMeta = matchMediaMetadata(att, msg.mediaItems);
+        const fileName =
+          mediaMeta?.fileName ||
+          (!att.startsWith("data:") && !att.startsWith("blob:") && !att.startsWith("local-att:")
+            ? att.split("/").pop()?.split("?")[0]
+            : undefined);
         uniqueAttTasks.push({ att, mediaMeta, fileName });
       }
     }
@@ -2610,8 +2752,12 @@ export async function chatWithAdi(
         );
 
         try {
-          const res = await getMediaBase64ForGemini(att);
-          if (res && res.data) {
+          const res = await getMediaBase64ForGemini(att, {
+            fileName,
+            mimeType: initialMime,
+            attachmentId: mediaMeta?.fileId || mediaMeta?.mediaId,
+          });
+          if (res && isValidNonEmptyBase64(res.data)) {
             const normalizedMime = inferMimeFromUrlOrMeta(att, res.mimeType, mediaMeta);
             const resolvedCat = getAttachmentCategory(normalizedMime, fileName, mediaMeta?.type);
             const approxBytes = initialSize ?? Math.floor((res.data.length * 3) / 4);
@@ -2629,7 +2775,11 @@ export async function chatWithAdi(
               : "Analysed document";
             let pageCount: number | undefined;
 
-            if (isDocxAttachment(normalizedMime, fileName)) {
+            if (isLegacyBinaryOfficeAttachment(normalizedMime, fileName)) {
+              didClientExtract = true;
+              extractedText = `[Legacy binary Office file: ${fileName || "document"} (${normalizedMime}). Direct content extraction is not supported for legacy .doc/.xls/.ppt binary formats — please save as .docx/.xlsx/.pptx or .pdf for full analysis.]`;
+              outcomeSummary = "Legacy Office format (convert to .docx/.xlsx/.pptx/.pdf)";
+            } else if (isDocxAttachment(normalizedMime, fileName)) {
               didClientExtract = true;
               extractedText = (await extractTextFromDocxBase64(res.data)) || undefined;
               outcomeSummary = extractedText
@@ -2647,6 +2797,16 @@ export async function chatWithAdi(
               outcomeSummary = extractedText
                 ? `Extracted slides (${extractedText.length.toLocaleString()} chars)`
                 : "No extractable slide text found";
+            } else if (isZipAttachment(normalizedMime, fileName)) {
+              didClientExtract = true;
+              extractedText = (await extractZipContentsFromBase64(res.data, fileName)) || undefined;
+              outcomeSummary = extractedText
+                ? "Inspected ZIP archive contents"
+                : "Could not read ZIP archive";
+            } else if (isUnsupportedArchiveAttachment(normalizedMime, fileName)) {
+              didClientExtract = true;
+              extractedText = `[Archive file: ${fileName || "archive"} (${normalizedMime}). Uploaded safely, but automatic content extraction is currently supported for .zip archives only.]`;
+              outcomeSummary = "Archive attached (extraction supported for .zip)";
             } else if (isOdtOrEpubAttachment(normalizedMime, fileName)) {
               didClientExtract = true;
               extractedText = (await extractTextFromOdtOrEpubBase64(res.data, fileName)) || undefined;
@@ -2688,6 +2848,14 @@ export async function chatWithAdi(
               fileName,
               extractedText,
               pdfPageImages,
+            });
+            logAttachmentEvent({
+              attachmentId: mediaMeta?.fileId || mediaMeta?.mediaId || att.slice(0, 24),
+              fileName,
+              mimeType: normalizedMime,
+              originalSize: approxBytes,
+              extractionStage: didClientExtract ? "completed" : "native_inline",
+              aiProvider: activeEngine,
             });
 
             if (didClientExtract) {
@@ -2750,6 +2918,22 @@ export async function chatWithAdi(
               });
             }
           } else {
+            failedAttachmentsMap.set(att, {
+              fileName: fileName || "Attachment",
+              reason: "Attachment data was empty or unavailable",
+            });
+            logAttachmentEvent(
+              {
+                attachmentId: mediaMeta?.fileId || mediaMeta?.mediaId || att.slice(0, 24),
+                fileName,
+                mimeType: initialMime,
+                originalSize: initialSize,
+                extractionStage: "failed",
+                failureReason: "empty_or_unavailable",
+                aiProvider: activeEngine,
+              },
+              "warn"
+            );
             activityManager.updateEvent(attEvId, 'failed', 'Could not read attachment', {
               title: getAttachmentActionTitle(initialCat, "failed"),
               handlerExecuted: true,
@@ -2759,13 +2943,30 @@ export async function chatWithAdi(
             });
           }
         } catch (attErr: any) {
-          console.warn("[Attachment Resolve Notice]:", attErr);
-          activityManager.updateEvent(attEvId, 'failed', attErr?.message || 'Could not process attachment', {
+          const reason = attErr?.message || 'Could not process attachment';
+          failedAttachmentsMap.set(att, {
+            fileName: fileName || "Attachment",
+            reason,
+          });
+          logAttachmentEvent(
+            {
+              attachmentId: mediaMeta?.fileId || mediaMeta?.mediaId || att.slice(0, 24),
+              fileName,
+              mimeType: initialMime,
+              originalSize: initialSize,
+              extractionStage: "failed",
+              failureReason: reason,
+              aiProvider: activeEngine,
+            },
+            "error"
+          );
+          console.warn("[Attachment Resolve Notice]:", reason);
+          activityManager.updateEvent(attEvId, 'failed', reason, {
             title: getAttachmentActionTitle(initialCat, "failed"),
             handlerExecuted: true,
             hasResult: true,
             resultSummary: 'Could not process attachment',
-            error: attErr?.message || 'Could not process attachment',
+            error: reason,
           });
         }
       })
@@ -3377,31 +3578,46 @@ export async function chatWithAdi(
           for (let i = 0; i < m.attachments.length; i++) {
             const att = m.attachments[i];
             const resolved = resolvedAttachmentsMap.get(att);
-            if (!resolved) continue;
+            if (!resolved) {
+              const failed = failedAttachmentsMap.get(att);
+              if (failed) {
+                combinedText += `\n\n[Attachment unavailable: ${failed.fileName} — ${failed.reason}]`;
+              }
+              continue;
+            }
 
             const label = resolved.fileName || `Attachment ${i + 1}`;
-            if (resolved.mimeType.startsWith("image/") && !resolved.mimeType.includes("svg")) {
+            const normMime = normalizeMimeType(resolved.mimeType);
+            if (
+              normMime.startsWith("image/") &&
+              !normMime.includes("svg") &&
+              isValidNonEmptyBase64(resolved.data)
+            ) {
               hasVisionAttachmentsForPuter = true;
               imageParts.push({
                 type: "image_url",
-                image_url: { url: `data:${resolved.mimeType};base64,${resolved.data}` }
+                image_url: { url: `data:${normMime};base64,${resolved.data}` }
               });
             } else if (resolved.extractedText) {
               const clippedText = resolved.extractedText.length > 30000
                 ? resolved.extractedText.slice(0, 30000) + "\n...[Document truncated]"
                 : resolved.extractedText;
-              combinedText += `\n\n[Attached File: ${label} (${resolved.mimeType})]\n\`\`\`\n${clippedText}\n\`\`\``;
+              combinedText += `\n\n[Attached File: ${label} (${normMime})]\n\`\`\`\n${clippedText}\n\`\`\``;
             } else if (resolved.pdfPageImages && resolved.pdfPageImages.length > 0) {
               hasVisionAttachmentsForPuter = true;
               combinedText += `\n\n[Attached Scanned PDF: ${label} — rendered pages attached as images]`;
               for (const pg of resolved.pdfPageImages) {
-                imageParts.push({
-                  type: "image_url",
-                  image_url: { url: `data:${pg.mimeType};base64,${pg.data}` }
-                });
+                if (isValidNonEmptyBase64(pg.data)) {
+                  imageParts.push({
+                    type: "image_url",
+                    image_url: { url: `data:${normalizeMimeType(pg.mimeType)};base64,${pg.data}` }
+                  });
+                }
               }
+            } else if (normMime.startsWith("audio/") || normMime.startsWith("video/")) {
+              combinedText += `\n\n[Attached Media: ${label} (${normMime}) — direct audio/video analysis is not supported on this provider; switch to Adi Astra / Gemini for native media understanding.]`;
             } else {
-              combinedText += `\n\n[Attached File: ${label} (${resolved.mimeType})]`;
+              combinedText += `\n\n[Attached File: ${label} (${normMime}) — uploaded safely, no extractable plain text available]`;
             }
           }
         }
@@ -4287,9 +4503,9 @@ export async function chatWithAdi(
         const resolved = resolvedAttachmentsMap.get(att);
         if (resolved) {
           const label = resolved.fileName || `Attachment ${i + 1}`;
-          let safeMime = resolved.mimeType;
-          if (safeMime === "image/jpg") safeMime = "image/jpeg";
-          if (isPdfAttachment(safeMime, resolved.fileName) && resolved.data.length < 20_000_000) {
+          const safeMime = normalizeMimeType(resolved.mimeType);
+          const hasValidData = isValidNonEmptyBase64(resolved.data);
+          if (isPdfAttachment(safeMime, resolved.fileName) && hasValidData && resolved.data.length < 20_000_000) {
             msgParts.push({
               inlineData: {
                 mimeType: "application/pdf",
@@ -4298,12 +4514,14 @@ export async function chatWithAdi(
             });
             if (!resolved.extractedText && resolved.pdfPageImages && resolved.pdfPageImages.length > 0) {
               for (const pg of resolved.pdfPageImages) {
-                msgParts.push({
-                  inlineData: {
-                    mimeType: pg.mimeType,
-                    data: pg.data,
-                  },
-                });
+                if (isValidNonEmptyBase64(pg.data)) {
+                  msgParts.push({
+                    inlineData: {
+                      mimeType: normalizeMimeType(pg.mimeType),
+                      data: pg.data,
+                    },
+                  });
+                }
               }
             }
           } else if (resolved.extractedText) {
@@ -4311,9 +4529,9 @@ export async function chatWithAdi(
               ? resolved.extractedText.slice(0, 40000) + "\n...[Document truncated]"
               : resolved.extractedText;
             msgParts.push({
-              text: `\n\n[Attached File: ${label} (${resolved.mimeType})]\n\`\`\`\n${clippedText}\n\`\`\``
+              text: `\n\n[Attached File: ${label} (${safeMime})]\n\`\`\`\n${clippedText}\n\`\`\``
             });
-          } else if (isGeminiInlineMime(safeMime)) {
+          } else if (isGeminiInlineMime(safeMime) && hasValidData) {
             msgParts.push({
               inlineData: {
                 mimeType: safeMime,
@@ -4322,22 +4540,30 @@ export async function chatWithAdi(
             });
           } else {
             msgParts.push({
-              text: `\n\n[Attached File: ${label} (${resolved.mimeType}) — binary file attached; no extractable plain text]`
+              text: `\n\n[Attached File: ${label} (${safeMime}) — binary file attached; no extractable plain text]`
             });
           }
         } else if (att.startsWith("data:")) {
           const commaIdx = att.indexOf(",");
           if (commaIdx !== -1) {
-            let mimeType = (att.slice(0, commaIdx).match(/data:([^;]+)/i)?.[1] || "image/jpeg").toLowerCase();
-            if (mimeType === "image/jpg") mimeType = "image/jpeg";
-            if (isGeminiInlineMime(mimeType)) {
+            const rawMime = att.slice(0, commaIdx).match(/data:([^;]+)/i)?.[1] || "image/jpeg";
+            const mimeType = normalizeMimeType(rawMime);
+            const rawData = att.slice(commaIdx + 1).trim();
+            if (isGeminiInlineMime(mimeType) && isValidNonEmptyBase64(rawData)) {
               msgParts.push({
                 inlineData: {
                   mimeType,
-                  data: att.slice(commaIdx + 1),
+                  data: rawData,
                 },
               });
             }
+          }
+        } else {
+          const failed = failedAttachmentsMap.get(att);
+          if (failed) {
+            msgParts.push({
+              text: `\n\n[Attachment unavailable: ${failed.fileName} — ${failed.reason}]`
+            });
           }
         }
       }

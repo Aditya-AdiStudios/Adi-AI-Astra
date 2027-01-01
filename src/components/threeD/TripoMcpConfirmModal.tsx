@@ -20,6 +20,7 @@ interface TripoMcpConfirmModalProps {
   inspectionReport?: TripoVisualInspectionReport | null;
   submitting: boolean;
   onConfirm: (payload: {
+    planToken?: string;
     selectedModel: string;
     optimizedPrompt: string;
     estimatedCredits: number;
@@ -74,6 +75,42 @@ export function TripoMcpConfirmModal({
               </div>
               <p className="text-slate-600 dark:text-slate-300 mt-1">{inspectionReport.summary}</p>
             </div>
+            {inspectionReport.meshStats && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-400">Vertices</div>
+                  <div className="mt-0.5 font-mono tabular-nums">
+                    {inspectionReport.meshStats.vertexCount != null
+                      ? inspectionReport.meshStats.vertexCount.toLocaleString()
+                      : "—"}
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-400">Meshes</div>
+                  <div className="mt-0.5 font-mono tabular-nums">
+                    {inspectionReport.meshStats.meshCount != null
+                      ? inspectionReport.meshStats.meshCount
+                      : "—"}
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-400">Format</div>
+                  <div className="mt-0.5 uppercase font-mono">
+                    {inspectionReport.meshStats.format || "GLB"}
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-400">Textures</div>
+                  <div className="mt-0.5">
+                    {inspectionReport.meshStats.hasTextures == null
+                      ? "Unknown"
+                      : inspectionReport.meshStats.hasTextures
+                      ? "Included"
+                      : "None"}
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-900">
                 <div className="text-[10px] font-semibold uppercase text-slate-400">Identity</div>
@@ -136,6 +173,12 @@ export function TripoMcpConfirmModal({
   const estimatedCost = activeOption?.estimatedCredits ?? 30;
   const remainingAfter =
     plan.verifiedBalance !== null ? Math.max(0, plan.verifiedBalance - estimatedCost) : null;
+  const isFallbackPlanner = plan.blueprint.executionMode === "deterministic_fallback";
+  const formatEstimateDate = (ts?: string) => {
+    if (!ts) return "";
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? ts : d.toISOString().slice(0, 10);
+  };
 
   return (
     <div className="fixed inset-0 z-[140] flex items-center justify-center p-4 bg-black/65">
@@ -146,8 +189,13 @@ export function TripoMcpConfirmModal({
             <Brain className="w-4 h-4 text-teal-500" />
             <div>
               <div className="text-sm font-bold">Tripo Studio Generation Confirmation</div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                Planned with {plan.blueprint.reasoningModel} · 0 credits spent so far
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
+                <span>
+                  {isFallbackPlanner
+                    ? "Deterministic local template · No AI call"
+                    : `Planned with ${plan.blueprint.reasoningModel} · ${plan.blueprint.aiCallCount || 1} structured AI call · Thinking: ${plan.blueprint.thinkingLevelUsed.toUpperCase()}`}
+                </span>
+                <span>· 0 credits spent so far</span>
               </div>
             </div>
           </div>
@@ -190,13 +238,26 @@ export function TripoMcpConfirmModal({
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowStages((v) => !v)}
-              className="text-[11px] font-semibold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
-            >
-              {showStages ? "Hide 12-stage reasoning log" : "Show 12-stage reasoning log"}
-            </button>
+            <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+              <button
+                type="button"
+                onClick={() => setShowStages((v) => !v)}
+                className="text-[11px] font-semibold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+              >
+                {showStages ? "Hide structured analysis (12 sections)" : "Show structured analysis (12 sections)"}
+              </button>
+              <span
+                className={`text-[10px] font-medium px-2 py-0.5 rounded ${
+                  isFallbackPlanner
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                }`}
+              >
+                {isFallbackPlanner
+                  ? "Local fallback"
+                  : `Single-pass AI · ${plan.blueprint.thinkingLevelUsed.toUpperCase()}`}
+              </span>
+            </div>
             {showStages && (
               <div className="mt-1 space-y-1 max-h-40 overflow-y-auto border-t border-slate-200 dark:border-slate-800 pt-2">
                 {plan.blueprint.stages.map((s) => (
@@ -230,6 +291,7 @@ export function TripoMcpConfirmModal({
               <div className="space-y-1.5">
                 {plan.options.map((opt) => {
                   const selected = activeOption?.id === opt.id;
+                  const isLive = opt.costSource === "mcp_live_estimate";
                   return (
                     <button
                       key={opt.id}
@@ -255,6 +317,16 @@ export function TripoMcpConfirmModal({
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                         {opt.reason}
                       </div>
+                      <div className="text-[10px] text-slate-400 mt-1 flex items-center gap-1.5 flex-wrap">
+                        <span>
+                          {isLive
+                            ? "Live MCP estimate"
+                            : "Policy reference — not a guaranteed quote"}
+                        </span>
+                        {opt.estimateTimestamp && (
+                          <span>· {formatEstimateDate(opt.estimateTimestamp)}</span>
+                        )}
+                      </div>
                     </button>
                   );
                 })}
@@ -272,19 +344,41 @@ export function TripoMcpConfirmModal({
               <span className="text-slate-600 dark:text-slate-300">Selected model:</span>
               <span className="font-semibold text-right">{activeOption?.label || "Unavailable"}</span>
               <span className="text-slate-600 dark:text-slate-300">Estimated cost:</span>
-              <span className="font-semibold text-right tabular-nums">~{estimatedCost} credits (estimate)</span>
+              <span className="font-semibold text-right tabular-nums">
+                ~{estimatedCost} credits (
+                {activeOption?.costSource === "mcp_live_estimate"
+                  ? activeOption?.isGuaranteedQuote
+                    ? "live quote"
+                    : "live MCP estimate"
+                  : "policy ref"}
+                )
+              </span>
+              <span className="text-slate-600 dark:text-slate-300">Cost source:</span>
+              <span className="font-medium text-right text-[10px]">
+                {activeOption?.costSource === "mcp_live_estimate"
+                  ? `Live MCP estimate${activeOption?.estimateTimestamp ? ` · ${formatEstimateDate(activeOption.estimateTimestamp)}` : ""}`
+                  : `Policy reference — not a guaranteed quote${activeOption?.estimateTimestamp ? ` · ${formatEstimateDate(activeOption.estimateTimestamp)}` : ""}`}
+              </span>
               <span className="text-slate-600 dark:text-slate-300">Available balance:</span>
               <span className="font-semibold text-right tabular-nums">
                 {plan.verifiedBalance !== null
                   ? `${plan.verifiedBalance} credits (verified)`
-                  : `Unverified (${plan.monthlyAllowance}/mo Free baseline)`}
+                  : "Unverified — check in Tripo Studio"}
               </span>
               <span className="text-slate-600 dark:text-slate-300">Expected remaining:</span>
               <span className="font-semibold text-right tabular-nums">
                 {remainingAfter !== null
                   ? `${remainingAfter} credits`
-                  : `~${Math.max(0, plan.monthlyAllowance - plan.monthlyUsedEstimate - estimatedCost)} credits`}
+                  : "Unverified (depends on current Tripo balance)"}
               </span>
+              {plan.maxCreditsPerJob != null && (
+                <>
+                  <span className="text-slate-600 dark:text-slate-300">Per-job limit:</span>
+                  <span className="font-medium text-right tabular-nums">
+                    {plan.maxCreditsPerJob} credits max
+                  </span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -304,6 +398,7 @@ export function TripoMcpConfirmModal({
             disabled={!plan.connected || !plan.toolFound || submitting}
             onClick={() =>
               onConfirm({
+                planToken: plan.planToken,
                 selectedModel: activeOption?.id || "default-mcp-model",
                 optimizedPrompt: editedPrompt.trim() || plan.blueprint.optimizedPrompt,
                 estimatedCredits: estimatedCost,

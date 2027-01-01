@@ -233,17 +233,48 @@ export function appendUploadChunk(
   filename: string,
   chunk: Buffer,
   isFinal: boolean,
-  mimeType?: string
+  mimeType?: string,
+  options?: { expectedSize?: number; chunkIndex?: number }
 ): { uploadId: string; bytesWritten: number; record?: StoredFileRecord } {
   const safeUploadId = uploadId.replace(/[^a-zA-Z0-9_-]/g, '');
   if (!safeUploadId) throw new Error('Invalid uploadId');
   const safeName = path.basename(filename || 'upload.bin').replace(/[^\w.\- ()]/g, '_');
   const partPath = resolveUserPath(userId, `.upload_${safeUploadId}_${safeName}.part`);
-  fs.appendFileSync(partPath, chunk);
-  const bytesWritten = fs.statSync(partPath).size;
+  if (chunk.length > 0) {
+    // Reject disguised executable binaries on the very first chunk
+    if (!fs.existsSync(partPath) && chunk.length >= 4) {
+      const b0 = chunk[0], b1 = chunk[1], b2 = chunk[2], b3 = chunk[3];
+      const isPe = b0 === 0x4d && b1 === 0x5a;
+      const isElf = b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46;
+      const isMachO =
+        (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
+        (b0 === 0xce && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+        (b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+        (b0 === 0xca && b1 === 0xfe && b2 === 0xba && b3 === 0xbe);
+      if (isPe || isElf || isMachO) {
+        throw new Error(`Upload rejected for "${safeName}": detected disguised executable binary.`);
+      }
+    }
+    fs.appendFileSync(partPath, chunk);
+  }
+  const bytesWritten = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
 
   if (!isFinal) {
     return { uploadId: safeUploadId, bytesWritten };
+  }
+
+  if (bytesWritten <= 0) {
+    if (fs.existsSync(partPath)) {
+      try { fs.unlinkSync(partPath); } catch {}
+    }
+    throw new Error(`Upload "${safeName}" finalized with 0 bytes.`);
+  }
+
+  if (typeof options?.expectedSize === 'number' && options.expectedSize > 0 && bytesWritten !== options.expectedSize) {
+    if (fs.existsSync(partPath)) {
+      try { fs.unlinkSync(partPath); } catch {}
+    }
+    throw new Error(`Upload integrity check failed for "${safeName}" (received ${bytesWritten} bytes, expected ${options.expectedSize} bytes).`);
   }
 
   const fileId = `file_${crypto.randomBytes(8).toString('hex')}`;
@@ -267,6 +298,40 @@ export function appendUploadChunk(
   index.unshift(record);
   saveUserIndex(userId, index);
   return { uploadId: safeUploadId, bytesWritten, record };
+}
+
+export function cancelUploadChunk(userId: string, uploadId: string, filename: string): boolean {
+  const safeUploadId = String(uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeUploadId) return false;
+  const safeName = path.basename(filename || 'upload.bin').replace(/[^\w.\- ()]/g, '_');
+  const partPath = resolveUserPath(userId, `.upload_${safeUploadId}_${safeName}.part`);
+  try {
+    if (fs.existsSync(partPath)) {
+      fs.unlinkSync(partPath);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+export function cleanupStaleUploadChunks(userId: string, maxAgeMs = 60 * 60 * 1000): number {
+  let removed = 0;
+  try {
+    const userDir = resolveUserPath(userId, '.');
+    const cutoff = Date.now() - maxAgeMs;
+    for (const entry of fs.readdirSync(userDir)) {
+      if (!entry.startsWith('.upload_') || !entry.endsWith('.part')) continue;
+      const full = path.join(userDir, entry);
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs < cutoff) {
+          fs.unlinkSync(full);
+          removed++;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
 }
 
 export function getUserFileStream(userId: string, fileId: string): { record: StoredFileRecord; stream: fs.ReadStream } {

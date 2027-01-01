@@ -403,7 +403,7 @@ export function extractStructuredMcpContent(toolResult: any): {
 function parseBalanceFromMcpPayload(parsed: { text: string; json: any }): TripoCreditBalanceInfo {
   const obj = parsed.json && typeof parsed.json === "object" ? parsed.json : null;
   let available: number | null = null;
-  let allowance = TRIPO_MCP_FREE_MONTHLY_CREDITS;
+  let allowance: number | null = null;
   let planName: string | undefined;
 
   if (obj) {
@@ -453,6 +453,7 @@ function parseBalanceFromMcpPayload(parsed: { text: string; json: any }): TripoC
     verified: available !== null,
     availableCredits: available,
     monthlyAllowance: allowance,
+    referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS,
     planName,
     rawSummary: parsed.text ? parsed.text.slice(0, 240) : undefined,
     fetchedAt: Date.now(),
@@ -492,7 +493,8 @@ export async function discoverAndPersistTripoTools(
   let balance: TripoCreditBalanceInfo = {
     verified: false,
     availableCredits: null,
-    monthlyAllowance: conn.balance?.monthlyAllowance || TRIPO_MCP_FREE_MONTHLY_CREDITS,
+    monthlyAllowance: null,
+    referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS,
     source: "unavailable",
   };
 
@@ -566,3 +568,50 @@ export async function callTripoMcpToolForUser(
   const parsed = extractStructuredMcpContent(out.result);
   return { raw: out.result, parsed, conn: out.conn };
 }
+
+/**
+ * Rechecks the user's verified Tripo Studio balance using a discovered read-only billing tool.
+ * Leaves balance honestly marked unavailable if no billing tool is exposed or if the check fails.
+ */
+export async function refreshTripoBalanceForUser(
+  conn: StoredTripoMcpConnection
+): Promise<TripoCreditBalanceInfo> {
+  const balanceTool = (conn.discoveredTools || []).find(
+    (t) =>
+      t.capabilityTags.includes("billing") &&
+      /(balance|credit|quota|wallet|account|usage)/i.test(t.name) &&
+      (!t.inputSchema.required || t.inputSchema.required.length === 0)
+  );
+  if (!balanceTool) {
+    return conn.balance?.verified
+      ? conn.balance
+      : {
+          verified: false,
+          availableCredits: null,
+          monthlyAllowance: null,
+          referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS,
+          source: "unavailable",
+        };
+  }
+  try {
+    const out = await callTripoMcpToolForUser(conn.userId, balanceTool.name, {}, { timeoutMs: 10_000 });
+    if (!out.parsed.isError) {
+      const fresh = parseBalanceFromMcpPayload(out.parsed);
+      out.conn.balance = fresh;
+      await saveUserTripoConnection(out.conn);
+      return fresh;
+    }
+  } catch {
+    // Keep prior status honestly if live recheck fails
+  }
+  return conn.balance?.verified
+    ? conn.balance
+    : {
+        verified: false,
+        availableCredits: null,
+        monthlyAllowance: null,
+        referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS,
+        source: "unavailable",
+      };
+}
+

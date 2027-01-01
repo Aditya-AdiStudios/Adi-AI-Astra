@@ -2,9 +2,17 @@ import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { authAdmin } from "../../core/firebaseAdmin.js";
 import { checkUserRateLimit, resolveCallerIdentity } from "../../security/firebaseAuth.js";
-import { assertSafePublicUrl } from "../../security/ssrfGuard.js";
-import { inferFormatFromUrlOrContentType, validateThreeDBinary } from "../meshValidation.js";
-import { saveGenerated3DModel } from "../threeDStorage.js";
+import {
+  assertSafeExternalAssetUrl,
+  inferFormatFromUrlOrContentType,
+  validateThreeDBinary,
+} from "../meshValidation.js";
+import {
+  getStored3DModelById,
+  saveGenerated3DModel,
+  updateUser3DModelTelemetry,
+} from "../threeDStorage.js";
+import type { ToolExecutionStep } from "../types.js";
 import { runAstraDeepReasoningPlanner } from "./astraDeepReasoning.js";
 import {
   buildArgumentsForDiscoveredTool,
@@ -13,14 +21,19 @@ import {
   extractTaskIdFromMcpResult,
   findAssetListTool,
   findDownloadOrExportTool,
+  findEstimateTool,
   findGenerationTool,
   findTaskCancelTool,
   findTaskStatusTool,
+  inspectTripoToolInputCapabilities,
+  resolveAuthoritativeModelCost,
+  type LiveMcpCostQuote,
 } from "./tripoCreditManager.js";
 import {
   callTripoMcpToolForUser,
   clearTripoMcpSession,
   discoverAndPersistTripoTools,
+  refreshTripoBalanceForUser,
 } from "./tripoMcpClient.js";
 import {
   buildTripoAuthorizeUrl,
@@ -37,24 +50,29 @@ import {
 } from "./tripoMcpOAuth.js";
 import {
   TRIPO_OAUTH_STATE_COOKIE,
+  claimTripoPlanIdOnce,
   computeMonthlyCreditsUsed,
   consumeTripoOAuthState,
   createTripoOAuthState,
   defaultSpendingSettings,
   deleteUserTripoConnection,
   encryptTripoToken,
-  getEffectiveMonthlyAllowance,
+  getTripoPersistenceStatus,
   getUserTripoConnection,
   recordTripoUsageEntry,
   saveUserTripoConnection,
+  signTripoGenerationPlan,
   updateTripoUsageEntry,
+  verifyTripoGenerationPlanToken,
 } from "./tripoMcpVault.js";
 import { inspectTripoGeneratedModel } from "./tripoVisualInspector.js";
 import {
   TRIPO_MCP_AUTH_RENEWAL_MS,
-  TRIPO_MCP_FREE_MONTHLY_CREDITS,
+  TRIPO_MCP_DEFAULT_MAX_JOB_CREDITS,
+  TRIPO_MCP_FREE_MONTHLY_CREDITS_REFERENCE,
   TRIPO_MCP_SERVER_URL,
   type PublicTripoMcpStatus,
+  type SignedTripoGenerationPlan,
   type StoredTripoMcpConnection,
   type TripoMcpCapabilitySummary,
 } from "./types.js";
@@ -83,6 +101,12 @@ const EMPTY_CAPABILITIES: TripoMcpCapabilitySummary = {
 
 const CALLBACK_COOKIE_PATH = "/api/3d/tripo-mcp/oauth/callback";
 const MAX_MODEL_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+const PLAN_TTL_MS = 10 * 60 * 1000;
+
+export interface TripoMcpRouteOptions {
+  /** Strictly for isolated automated tests; production always uses Firebase Admin token verification. */
+  testAuthResolver?: (req: Request) => Promise<string | null>;
+}
 
 function buildSetStateCookieHeader(nonce: string): string {
   return `${TRIPO_OAUTH_STATE_COOKIE}=${encodeURIComponent(nonce)}; Path=${CALLBACK_COOKIE_PATH}; HttpOnly; Secure; SameSite=None; Max-Age=600`;
@@ -92,7 +116,10 @@ function buildClearStateCookieHeader(): string {
   return `${TRIPO_OAUTH_STATE_COOKIE}=; Path=${CALLBACK_COOKIE_PATH}; HttpOnly; Secure; SameSite=None; Max-Age=0`;
 }
 
-function toPublicStatus(conn: StoredTripoMcpConnection | null): PublicTripoMcpStatus {
+function toPublicStatus(
+  conn: StoredTripoMcpConnection | null,
+  persistence?: { mode: string; durable: boolean }
+): PublicTripoMcpStatus {
   const callbackUrl = getTripoOAuthCallbackUrl();
   if (!conn) {
     return {
@@ -108,7 +135,8 @@ function toPublicStatus(conn: StoredTripoMcpConnection | null): PublicTripoMcpSt
       balance: {
         verified: false,
         availableCredits: null,
-        monthlyAllowance: TRIPO_MCP_FREE_MONTHLY_CREDITS,
+        monthlyAllowance: null,
+        referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS_REFERENCE,
         source: "unavailable",
       },
       monthlyUsedEstimate: 0,
@@ -116,6 +144,8 @@ function toPublicStatus(conn: StoredTripoMcpConnection | null): PublicTripoMcpSt
       recentTasks: [],
       monthlyHistory: [],
       requiresReauth: false,
+      persistenceMode: persistence?.mode,
+      persistenceReady: persistence?.durable,
     };
   }
 
@@ -151,18 +181,39 @@ function toPublicStatus(conn: StoredTripoMcpConnection | null): PublicTripoMcpSt
     balance: conn.balance || {
       verified: false,
       availableCredits: null,
-      monthlyAllowance: getEffectiveMonthlyAllowance(conn),
+      monthlyAllowance: null,
+      referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS_REFERENCE,
       source: "unavailable",
     },
     monthlyUsedEstimate: computeMonthlyCreditsUsed(history),
-    settings: conn.settings || defaultSpendingSettings(),
+    settings: {
+      ...defaultSpendingSettings(),
+      ...(conn.settings || {}),
+    },
     recentTasks: history.slice(0, 15),
     monthlyHistory,
     requiresReauth: conn.status === "expired" || conn.status === "revoked",
+    persistenceMode: persistence?.mode,
+    persistenceReady: persistence?.durable,
   };
 }
 
-async function requireAuthenticatedUser(req: Request, res: Response): Promise<string | null> {
+async function resolveAuthedUser(
+  req: Request,
+  res: Response,
+  opts?: TripoMcpRouteOptions
+): Promise<string | null> {
+  if (opts?.testAuthResolver) {
+    const uid = await opts.testAuthResolver(req);
+    if (!uid || uid === "guest") {
+      res.status(401).json({
+        error: "Please sign in to Adi AI to connect and use your personal Tripo Studio account.",
+        code: "AUTH_REQUIRED",
+      });
+      return null;
+    }
+    return uid;
+  }
   const caller = await resolveCallerIdentity(req, authAdmin);
   if (!caller.isAuthenticated || !caller.userId || caller.userId === "guest") {
     res.status(401).json({
@@ -174,6 +225,51 @@ async function requireAuthenticatedUser(req: Request, res: Response): Promise<st
   return caller.userId;
 }
 
+async function probeLiveMcpEstimates(
+  userId: string,
+  conn: StoredTripoMcpConnection,
+  mode: string
+): Promise<Record<string, LiveMcpCostQuote>> {
+  const quotes: Record<string, LiveMcpCostQuote> = {};
+  const estTool = findEstimateTool(conn.discoveredTools || []);
+  if (!estTool) return quotes;
+
+  const models =
+    conn.capabilities?.exposedModels?.length > 0
+      ? conn.capabilities.exposedModels.slice(0, 6)
+      : ["default-mcp-model"];
+
+  for (const modelId of models) {
+    try {
+      const args = buildArgumentsForDiscoveredTool(estTool, {
+        model: modelId === "default-mcp-model" ? undefined : modelId,
+        prompt: "estimate",
+        texture: true,
+      });
+      const res = await callTripoMcpToolForUser(userId, estTool.name, args, { timeoutMs: 8_000 });
+      if (res.parsed.isError) continue;
+      const obj = res.parsed.json;
+      const rawCredits =
+        obj?.estimated_credits ??
+        obj?.estimatedCredits ??
+        obj?.credits ??
+        obj?.cost ??
+        obj?.data?.credits ??
+        obj?.data?.cost;
+      if (typeof rawCredits === "number" && Number.isFinite(rawCredits) && rawCredits >= 0) {
+        quotes[modelId] = {
+          credits: Math.round(rawCredits),
+          timestamp: new Date().toISOString(),
+          note: `Live credit estimate returned by Tripo MCP tool "${estTool.name}" (mode: ${mode}).`,
+        };
+      }
+    } catch {
+      // Leave model to fall back cleanly to policy_reference
+    }
+  }
+  return quotes;
+}
+
 async function downloadAndStoreTripoAsset(params: {
   userId: string;
   assetUrl: string;
@@ -181,10 +277,16 @@ async function downloadAndStoreTripoAsset(params: {
   prompt: string;
   enhancedPrompt: string;
   modelSelected?: string;
+  generationMode: string;
+  mcpToolExecuted: string;
+  downloadToolExecuted?: string;
+  estimatedCredits?: number;
+  costSource?: "mcp_live_estimate" | "policy_reference";
   mode: "text-to-3d" | "image-to-3d" | "high-detail-3d";
   contentTypeHint?: string;
 }) {
-  const safeUrl = await assertSafePublicUrl(params.assetUrl);
+  const safeUrl = assertSafeExternalAssetUrl(params.assetUrl);
+  const dlStart = Date.now();
   const res = await fetch(safeUrl.toString(), {
     method: "GET",
     redirect: "follow",
@@ -212,6 +314,39 @@ async function downloadAndStoreTripoAsset(params: {
     throw new Error(validation.reason || "Tripo returned an invalid 3D model file.");
   }
 
+  const toolsExecuted: ToolExecutionStep[] = [
+    {
+      tool: "astra_3d_planner",
+      label: "Tripo Studio MCP Generation",
+      status: "completed",
+      detail: `Tripo MCP tool executed: ${params.mcpToolExecuted} (mode=${params.generationMode}, model=${params.modelSelected || "default"})`,
+      durationMs: 0,
+    },
+    {
+      tool: "astra_mesh_inspector",
+      label: "Binary Mesh Validation",
+      status: "completed",
+      detail: `Binary validated: format=${validation.format}, meshes=${validation.meshCount ?? "unknown"}, vertices=${validation.vertexCount ?? "unknown"}, hasTextures=${Boolean(validation.hasTextures)}`,
+      durationMs: Math.max(1, Date.now() - dlStart),
+    },
+  ];
+  if (params.downloadToolExecuted) {
+    toolsExecuted.splice(1, 0, {
+      tool: "astra_export_studio",
+      label: "Tripo Asset Download",
+      status: "completed",
+      detail: `Download tool executed: ${params.downloadToolExecuted}`,
+      durationMs: 0,
+    });
+  }
+
+  const costLabel =
+    typeof params.estimatedCredits === "number"
+      ? `${params.estimatedCredits} Tripo Studio Account Credits (${
+          params.costSource === "mcp_live_estimate" ? "live MCP estimate" : "policy reference"
+        })`
+      : "Tripo Studio Account Credits (user-authorized)";
+
   return await saveGenerated3DModel({
     userId: params.userId,
     title: params.title.slice(0, 80) || "Tripo Studio Asset",
@@ -226,22 +361,23 @@ async function downloadAndStoreTripoAsset(params: {
     vertexCount: validation.vertexCount,
     pipelineTelemetry: {
       selectedMethod: "gemini-tripo",
-      costTier: "free-local",
-      costEstimateLabel: "Tripo Studio Account Credits",
-      routingReason: "Generated using the user's connected Tripo Studio MCP account via OAuth 2.1.",
-      toolsExecuted: [],
+      costTier: "user-account-credits",
+      costEstimateLabel: costLabel,
+      routingReason: `Generated using the user's connected Tripo Studio MCP account via tool "${params.mcpToolExecuted}" (mode: ${params.generationMode}, model: ${params.modelSelected || "default"}).`,
+      toolsExecuted,
       correctionAttempts: 0,
       maxCorrectionAttempts: 0,
       blenderScriptGenerated: false,
       blenderExecutedNatively: false,
-      textureGenerationMode: "cloud-baked",
+      textureGenerationMode: validation.hasTextures ? "cloud-baked" : "none",
       exportFormatsReady: [validation.format],
-      inspectionPassed: true,
+      // Strictly false until real Gemini Vision visual inspection runs after download/render.
+      inspectionPassed: false,
       semanticValidationPassed: false,
       semanticScore: 0,
-      componentCount: 0,
+      componentCount: validation.meshCount ?? 0,
       requestedProvider: "tripo-mcp",
-      actualProvider: "Tripo Studio MCP (Connected Account)",
+      actualProvider: `Tripo Studio MCP (${params.mcpToolExecuted})`,
       modelId: params.modelSelected || "tripo-studio-mcp",
       qaStageStatus: "semantic_qa_unverified",
       visionVerified: false,
@@ -250,13 +386,16 @@ async function downloadAndStoreTripoAsset(params: {
   });
 }
 
-export function createTripoMcpRoutes(): Router {
+export function createTripoMcpRoutes(options?: TripoMcpRouteOptions): Router {
   const router = Router();
 
   // Read-only live metadata discovery probe (never exposes secrets)
   router.get("/api/3d/tripo-mcp/discovery", async (_req, res) => {
     try {
-      const discovery = await discoverTripoOAuthMetadata();
+      const [discovery, persistence] = await Promise.all([
+        discoverTripoOAuthMetadata(),
+        getTripoPersistenceStatus(),
+      ]);
       return res.json({
         ok: true,
         mcpServerUrl: discovery.mcpServerUrl,
@@ -272,6 +411,8 @@ export function createTripoMcpRoutes(): Router {
         supportsRevocation: Boolean(discovery.authServerMetadata.revocation_endpoint),
         callbackUrl: getTripoOAuthCallbackUrl(),
         scopes: selectSupportedScopes(discovery),
+        persistenceMode: persistence.mode,
+        persistenceDurable: persistence.durable,
       });
     } catch (err: any) {
       return res.status(502).json({
@@ -282,19 +423,30 @@ export function createTripoMcpRoutes(): Router {
   });
 
   router.get("/api/3d/tripo-mcp/status", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     try {
+      const persistence = await getTripoPersistenceStatus();
+      if (persistence.mode === "unconfigured") {
+        return res.status(503).json({
+          error: persistence.warning || "Durable Supabase storage is not configured.",
+          code: "TRIPO_STORAGE_UNCONFIGURED",
+          persistenceMode: persistence.mode,
+          persistenceReady: false,
+        });
+      }
       const conn = await getUserTripoConnection(userId);
-      return res.json(toPublicStatus(conn));
+      return res.json(toPublicStatus(conn, persistence));
     } catch (err: any) {
-      return res.status(500).json({ error: err?.message || "Failed to load Tripo Studio status." });
+      return res
+        .status(err?.statusCode || 500)
+        .json({ error: err?.message || "Failed to load Tripo Studio status.", code: err?.code });
     }
   });
 
   // Start OAuth 2.1 Authorization Code + PKCE + Dynamic Client Registration flow
   router.post("/api/3d/tripo-mcp/oauth/start", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
 
     const rl = checkUserRateLimit(`tripo-mcp-oauth:${userId}`, 10, 60_000);
@@ -303,13 +455,21 @@ export function createTripoMcpRoutes(): Router {
     }
 
     try {
+      const persistence = await getTripoPersistenceStatus();
+      if (persistence.mode === "unconfigured") {
+        return res.status(503).json({
+          error: persistence.warning || "Durable Supabase storage is not configured.",
+          code: "TRIPO_STORAGE_UNCONFIGURED",
+        });
+      }
+
       const discovery = await discoverTripoOAuthMetadata();
       const redirectUri = getTripoOAuthCallbackUrl();
       const client = await ensureTripoDynamicClient(discovery, redirectUri);
       const scopes = selectSupportedScopes(discovery);
       const { codeVerifier, codeChallenge } = generatePkcePair();
 
-      const { state, nonce } = createTripoOAuthState({
+      const { state, nonce } = await createTripoOAuthState({
         userId,
         codeVerifier,
         redirectUri,
@@ -338,9 +498,9 @@ export function createTripoMcpRoutes(): Router {
         issuer: discovery.authServerMetadata.issuer,
       });
     } catch (err: any) {
-      return res.status(500).json({
+      return res.status(err?.statusCode || 500).json({
         error: err?.message || "Failed to start Tripo Studio OAuth authorization.",
-        code: "TRIPO_OAUTH_START_FAILED",
+        code: err?.code || "TRIPO_OAUTH_START_FAILED",
       });
     }
   });
@@ -366,20 +526,20 @@ export function createTripoMcpRoutes(): Router {
           .send(renderTripoOAuthCallbackHtml(false, errorDesc || error));
       }
 
-      const pending = consumeTripoOAuthState(state, nonceCookie);
-      if (!code || !pending) {
-        return res
-          .status(400)
-          .type("html")
-          .send(
-            renderTripoOAuthCallbackHtml(
-              false,
-              "Invalid or expired OAuth state. Please allow third-party cookies in your browser and try connecting again."
-            )
-          );
-      }
-
       try {
+        const pending = await consumeTripoOAuthState(state, nonceCookie);
+        if (!code || !pending) {
+          return res
+            .status(400)
+            .type("html")
+            .send(
+              renderTripoOAuthCallbackHtml(
+                false,
+                "Invalid or expired OAuth state. Please allow third-party cookies in your browser and try connecting again."
+              )
+            );
+        }
+
         const discovery = await discoverTripoOAuthMetadata();
         const tokens = await exchangeTripoAuthCode({
           discovery,
@@ -421,17 +581,20 @@ export function createTripoMcpRoutes(): Router {
           balance: existing?.balance || {
             verified: false,
             availableCredits: null,
-            monthlyAllowance: TRIPO_MCP_FREE_MONTHLY_CREDITS,
+            monthlyAllowance: null,
+            referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS_REFERENCE,
             source: "unavailable",
           },
-          settings: existing?.settings || defaultSpendingSettings(),
+          settings: {
+            ...defaultSpendingSettings(),
+            ...(existing?.settings || {}),
+          },
           usageHistory: existing?.usageHistory || [],
           updatedAt: now,
         };
 
         await saveUserTripoConnection(conn);
 
-        // Immediately initialize MCP session & discover runtime tools + balance
         try {
           conn = await discoverAndPersistTripoTools(conn);
         } catch (discErr: any) {
@@ -442,7 +605,7 @@ export function createTripoMcpRoutes(): Router {
         return res.status(200).type("html").send(renderTripoOAuthCallbackHtml(true));
       } catch (err: any) {
         console.error("[Tripo MCP OAuth Callback Error]:", err?.message || err);
-        // Never return 502/503/504 from callback (AI Studio proxy intercepts them with warmup.html)
+        // Never return 502/503/504 from callback (proxy intercepts those with warmup.html)
         return res
           .status(500)
           .type("html")
@@ -457,7 +620,7 @@ export function createTripoMcpRoutes(): Router {
   );
 
   router.post("/api/3d/tripo-mcp/oauth/refresh", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const conn = await getUserTripoConnection(userId);
     if (!conn) return res.status(404).json({ error: "Tripo Studio is not connected." });
@@ -465,7 +628,8 @@ export function createTripoMcpRoutes(): Router {
     try {
       let updated = await refreshTripoAccessToken(conn);
       updated = await discoverAndPersistTripoTools(updated);
-      return res.json(toPublicStatus(updated));
+      const persistence = await getTripoPersistenceStatus();
+      return res.json(toPublicStatus(updated, persistence));
     } catch (err: any) {
       return res.status(401).json({
         error: err?.message || "Failed to refresh Tripo Studio authorization.",
@@ -476,17 +640,15 @@ export function createTripoMcpRoutes(): Router {
 
   // Read-only verification: initializes MCP, discovers tools & checks balance (0 credits spent)
   router.post("/api/3d/tripo-mcp/verify", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const conn = await getUserTripoConnection(userId);
     if (!conn) return res.status(404).json({ error: "Tripo Studio is not connected." });
 
     try {
       const updated = await discoverAndPersistTripoTools(conn);
-      return res.json({
-        ok: true,
-        ...toPublicStatus(updated),
-      });
+      const persistence = await getTripoPersistenceStatus();
+      return res.json({ ok: true, ...toPublicStatus(updated, persistence) });
     } catch (err: any) {
       conn.lastError = err?.message || "Connection verification failed.";
       if (err?.statusCode === 401) conn.status = "expired";
@@ -500,7 +662,7 @@ export function createTripoMcpRoutes(): Router {
   });
 
   router.post("/api/3d/tripo-mcp/disconnect", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const conn = await getUserTripoConnection(userId);
     if (conn) {
@@ -512,7 +674,7 @@ export function createTripoMcpRoutes(): Router {
   });
 
   router.get("/api/3d/tripo-mcp/tools", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const conn = await getUserTripoConnection(userId);
     if (!conn) return res.status(404).json({ error: "Tripo Studio is not connected." });
@@ -526,19 +688,24 @@ export function createTripoMcpRoutes(): Router {
   });
 
   router.post("/api/3d/tripo-mcp/settings", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const conn = await getUserTripoConnection(userId);
     if (!conn) return res.status(404).json({ error: "Tripo Studio is not connected." });
 
     const body = req.body || {};
-    const maxCredits = Number(body.autoApproveMaxCredits);
+    const maxAuto = Number(body.autoApproveMaxCredits);
+    const maxJob = Number(body.maxCreditsPerJob);
     conn.settings = {
       autoApproveEnabled: Boolean(body.autoApproveEnabled),
       autoApproveMaxCredits:
-        Number.isFinite(maxCredits) && maxCredits >= 0 && maxCredits <= 500
-          ? Math.round(maxCredits)
+        Number.isFinite(maxAuto) && maxAuto >= 0 && maxAuto <= 500
+          ? Math.round(maxAuto)
           : conn.settings?.autoApproveMaxCredits ?? 30,
+      maxCreditsPerJob:
+        Number.isFinite(maxJob) && maxJob >= 10 && maxJob <= 500
+          ? Math.round(maxJob)
+          : conn.settings?.maxCreditsPerJob ?? TRIPO_MCP_DEFAULT_MAX_JOB_CREDITS,
       preferredModel:
         typeof body.preferredModel === "string" && body.preferredModel.trim()
           ? body.preferredModel.trim().slice(0, 64)
@@ -549,14 +716,22 @@ export function createTripoMcpRoutes(): Router {
           : conn.settings?.preferHdForRealistic ?? true,
     };
     await saveUserTripoConnection(conn);
-    return res.json(toPublicStatus(conn));
+    const persistence = await getTripoPersistenceStatus();
+    return res.json(toPublicStatus(conn, persistence));
   });
 
   router.get("/api/3d/tripo-mcp/history", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const conn = await getUserTripoConnection(userId);
-    if (!conn) return res.json({ recentTasks: [], monthlyHistory: [], monthlyUsedEstimate: 0 });
+    if (!conn) {
+      return res.json({
+        recentTasks: [],
+        monthlyHistory: [],
+        monthlyUsedEstimate: 0,
+        monthlyAllowance: null,
+      });
+    }
     const pub = toPublicStatus(conn);
     return res.json({
       recentTasks: pub.recentTasks,
@@ -567,17 +742,23 @@ export function createTripoMcpRoutes(): Router {
     });
   });
 
-  // Phase 3 + Phase 4 + Phase 5: Deep Reasoning + Model Selection + Credit Estimate (0 credits spent)
+  // Deep Reasoning + Model Selection + Authoritative Signed Plan (0 credits spent)
   router.post("/api/3d/tripo-mcp/plan", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const rl = checkUserRateLimit(`tripo-mcp-plan:${userId}`, 20, 60_000);
     if (!rl.allowed) {
       return res.status(429).json({ error: "Too many planning requests. Please wait a moment." });
     }
 
-    const { prompt, mode, deepThinking = true, hasReferenceImage = false, referenceImageData, userWantsSmartMesh = false } =
-      req.body || {};
+    const {
+      prompt,
+      mode,
+      deepThinking = true,
+      hasReferenceImage = false,
+      referenceImageData,
+      userWantsSmartMesh = false,
+    } = req.body || {};
 
     let refImg: { mimeType: string; base64Data: string } | null = null;
     if (typeof referenceImageData === "string" && referenceImageData.startsWith("data:image/")) {
@@ -587,12 +768,22 @@ export function createTripoMcpRoutes(): Router {
 
     try {
       const conn = await getUserTripoConnection(userId);
+      const preliminaryMode: "text-to-3d" | "image-to-3d" | "hd-model" | "smart-mesh" =
+        mode === "image-to-3d" || hasReferenceImage || refImg
+          ? "image-to-3d"
+          : userWantsSmartMesh || mode === "smart-mesh"
+          ? "smart-mesh"
+          : "text-to-3d";
+      const prelimTool = conn ? findGenerationTool(conn.discoveredTools || [], preliminaryMode) : null;
+      const toolInputCaps = inspectTripoToolInputCapabilities(prelimTool);
+
       const blueprint = await runAstraDeepReasoningPlanner({
         prompt: typeof prompt === "string" ? prompt : "",
         hasReferenceImage: Boolean(hasReferenceImage || refImg),
         deepThinking: Boolean(deepThinking),
         preferHd: conn?.settings?.preferHdForRealistic !== false,
         referenceImage: refImg,
+        tripoInputCapabilities: toolInputCaps,
       });
 
       const resolvedMode: "text-to-3d" | "image-to-3d" | "hd-model" | "smart-mesh" =
@@ -602,28 +793,74 @@ export function createTripoMcpRoutes(): Router {
           ? "smart-mesh"
           : blueprint.recommendedMode;
 
+      const liveQuotes = conn
+        ? await probeLiveMcpEstimates(userId, conn, resolvedMode)
+        : {};
+
       const selection = conn
         ? buildTripoModelOptions({
             conn,
             blueprint,
             mode: resolvedMode,
             userWantsSmartMesh: Boolean(userWantsSmartMesh),
+            liveQuotes,
           })
         : {
             options: [],
             recommendedOption: null,
             verifiedBalance: null,
-            monthlyAllowance: TRIPO_MCP_FREE_MONTHLY_CREDITS,
+            monthlyAllowance: null,
             monthlyUsedEstimate: 0,
             estimatedRemaining: null,
             toolFound: false,
           };
+
+      let planToken: string | undefined;
+      let planId: string | undefined;
+      let planExpiresAt: number | undefined;
+      const maxCreditsPerJob =
+        conn?.settings?.maxCreditsPerJob ?? TRIPO_MCP_DEFAULT_MAX_JOB_CREDITS;
+
+      if (conn && conn.status === "connected" && selection.toolFound && selection.options.length > 0) {
+        planId = `tplan_${crypto.randomBytes(12).toString("base64url")}`;
+        const issuedAt = Date.now();
+        planExpiresAt = issuedAt + PLAN_TTL_MS;
+        const allowedModels: SignedTripoGenerationPlan["allowedModels"] = {};
+        for (const opt of selection.options) {
+          if (opt.available && opt.toolName) {
+            allowedModels[opt.id] = {
+              pricingKey: opt.pricingKey,
+              estimatedCredits: opt.estimatedCredits,
+              costSource: opt.costSource,
+              estimateTimestamp: opt.estimateTimestamp,
+              toolName: opt.toolName,
+            };
+          }
+        }
+        if (Object.keys(allowedModels).length > 0) {
+          planToken = signTripoGenerationPlan({
+            planId,
+            userId,
+            mode: resolvedMode,
+            maxCreditsPerJob,
+            allowedModels,
+            issuedAt,
+            expiresAt: planExpiresAt,
+          });
+        }
+      }
 
       return res.json({
         connected: Boolean(conn && conn.status === "connected"),
         blueprint,
         mode: resolvedMode,
         ...selection,
+        planId,
+        planToken,
+        planExpiresAt,
+        maxCreditsPerJob,
+        referenceFreeMonthlyCredits: TRIPO_MCP_FREE_MONTHLY_CREDITS_REFERENCE,
+        // Explicit confirmation stays enabled by default
         requiresConfirmation:
           !conn?.settings?.autoApproveEnabled ||
           !selection.recommendedOption ||
@@ -632,13 +869,15 @@ export function createTripoMcpRoutes(): Router {
         autoApproveMaxCredits: conn?.settings?.autoApproveMaxCredits ?? 30,
       });
     } catch (err: any) {
-      return res.status(400).json({ error: err?.message || "Deep reasoning planner failed." });
+      return res
+        .status(err?.statusCode || 400)
+        .json({ error: err?.message || "Deep reasoning planner failed.", code: err?.code });
     }
   });
 
-  // Execute confirmed generation via the user's connected Tripo Studio MCP account
+  // Execute confirmed generation strictly bound to a backend-signed generation plan
   router.post("/api/3d/tripo-mcp/generate", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const rl = checkUserRateLimit(`tripo-mcp-gen:${userId}`, 8, 60_000);
     if (!rl.allowed) {
@@ -654,47 +893,126 @@ export function createTripoMcpRoutes(): Router {
     }
 
     const {
+      planToken,
       prompt,
       optimizedPrompt,
       negativePrompt,
       imageUrl,
-      mode = "text-to-3d",
       selectedModel,
-      estimatedCredits = 30,
+      estimatedCredits: clientSuppliedEstimate,
       confirmed = false,
       title,
     } = req.body || {};
 
+    // 1. Verify HMAC-signed generation plan bound to this exact user
+    const verifiedPlan = verifyTripoGenerationPlanToken(planToken, userId);
+    if (!verifiedPlan) {
+      return res.status(403).json({
+        error: "Missing, expired, or invalid signed generation plan. Please re-run planning and confirm before generating.",
+        code: "INVALID_PLAN_SIGNATURE",
+      });
+    }
+
+    const modelId = String(selectedModel || "").trim();
+    const plannedModel = verifiedPlan.allowedModels[modelId];
+    if (!modelId || !plannedModel) {
+      return res.status(403).json({
+        error: "Selected model is not authorized by the signed generation plan.",
+        code: "INVALID_PLAN_MODEL",
+      });
+    }
+
+    const mode = verifiedPlan.mode;
     const cleanPrompt = String(optimizedPrompt || prompt || "").trim();
     if (!cleanPrompt && mode !== "image-to-3d") {
       return res.status(400).json({ error: "A generation prompt is required." });
     }
 
-    const estCost = Math.max(0, Number(estimatedCredits) || 20);
+    // 2. Discover tool & recalculate authoritative backend cost (NEVER trust frontend estimates)
+    const genTool =
+      (conn.discoveredTools || []).find((t) => t.name === plannedModel.toolName) ||
+      findGenerationTool(conn.discoveredTools || [], mode);
+    if (!genTool) {
+      return res.status(400).json({
+        error: `No compatible generation tool was discovered for mode "${mode}". Run Verify Connection to refresh tools.`,
+        code: "TOOL_NOT_AVAILABLE",
+      });
+    }
+
+    const recomputed = resolveAuthoritativeModelCost({
+      modelId,
+      tool: genTool,
+      liveQuotes:
+        plannedModel.costSource === "mcp_live_estimate"
+          ? {
+              [modelId]: {
+                credits: plannedModel.estimatedCredits,
+                timestamp: plannedModel.estimateTimestamp,
+                note: "Signed live MCP estimate from planning step.",
+              },
+            }
+          : undefined,
+    });
+    const authoritativeCredits = recomputed.estimatedCredits;
+
+    // Explicitly reject tampered frontend credit values
+    if (clientSuppliedEstimate !== undefined && clientSuppliedEstimate !== null) {
+      const suppliedNum = Number(clientSuppliedEstimate);
+      if (!Number.isFinite(suppliedNum) || Math.round(suppliedNum) !== authoritativeCredits) {
+        return res.status(400).json({
+          error: `Submitted credit estimate (${clientSuppliedEstimate}) does not match backend-verified model cost (${authoritativeCredits} credits).`,
+          code: "CREDIT_ESTIMATE_TAMPERED",
+          authoritativeCredits,
+        });
+      }
+    }
+
+    // 3. Enforce per-job credit limit
+    const maxJobCredits = Math.min(
+      verifiedPlan.maxCreditsPerJob,
+      conn.settings?.maxCreditsPerJob ?? TRIPO_MCP_DEFAULT_MAX_JOB_CREDITS
+    );
+    if (authoritativeCredits > maxJobCredits) {
+      return res.status(403).json({
+        error: `Estimated cost (${authoritativeCredits} credits) exceeds your per-job credit limit (${maxJobCredits} credits).`,
+        code: "JOB_CREDIT_LIMIT_EXCEEDED",
+        authoritativeCredits,
+        maxJobCredits,
+      });
+    }
+
+    // 4. Enforce explicit user confirmation by default
     const autoAllowed =
       Boolean(conn.settings?.autoApproveEnabled) &&
-      estCost <= (conn.settings?.autoApproveMaxCredits ?? 0);
-
+      authoritativeCredits <= (conn.settings?.autoApproveMaxCredits ?? 0);
     if (!confirmed && !autoAllowed) {
       return res.status(403).json({
         error: "Explicit user confirmation is required before spending Tripo Studio credits.",
         code: "CREDIT_CONFIRMATION_REQUIRED",
-        estimatedCredits: estCost,
+        authoritativeCredits,
+        costSource: recomputed.costSource,
       });
     }
 
-    if (conn.balance?.verified && conn.balance.availableCredits !== null && conn.balance.availableCredits < estCost) {
+    // 5. Recheck verified balance immediately before submission when billing tool is exposed
+    const latestBalance = await refreshTripoBalanceForUser(conn);
+    if (
+      latestBalance.verified &&
+      latestBalance.availableCredits !== null &&
+      latestBalance.availableCredits < authoritativeCredits
+    ) {
       return res.status(402).json({
-        error: `Insufficient Tripo Studio credits (verified balance: ${conn.balance.availableCredits}, estimated cost: ${estCost}).`,
+        error: `Insufficient Tripo Studio credits (verified balance: ${latestBalance.availableCredits}, required estimate: ${authoritativeCredits}).`,
         code: "INSUFFICIENT_CREDITS",
       });
     }
 
-    const genTool = findGenerationTool(conn.discoveredTools || [], mode);
-    if (!genTool) {
-      return res.status(400).json({
-        error: `No compatible generation tool was discovered for mode "${mode}" on your Tripo Studio account. Run Verify Connection to refresh tools.`,
-        code: "TOOL_NOT_AVAILABLE",
+    // 6. Atomically claim planId to block duplicate / replayed generation requests
+    const claimed = await claimTripoPlanIdOnce(userId, verifiedPlan.planId, verifiedPlan.expiresAt);
+    if (!claimed) {
+      return res.status(409).json({
+        error: "This generation plan has already been submitted. Please create a new plan to generate again.",
+        code: "DUPLICATE_GENERATION_REQUEST",
       });
     }
 
@@ -702,7 +1020,7 @@ export function createTripoMcpRoutes(): Router {
       prompt: cleanPrompt,
       negativePrompt: typeof negativePrompt === "string" ? negativePrompt : undefined,
       imageUrl: typeof imageUrl === "string" ? imageUrl : undefined,
-      model: typeof selectedModel === "string" ? selectedModel : undefined,
+      model: modelId,
       texture: true,
     });
 
@@ -716,10 +1034,13 @@ export function createTripoMcpRoutes(): Router {
       if (callRes.parsed.isError) {
         await recordTripoUsageEntry(userId, {
           id: entryId,
+          planId: verifiedPlan.planId,
           prompt: String(prompt || cleanPrompt).slice(0, 200),
           operation: genTool.name,
-          modelSelected: typeof selectedModel === "string" ? selectedModel : genTool.name,
-          estimatedCredits: estCost,
+          modelSelected: modelId,
+          generationMode: mode,
+          estimatedCredits: authoritativeCredits,
+          costSource: recomputed.costSource,
           status: "failed",
           createdAt: now,
           updatedAt: Date.now(),
@@ -733,7 +1054,6 @@ export function createTripoMcpRoutes(): Router {
       const taskId = extractTaskIdFromMcpResult(callRes.parsed);
       const immediate = extractDownloadUrlFromMcpResult(callRes.parsed);
 
-      // If the MCP tool immediately returned a download URL, persist right away
       let modelRecord = null;
       if (immediate.url) {
         modelRecord = await downloadAndStoreTripoAsset({
@@ -742,7 +1062,11 @@ export function createTripoMcpRoutes(): Router {
           title: String(title || prompt || "Tripo Studio Model"),
           prompt: String(prompt || cleanPrompt),
           enhancedPrompt: cleanPrompt,
-          modelSelected: typeof selectedModel === "string" ? selectedModel : genTool.name,
+          modelSelected: modelId,
+          generationMode: mode,
+          mcpToolExecuted: genTool.name,
+          estimatedCredits: authoritativeCredits,
+          costSource: recomputed.costSource,
           mode: mode === "image-to-3d" ? "image-to-3d" : "text-to-3d",
         });
       }
@@ -750,10 +1074,13 @@ export function createTripoMcpRoutes(): Router {
       await recordTripoUsageEntry(userId, {
         id: entryId,
         taskId: taskId || entryId,
+        planId: verifiedPlan.planId,
         prompt: String(prompt || cleanPrompt).slice(0, 200),
         operation: genTool.name,
-        modelSelected: typeof selectedModel === "string" ? selectedModel : genTool.name,
-        estimatedCredits: estCost,
+        modelSelected: modelId,
+        generationMode: mode,
+        estimatedCredits: authoritativeCredits,
+        costSource: recomputed.costSource,
         status: modelRecord ? "completed" : "pending",
         modelId: modelRecord?.id,
         createdAt: now,
@@ -765,6 +1092,10 @@ export function createTripoMcpRoutes(): Router {
         entryId,
         taskId: taskId || entryId,
         toolName: genTool.name,
+        modelSelected: modelId,
+        generationMode: mode,
+        authoritativeCredits,
+        costSource: recomputed.costSource,
         status: modelRecord ? "completed" : immediate.status || "running",
         progress: modelRecord ? 100 : immediate.progress,
         modelRecord,
@@ -780,7 +1111,7 @@ export function createTripoMcpRoutes(): Router {
 
   // Poll live task & immediately download + save to Adi AI private Supabase Storage when finished
   router.get("/api/3d/tripo-mcp/tasks/:taskId", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const taskId = String(req.params.taskId || "").trim();
     if (!taskId) return res.status(400).json({ error: "Missing taskId." });
@@ -822,9 +1153,11 @@ export function createTripoMcpRoutes(): Router {
 
       if (parsedOut.status === "completed") {
         let downloadUrl = parsedOut.url;
+        let downloadToolUsed: string | undefined;
         if (!downloadUrl) {
           const dlTool = findDownloadOrExportTool(conn.discoveredTools || []);
           if (dlTool) {
+            downloadToolUsed = dlTool.name;
             const dlArgs = buildArgumentsForDiscoveredTool(dlTool, {
               taskId,
               assetId: taskId,
@@ -858,7 +1191,12 @@ export function createTripoMcpRoutes(): Router {
           prompt: historyEntry?.prompt || "Tripo Studio MCP model",
           enhancedPrompt: historyEntry?.prompt || "Tripo Studio MCP model",
           modelSelected: historyEntry?.modelSelected,
-          mode: "text-to-3d",
+          generationMode: historyEntry?.generationMode || "text-to-3d",
+          mcpToolExecuted: historyEntry?.operation || statusTool.name,
+          downloadToolExecuted: downloadToolUsed,
+          estimatedCredits: historyEntry?.estimatedCredits,
+          costSource: historyEntry?.costSource,
+          mode: historyEntry?.generationMode === "image-to-3d" ? "image-to-3d" : "text-to-3d",
         });
 
         await updateTripoUsageEntry(userId, taskId, {
@@ -888,7 +1226,7 @@ export function createTripoMcpRoutes(): Router {
   });
 
   router.post("/api/3d/tripo-mcp/tasks/:taskId/cancel", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const taskId = String(req.params.taskId || "").trim();
     const conn = await getUserTripoConnection(userId);
@@ -914,17 +1252,54 @@ export function createTripoMcpRoutes(): Router {
     }
   });
 
-  // Independent Gemini Vision inspection (no invented numerical scores)
+  // Independent Gemini Vision inspection + persist honest QA status onto the saved model
   router.post("/api/3d/tripo-mcp/inspect", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
-    const { prompt, blueprint, renderedViews } = req.body || {};
+    const { modelId, prompt, blueprint, renderedViews, meshStats } = req.body || {};
     try {
+      let existingStats = meshStats && typeof meshStats === "object" ? meshStats : undefined;
+      if (typeof modelId === "string" && modelId.trim() && !existingStats) {
+        const stored = await getStored3DModelById({ modelId: modelId.trim(), userId });
+        if (stored) {
+          existingStats = {
+            vertexCount: stored.vertexCount,
+            meshCount: stored.pipelineTelemetry?.componentCount,
+            format: stored.format,
+            hasTextures: stored.pipelineTelemetry?.textureGenerationMode === "cloud-baked",
+          };
+        }
+      }
+
       const report = await inspectTripoGeneratedModel({
         prompt: String(prompt || ""),
         blueprint: blueprint || null,
         renderedViews: Array.isArray(renderedViews) ? renderedViews : [],
+        meshStats: existingStats,
       });
+
+      if (typeof modelId === "string" && modelId.trim()) {
+        const qaStageStatus = !report.visionVerified
+          ? "semantic_qa_unverified"
+          : report.overallAssessment === "pass"
+          ? "semantic_qa_passed"
+          : "semantic_qa_warning";
+
+        await updateUser3DModelTelemetry({
+          modelId: modelId.trim(),
+          userId,
+          pipelineTelemetryPatch: {
+            inspectionPassed: report.visionVerified && report.overallAssessment === "pass",
+            semanticValidationPassed: report.visionVerified && report.overallAssessment === "pass",
+            visionVerified: report.visionVerified,
+            qaStageStatus,
+            ...(typeof existingStats?.meshCount === "number"
+              ? { componentCount: existingStats.meshCount }
+              : {}),
+          },
+        }).catch(() => null);
+      }
+
       return res.json(report);
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || "Visual inspection failed." });
@@ -932,7 +1307,7 @@ export function createTripoMcpRoutes(): Router {
   });
 
   router.get("/api/3d/tripo-mcp/assets", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const conn = await getUserTripoConnection(userId);
     if (!conn) return res.status(401).json({ error: "Tripo Studio is not connected." });
@@ -954,7 +1329,7 @@ export function createTripoMcpRoutes(): Router {
   });
 
   router.post("/api/3d/tripo-mcp/assets/:assetId/import", async (req, res) => {
-    const userId = await requireAuthenticatedUser(req, res);
+    const userId = await resolveAuthedUser(req, res, options);
     if (!userId) return;
     const assetId = String(req.params.assetId || "").trim();
     const conn = await getUserTripoConnection(userId);
@@ -978,6 +1353,9 @@ export function createTripoMcpRoutes(): Router {
         title: String(req.body?.title || `Tripo Asset ${assetId.slice(0, 8)}`),
         prompt: String(req.body?.prompt || "Imported from Tripo Studio MCP"),
         enhancedPrompt: String(req.body?.prompt || "Imported from Tripo Studio MCP"),
+        generationMode: "import",
+        mcpToolExecuted: dlTool.name,
+        downloadToolExecuted: dlTool.name,
         mode: "text-to-3d",
       });
       return res.json({ success: true, modelRecord });

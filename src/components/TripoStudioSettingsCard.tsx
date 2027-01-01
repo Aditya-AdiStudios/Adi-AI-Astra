@@ -226,9 +226,14 @@ export default function TripoStudioSettingsCard() {
 
   const isSignedIn = Boolean(auth?.currentUser);
   const isConnected = Boolean(status?.connected);
-  const monthlyAllowance = status?.balance?.monthlyAllowance || 200;
+  const verifiedAllowance =
+    status?.balance?.verified && status?.balance?.monthlyAllowance
+      ? status.balance.monthlyAllowance
+      : null;
   const usedEstimate = status?.monthlyUsedEstimate || 0;
-  const usagePercent = Math.min(100, Math.round((usedEstimate / Math.max(1, monthlyAllowance)) * 100));
+  const usagePercent = verifiedAllowance
+    ? Math.min(100, Math.round((usedEstimate / Math.max(1, verifiedAllowance)) * 100))
+    : 0;
 
   return (
     <div className="space-y-4">
@@ -257,7 +262,7 @@ export default function TripoStudioSettingsCard() {
                 </span>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                Generate professional 3D models using your own Tripo Studio account — including Free accounts (200 monthly Studio credits).
+                Generate professional 3D models using your own Tripo Studio account — including Free accounts (up to 200/mo on Free plans; check live balance below).
               </p>
             </div>
           </div>
@@ -359,8 +364,10 @@ export default function TripoStudioSettingsCard() {
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {status.balance.verified
-                    ? `Verified via MCP · ${monthlyAllowance}/mo allowance`
-                    : `Balance tool not exposed · ${monthlyAllowance}/mo Free baseline`}
+                    ? verifiedAllowance
+                      ? `Verified via MCP · ${verifiedAllowance}/mo allowance`
+                      : "Verified via Tripo MCP"
+                    : "Unverified balance — check directly in Tripo Studio"}
                 </div>
               </div>
 
@@ -368,7 +375,7 @@ export default function TripoStudioSettingsCard() {
                 <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
                   <span>Monthly Usage Estimate</span>
                   <span className="tabular-nums">
-                    {usedEstimate} / {monthlyAllowance}
+                    {verifiedAllowance ? `${usedEstimate} / ${verifiedAllowance}` : `${usedEstimate} est.`}
                   </span>
                 </div>
                 <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden mt-2">
@@ -376,7 +383,7 @@ export default function TripoStudioSettingsCard() {
                     className={`h-full rounded-full transition-all ${
                       usagePercent > 85 ? "bg-rose-500" : "bg-gradient-to-r from-emerald-500 to-teal-400"
                     }`}
-                    style={{ width: `${usagePercent}%` }}
+                    style={{ width: `${verifiedAllowance ? usagePercent : 0}%` }}
                   />
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">

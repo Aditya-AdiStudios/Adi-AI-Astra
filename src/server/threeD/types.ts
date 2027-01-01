@@ -57,7 +57,7 @@ export type AstraPipelineMethod =
   | "gemini-fal"
   | "gemini-tripo";
 
-export type AstraCostTier = "free-local" | "external-paid";
+export type AstraCostTier = "free-local" | "external-paid" | "user-account-credits";
 
 export const ADI_ASTRA_3D_ENGINE_IDENTITY = {
   id: "adi-astra-3d-ultra",

@@ -82,7 +82,8 @@ export interface TripoMcpStatusResponse {
   balance: {
     verified: boolean;
     availableCredits: number | null;
-    monthlyAllowance: number;
+    monthlyAllowance: number | null;
+    referenceFreeMonthlyCredits?: number;
     planName?: string;
     rawSummary?: string;
     fetchedAt?: number;
@@ -92,12 +93,15 @@ export interface TripoMcpStatusResponse {
   settings: {
     autoApproveEnabled: boolean;
     autoApproveMaxCredits: number;
+    maxCreditsPerJob?: number;
     preferredModel?: string;
     preferHdForRealistic: boolean;
   };
   recentTasks: TripoUsageHistoryEntry[];
   monthlyHistory: TripoUsageHistoryEntry[];
   requiresReauth: boolean;
+  persistenceMode?: string;
+  persistenceReady?: boolean;
 }
 
 export interface TripoDeepReasoningBlueprint {
@@ -117,17 +121,26 @@ export interface TripoDeepReasoningBlueprint {
   stages: Array<{ stage: number; name: string; status: "completed" | "fallback"; output: string }>;
   reasoningModel: string;
   deepThinkingUsed: boolean;
+  executionMode: "ai_single_pass" | "deterministic_fallback";
+  thinkingLevelUsed: "high" | "medium" | "low" | "none";
+  aiCallCount: number;
+  promptMaxLengthUsed?: number;
+  modelAvailabilityVerified?: boolean;
 }
 
 export interface TripoModelOption {
   id: string;
   label: string;
   description: string;
+  pricingKey: "h3.5-preview" | "h3.1" | "smart-mesh-p1" | "smart-mesh-p2" | "mcp-default" | "unknown";
   tier: "hd" | "standard" | "smart_mesh";
   estimatedCredits: number;
-  costSource: "mcp_estimate" | "policy_reference";
+  costSource: "mcp_live_estimate" | "policy_reference";
+  estimateTimestamp: string;
+  estimateNote: string;
+  isGuaranteedQuote: boolean;
   available: boolean;
-  affordable: boolean;
+  affordable: boolean | null;
   recommended: boolean;
   reason: string;
   toolName?: string;
@@ -140,10 +153,15 @@ export interface TripoPlanResponse {
   options: TripoModelOption[];
   recommendedOption: TripoModelOption | null;
   verifiedBalance: number | null;
-  monthlyAllowance: number;
+  monthlyAllowance: number | null;
   monthlyUsedEstimate: number;
   estimatedRemaining: number | null;
   toolFound: boolean;
+  planId?: string;
+  planToken?: string;
+  planExpiresAt?: number;
+  maxCreditsPerJob?: number;
+  referenceFreeMonthlyCredits?: number;
   requiresConfirmation: boolean;
   autoApproveEnabled: boolean;
   autoApproveMaxCredits: number;
@@ -170,6 +188,12 @@ export interface TripoVisualInspectionReport {
     requiresConfirmation: true;
   }>;
   viewsAnalyzed: string[];
+  meshStats?: {
+    vertexCount?: number;
+    meshCount?: number;
+    format?: string;
+    hasTextures?: boolean;
+  };
 }
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
@@ -293,13 +317,14 @@ export async function planTripoMcpGeneration(input: {
 }
 
 export async function startTripoMcpGeneration(input: {
+  planToken?: string;
   prompt: string;
   optimizedPrompt: string;
   negativePrompt?: string;
   imageUrl?: string;
   mode: "text-to-3d" | "image-to-3d" | "hd-model" | "smart-mesh";
   selectedModel?: string;
-  estimatedCredits: number;
+  estimatedCredits?: number;
   confirmed: boolean;
   title?: string;
 }): Promise<{
@@ -307,6 +332,9 @@ export async function startTripoMcpGeneration(input: {
   entryId: string;
   taskId: string;
   toolName: string;
+  modelSelected?: string;
+  authoritativeCredits?: number;
+  costSource?: "mcp_live_estimate" | "policy_reference";
   status: string;
   progress: number | null;
   modelRecord?: StoredThreeDModel | null;
@@ -351,9 +379,16 @@ export async function cancelTripoMcpTask(taskId: string): Promise<void> {
 }
 
 export async function inspectTripoMcpModel(input: {
+  modelId?: string;
   prompt: string;
   blueprint?: TripoDeepReasoningBlueprint | null;
   renderedViews: Array<{ angle: string; dataUri: string }>;
+  meshStats?: {
+    vertexCount?: number;
+    meshCount?: number;
+    format?: string;
+    hasTextures?: boolean;
+  };
 }): Promise<TripoVisualInspectionReport> {
   const headers = await getAuthHeaders();
   const res = await fetch("/api/3d/tripo-mcp/inspect", {

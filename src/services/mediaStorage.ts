@@ -20,15 +20,31 @@ import {
   formatFileSize,
 } from "../utils/fileValidation";
 import { resolveApiUrl } from "../config/api";
+import { normalizeMimeType } from "../shared/fileFormatRegistry";
+import {
+  chunkedUploadToVault,
+  convertImageBlobForAi,
+  getOriginalBlob,
+  isValidNonEmptyBase64,
+  logAttachmentEvent,
+  resolveAccurateMime,
+} from "./attachmentPipeline";
 
 export interface UploadMediaOptions {
   userId?: string;
   conversationId?: string;
+  attachmentId?: string;
   type?: "image" | "video" | "audio" | "file";
+  category?: MediaMetadata["category"];
   fileName?: string;
   width?: number;
   height?: number;
+  durationSeconds?: number;
+  thumbnailURL?: string;
+  extractionStatus?: MediaMetadata["extractionStatus"];
+  extractedPreview?: string;
   model?: string;
+  signal?: AbortSignal;
   onProgress?: (progressPercent: number) => void;
 }
 
@@ -195,8 +211,13 @@ export async function uploadMediaFile(
 
   const isSignedIn = isUserSignedInForStorage();
   const uid = isSignedIn ? (auth.currentUser?.uid || "") : "";
-  const rawMimeType = fileOrBlob.type || validation.normalizedMime || "application/octet-stream";
+  const rawMimeType = normalizeMimeType(fileOrBlob.type || validation.normalizedMime || "application/octet-stream");
   const type = options.type || getMediaTypeFromMime(rawMimeType);
+  const resolvedCategory = options.category || validation.category;
+
+  if (options.signal?.aborted) {
+    throw new DOMException("Upload cancelled", "AbortError");
+  }
 
   // Downscale images in browser: longest edge 1600px, WebP quality 0.82 (fallback JPEG), target <= 500 KB
   let activeBlob: Blob = fileOrBlob;
@@ -208,6 +229,9 @@ export async function uploadMediaFile(
       if (await isHeicFile(activeBlob)) {
         const conv = await convertHeicToBrowserBlob(activeBlob, { toType: "image/jpeg", quality: 0.92 });
         activeBlob = conv.blob;
+      } else if (/^image\/(bmp|tiff|x-icon|avif)$/i.test(rawMimeType)) {
+        const conv = await convertImageBlobForAi(activeBlob, rawMimeType, options.fileName);
+        if (conv.converted) activeBlob = conv.blob;
       }
       const opt = await downscaleImageToBlob(activeBlob, {
         maxEdge: DEFAULT_IMAGE_MAX_EDGE,
@@ -218,11 +242,21 @@ export async function uploadMediaFile(
       finalWidth = opt.width || finalWidth;
       finalHeight = opt.height || finalHeight;
     } catch (optErr) {
-      console.warn("[MediaStorage] Image auto-optimization notice, using original blob:", optErr);
+      logAttachmentEvent(
+        {
+          attachmentId: options.attachmentId || "upload",
+          fileName: options.fileName,
+          mimeType: rawMimeType,
+          originalSize: fileOrBlob.size,
+          uploadStage: "image_optimize",
+          failureReason: (optErr as any)?.message || String(optErr),
+        },
+        "warn"
+      );
     }
   }
 
-  const mimeType = activeBlob.type || rawMimeType;
+  const mimeType = normalizeMimeType(activeBlob.type || rawMimeType);
   const ext = getExtensionFromMime(mimeType, options.fileName);
 
   // STRICT PRIVACY RULE: Never store user media/files on disk, IndexedDB, Supabase, or server when signed out.
@@ -232,19 +266,26 @@ export async function uploadMediaFile(
     return {
       mediaId: `mem_${crypto.randomUUID()}`,
       type,
+      category: resolvedCategory,
       mimeType,
       storagePath: "memory-only",
       downloadURL: ephemeralUrl,
+      thumbnailURL: options.thumbnailURL,
       fileName: options.fileName || `ephemeral.${ext}`,
       size: activeBlob.size,
       width: finalWidth,
       height: finalHeight,
+      durationSeconds: options.durationSeconds,
+      uploadStatus: "ready",
+      processingStatus: "ready",
+      extractionStatus: options.extractionStatus,
+      extractedPreview: options.extractedPreview,
+      storageProvider: "memory",
       createdAt: Date.now(),
     };
   }
 
-  // Report upload initiation
-  if (options.onProgress) options.onProgress(25);
+  if (options.onProgress) options.onProgress(20);
 
   // 1. Compute SHA-256 content hash & store ONCE as a Blob (+ 256px thumbnail) in IndexedDB `media_cache`
   let mediaId: string = crypto.randomUUID();
@@ -254,6 +295,7 @@ export async function uploadMediaFile(
     thumbBlob = await createThumbnailBlob(activeBlob);
   }
 
+  let storageProvider: MediaMetadata["storageProvider"] = "memory";
   try {
     const stored = await cacheMediaBlobDeduped(activeBlob, {
       mimeType,
@@ -263,11 +305,26 @@ export async function uploadMediaFile(
     });
     mediaId = stored.mediaId; // canonical `sha256:<hex>`
     localRef = stored.ref; // lightweight `idb-media:sha256:<hex>`
-    if (options.onProgress) options.onProgress(55);
+    storageProvider = "indexeddb";
+    if (options.onProgress) options.onProgress(40);
   } catch (cacheErr) {
-    console.warn("[MediaStorage] Local IndexedDB blob cache warning:", cacheErr);
+    logAttachmentEvent(
+      {
+        attachmentId: options.attachmentId || mediaId,
+        fileName: options.fileName,
+        mimeType,
+        originalSize: activeBlob.size,
+        uploadStage: "indexeddb_cache",
+        failureReason: (cacheErr as any)?.message || String(cacheErr),
+      },
+      "warn"
+    );
     localRef = URL.createObjectURL(activeBlob);
-    if (options.onProgress) options.onProgress(55);
+    if (options.onProgress) options.onProgress(40);
+  }
+
+  if (options.signal?.aborted) {
+    throw new DOMException("Upload cancelled", "AbortError");
   }
 
   const shortHash = mediaId.replace("sha256:", "").slice(0, 16);
@@ -275,12 +332,17 @@ export async function uploadMediaFile(
   const conversationPrefix = options.conversationId ? `${options.conversationId}/` : "";
   let storagePath = `users/${uid}/media/${conversationPrefix}${shortHash}.${ext}`;
   let downloadURL = localRef;
+  let uploadedFileId: string | undefined;
 
-  // 2. Upload to remote durable storage (Supabase if configured, AND/OR persistent server media vault)
+  // 2. Upload to remote durable storage:
+  //    - Supabase Storage when configured and payload fits
+  //    - Chunked binary upload (/api/files/upload-stream) for large files / non-image docs / fallback
+  //      so Vercel serverless 4.5 MB request body limits never break uploads.
   try {
     let remoteUploaded = false;
     const { isSupabaseConfigured, uploadMediaToSupabaseStorage } = await import("./supabase");
-    if (isSupabaseConfigured()) {
+    // Only send via JSON Supabase bridge when <= 2.5 MB; larger files use chunked binary upload
+    if (isSupabaseConfigured() && activeBlob.size <= 2.5 * 1024 * 1024) {
       const supaResult = await uploadMediaToSupabaseStorage(
         activeBlob,
         fileName,
@@ -297,6 +359,7 @@ export async function uploadMediaFile(
       if (supaResult?.publicUrl) {
         downloadURL = supaResult.publicUrl;
         storagePath = supaResult.storagePath || storagePath;
+        storageProvider = "supabase";
         remoteUploaded = true;
         cacheMediaBlobDeduped(activeBlob, {
           mimeType,
@@ -306,39 +369,130 @@ export async function uploadMediaFile(
       }
     }
 
-    // Persist images, videos, audio, and files (up to 55 MB) to the server media vault so Gallery survives reloads even without Supabase
-    if (!remoteUploaded && activeBlob.size <= 55 * 1024 * 1024) {
-      try {
-        const serverRes = await uploadViaBackendProxy(activeBlob, fileName, uid, type, options.model);
-        if (serverRes?.downloadURL) {
-          downloadURL = serverRes.downloadURL;
-          storagePath = serverRes.storagePath || storagePath;
-          cacheMediaBlobDeduped(activeBlob, {
-            mimeType,
-            downloadURL: serverRes.downloadURL,
-            skipEviction: true,
-          }).catch(() => {});
+    if (!remoteUploaded && activeBlob.size <= 80 * 1024 * 1024) {
+      const token = await getSignedInIdToken();
+      if (token) {
+        // Use chunked binary stream for all files > 2 MB and all documents/videos/audio/archives
+        const preferChunkedVault = activeBlob.size > 2 * 1024 * 1024 || type !== "image";
+        if (preferChunkedVault) {
+          try {
+            const chunkedRes = await chunkedUploadToVault(activeBlob, {
+              fileName,
+              mimeType,
+              idToken: token,
+              attachmentId: options.attachmentId || mediaId,
+              signal: options.signal,
+              onProgress: (pct) => {
+                if (options.onProgress) options.onProgress(40 + Math.round(pct * 0.58));
+              },
+            });
+            downloadURL = chunkedRes.downloadURL;
+            storagePath = chunkedRes.storagePath;
+            uploadedFileId = chunkedRes.fileId || undefined;
+            storageProvider = "server_vault";
+            remoteUploaded = true;
+            cacheMediaBlobDeduped(activeBlob, {
+              mimeType,
+              downloadURL: chunkedRes.downloadURL,
+              alias: uploadedFileId,
+              skipEviction: true,
+            }).catch(() => {});
+          } catch (chunkErr: any) {
+            if (chunkErr?.name === "AbortError") throw chunkErr;
+            logAttachmentEvent(
+              {
+                attachmentId: options.attachmentId || mediaId,
+                fileName,
+                mimeType,
+                originalSize: activeBlob.size,
+                uploadStage: "chunked_vault_upload",
+                storageProvider: "server_vault",
+                failureReason: chunkErr?.message || String(chunkErr),
+              },
+              "warn"
+            );
+          }
         }
-      } catch (proxyErr) {
-        console.warn("[MediaStorage] Persistent vault upload fallback to local cache:", proxyErr);
+
+        // Small image fallback to /api/media/save (preserves Gallery persistence), then chunked vault
+        if (!remoteUploaded && activeBlob.size <= 2.5 * 1024 * 1024) {
+          try {
+            const serverRes = await uploadViaBackendProxy(activeBlob, fileName, uid, type, options.model, (pct) => {
+              if (options.onProgress) options.onProgress(40 + Math.round(pct * 0.55));
+            });
+            if (serverRes?.downloadURL) {
+              downloadURL = serverRes.downloadURL;
+              storagePath = serverRes.storagePath || storagePath;
+              storageProvider = "server_vault";
+              remoteUploaded = true;
+              cacheMediaBlobDeduped(activeBlob, {
+                mimeType,
+                downloadURL: serverRes.downloadURL,
+                skipEviction: true,
+              }).catch(() => {});
+            }
+          } catch (proxyErr: any) {
+            logAttachmentEvent(
+              {
+                attachmentId: options.attachmentId || mediaId,
+                fileName,
+                mimeType,
+                originalSize: activeBlob.size,
+                uploadStage: "media_proxy_fallback",
+                storageProvider: "server_vault",
+                failureReason: proxyErr?.message || String(proxyErr),
+              },
+              "warn"
+            );
+          }
+        }
       }
     }
-  } catch (supaErr) {
-    console.warn("[MediaStorage] Storage upload notice:", supaErr);
+  } catch (supaErr: any) {
+    if (supaErr?.name === "AbortError") throw supaErr;
+    logAttachmentEvent(
+      {
+        attachmentId: options.attachmentId || mediaId,
+        fileName,
+        mimeType,
+        originalSize: activeBlob.size,
+        uploadStage: "remote_storage",
+        failureReason: supaErr?.message || String(supaErr),
+      },
+      "warn"
+    );
   }
 
   if (options.onProgress) options.onProgress(100);
 
+  logAttachmentEvent({
+    attachmentId: options.attachmentId || mediaId,
+    fileName,
+    mimeType,
+    originalSize: activeBlob.size,
+    uploadStage: "complete",
+    storageProvider,
+  });
+
   const mediaMetadata: MediaMetadata = {
     mediaId,
+    fileId: uploadedFileId,
     type,
+    category: resolvedCategory,
     mimeType,
     storagePath,
     downloadURL,
+    thumbnailURL: options.thumbnailURL,
     fileName,
     size: activeBlob.size,
     width: finalWidth,
     height: finalHeight,
+    durationSeconds: options.durationSeconds,
+    uploadStatus: "ready",
+    processingStatus: "ready",
+    extractionStatus: options.extractionStatus,
+    extractedPreview: options.extractedPreview,
+    storageProvider,
     createdAt: Date.now(),
   };
 
@@ -450,18 +604,93 @@ export async function resolveMediaUrl(
  * Checks IndexedDB media cache first; fetches remote URL if not cached.
  */
 export async function getMediaBase64ForGemini(
-  urlOrMediaId: string
+  urlOrMediaId: string,
+  hintMeta?: { fileName?: string; mimeType?: string; attachmentId?: string }
 ): Promise<{ mimeType: string; data: string } | null> {
   if (!urlOrMediaId) return null;
+
+  const encodeValidatedBlob = async (
+    rawBlob: Blob,
+    hintMime?: string,
+    hintName?: string
+  ): Promise<{ mimeType: string; data: string } | null> => {
+    if (!rawBlob || rawBlob.size <= 0) return null;
+    const { mimeType: accurateMime, dangerousSignature } = await resolveAccurateMime(rawBlob, hintName, hintMime);
+    if (dangerousSignature) {
+      throw new Error(`Blocked unsafe binary (${dangerousSignature}) in attachment "${hintName || "file"}".`);
+    }
+    let blob = rawBlob;
+    let mimeType = normalizeMimeType(accurateMime);
+
+    // Convert non-native image formats (HEIC/HEIF/BMP/TIFF/ICO/AVIF) for AI vision models
+    if (mimeType.startsWith("image/") && !mimeType.includes("svg")) {
+      try {
+        const conv = await convertImageBlobForAi(blob, mimeType, hintName);
+        if (conv.converted && conv.blob.size > 0) {
+          blob = conv.blob;
+          mimeType = normalizeMimeType(conv.mimeType);
+        }
+      } catch {}
+    }
+
+    // Auto-optimize oversized raster images before encoding for AI vision
+    if (mimeType.startsWith("image/") && !mimeType.includes("svg") && blob.size > 1500000) {
+      try {
+        const opt = await compressAndOptimizeImage(blob, { maxWidth: 1600, maxHeight: 1600, quality: 0.85 });
+        if (opt.blob && opt.blob.size > 0) {
+          blob = opt.blob;
+          mimeType = normalizeMimeType(opt.blob.type || mimeType);
+        }
+      } catch {}
+    }
+
+    const dataUrl = await blobToDataUrl(blob);
+    const commaIdx = dataUrl.indexOf(",");
+    const base64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1).trim() : "";
+    if (!isValidNonEmptyBase64(base64)) {
+      return null;
+    }
+    return { mimeType, data: base64 };
+  };
+
+  // 0. Data URL direct branch (strictly validated non-empty)
   if (urlOrMediaId.startsWith("data:")) {
     const commaIdx = urlOrMediaId.indexOf(",");
     if (commaIdx === -1) return null;
     const header = urlOrMediaId.slice(0, commaIdx);
-    const data = urlOrMediaId.slice(commaIdx + 1);
+    const rawData = urlOrMediaId.slice(commaIdx + 1).trim();
+    if (!isValidNonEmptyBase64(rawData)) return null;
     const mimeMatch = header.match(/data:([^;]+)/i);
-    let mimeType = (mimeMatch ? mimeMatch[1] : "application/octet-stream").trim();
-    if (mimeType === "image/jpg") mimeType = "image/jpeg";
-    return { mimeType, data };
+    const mimeType = normalizeMimeType(mimeMatch ? mimeMatch[1] : hintMeta?.mimeType || "application/octet-stream");
+    if (/^image\/(heic|heif|bmp|tiff|x-icon|avif)$/i.test(mimeType)) {
+      try {
+        const converted = await encodeValidatedBlob(dataUrlToBlob(urlOrMediaId), mimeType, hintMeta?.fileName);
+        if (converted) return converted;
+      } catch {}
+    }
+    return { mimeType, data: rawData };
+  }
+
+  // 1. Ephemeral original File/Blob registry (survives blob: revocations & signed-out/local sends)
+  const ephemeral = getOriginalBlob(urlOrMediaId) || (hintMeta?.attachmentId ? getOriginalBlob(hintMeta.attachmentId) : null);
+  if (ephemeral?.blob && ephemeral.blob.size > 0) {
+    try {
+      const encoded = await encodeValidatedBlob(ephemeral.blob, hintMeta?.mimeType || ephemeral.mimeType, hintMeta?.fileName || ephemeral.fileName);
+      if (encoded) return encoded;
+    } catch (e: any) {
+      logAttachmentEvent(
+        {
+          attachmentId: hintMeta?.attachmentId || "ephemeral",
+          fileName: hintMeta?.fileName || ephemeral.fileName,
+          mimeType: ephemeral.mimeType,
+          originalSize: ephemeral.size,
+          extractionStage: "ephemeral_blob_decode",
+          failureReason: e?.message || String(e),
+        },
+        "warn"
+      );
+      if (String(e?.message || "").includes("Blocked unsafe binary")) throw e;
+    }
   }
 
   const lookupId = urlOrMediaId.startsWith("idb-media:")
@@ -475,24 +704,33 @@ export async function getMediaBase64ForGemini(
       const { getCachedImage } = await import("./indexedDBCache");
       const found = await getCachedImage(lookupId);
       if (found && found.startsWith("data:")) {
-        return getMediaBase64ForGemini(found);
+        const resolved = await getMediaBase64ForGemini(found, hintMeta);
+        if (resolved) return resolved;
       }
     } catch {}
   }
 
+  // 2. IndexedDB deduplicated blob cache
   try {
     const cached = await getCachedMediaBlob(lookupId);
-    if (cached?.blob) {
-      const dataUrl = await blobToDataUrl(cached.blob);
-      const commaIdx = dataUrl.indexOf(",");
-      let mimeType = cached.mimeType || cached.blob.type || "application/octet-stream";
-      if (mimeType === "image/jpg") mimeType = "image/jpeg";
-      return { mimeType, data: commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : "" };
+    if (cached?.blob && cached.blob.size > 0) {
+      const encoded = await encodeValidatedBlob(cached.blob, hintMeta?.mimeType || cached.mimeType || cached.blob.type, hintMeta?.fileName);
+      if (encoded) return encoded;
     }
-  } catch (e) {
-    console.warn("[MediaStorage] Cache lookup for Gemini base64 failed:", e);
+  } catch (e: any) {
+    logAttachmentEvent(
+      {
+        attachmentId: hintMeta?.attachmentId || lookupId,
+        fileName: hintMeta?.fileName,
+        extractionStage: "indexeddb_lookup",
+        failureReason: e?.message || String(e),
+      },
+      "warn"
+    );
+    if (String(e?.message || "").includes("Blocked unsafe binary")) throw e;
   }
 
+  // 3. Direct fetch (blob:, Supabase/HTTP URLs, or internal authenticated vault endpoints)
   const isRemoteHttp = urlOrMediaId.startsWith("http://") || urlOrMediaId.startsWith("https://");
   if (
     urlOrMediaId.startsWith("blob:") ||
@@ -517,55 +755,51 @@ export async function getMediaBase64ForGemini(
 
       const res = await fetch(fetchUrl, Object.keys(headers).length > 0 ? { headers } : undefined);
       if (!res.ok) return null;
-      let blob = await res.blob();
-      let mimeType = blob.type || res.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
-      if (mimeType === "image/jpg") mimeType = "image/jpeg";
+      const blob = await res.blob();
+      if (!blob || blob.size <= 0) return null;
 
-      // Convert HEIC/HEIF blobs before sending to vision models
-      if (mimeType.includes("heic") || mimeType.includes("heif")) {
-        try {
-          const { convertHeicToBrowserBlob } = await import("../utils/fileValidation");
-          const conv = await convertHeicToBrowserBlob(blob, { toType: "image/jpeg", quality: 0.9 });
-          if (conv.converted) {
-            blob = conv.blob;
-            mimeType = conv.mimeType || "image/jpeg";
-          }
-        } catch {}
-      }
-
-      // Auto-optimize oversized images before encoding for AI vision
-      if (mimeType.startsWith("image/") && !mimeType.includes("svg") && blob.size > 1500000) {
-        try {
-          const opt = await compressAndOptimizeImage(blob, { maxWidth: 1600, maxHeight: 1600, quality: 0.85 });
-          blob = opt.blob;
-          mimeType = opt.blob.type || mimeType;
-        } catch {}
-      }
-
-      const dataUrl = await blobToDataUrl(blob);
-      const commaIdx = dataUrl.indexOf(",");
+      const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim() || "";
+      const encoded = await encodeValidatedBlob(blob, hintMeta?.mimeType || blob.type || headerMime, hintMeta?.fileName);
+      if (!encoded) return null;
 
       // Cache in IndexedDB (deduped by SHA-256) for subsequent visits if not already blob
       if (!urlOrMediaId.startsWith("blob:")) {
         const alias = urlOrMediaId.split("/").pop()?.split("?")[0];
-        cacheMediaBlobDeduped(blob, { mimeType, downloadURL: urlOrMediaId, alias }).catch(() => {});
+        cacheMediaBlobDeduped(blob, { mimeType: encoded.mimeType, downloadURL: urlOrMediaId, alias }).catch(() => {});
       }
-      return { mimeType, data: commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : "" };
+      return encoded;
     };
 
     try {
       const direct = await tryFetch(urlOrMediaId);
       if (direct && direct.data) return direct;
-    } catch (fetchErr) {
-      console.warn("[MediaStorage] Direct fetch failed for media base64:", fetchErr);
+    } catch (fetchErr: any) {
+      logAttachmentEvent(
+        {
+          attachmentId: hintMeta?.attachmentId || "fetch",
+          fileName: hintMeta?.fileName,
+          extractionStage: "direct_fetch",
+          failureReason: fetchErr?.message || String(fetchErr),
+        },
+        "warn"
+      );
+      if (String(fetchErr?.message || "").includes("Blocked unsafe binary")) throw fetchErr;
     }
 
     if (isRemoteHttp && typeof window !== "undefined") {
       try {
         const proxied = await tryFetch(resolveApiUrl(`/api/image/proxy?url=${encodeURIComponent(urlOrMediaId)}`));
         if (proxied && proxied.data) return proxied;
-      } catch (proxyErr) {
-        console.warn("[MediaStorage] Proxy fetch failed for media base64:", proxyErr);
+      } catch (proxyErr: any) {
+        logAttachmentEvent(
+          {
+            attachmentId: hintMeta?.attachmentId || "proxy_fetch",
+            fileName: hintMeta?.fileName,
+            extractionStage: "proxy_fetch",
+            failureReason: proxyErr?.message || String(proxyErr),
+          },
+          "warn"
+        );
       }
     }
   }

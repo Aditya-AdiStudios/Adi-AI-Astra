@@ -22,7 +22,13 @@ import {
   Globe,
   Wand2,
   Paperclip,
-  ArrowDown
+  ArrowDown,
+  FileArchive,
+  FileSpreadsheet,
+  FileCode2,
+  Play,
+  Presentation,
+  Loader2
 } from "lucide-react";
 import { AmaiAvatar } from "./AmaiAvatar";
 
@@ -31,15 +37,46 @@ import { uploadMediaFile } from "../services/mediaStorage";
 import { MediaMetadata } from "../types";
 import {
   validateFile,
+  validateFileSignature,
+  sanitizeAttachmentFileName,
   compressAndOptimizeImage,
   isHeicFile,
   isHeicFileNameOrMime,
   formatFileSize,
 } from "../utils/fileValidation";
+import {
+  normalizeMimeType,
+  resolveFormatFromFilename,
+} from "../shared/fileFormatRegistry";
+import {
+  logAttachmentEvent,
+  registerOriginalBlob,
+  bindUrlToOriginalBlob,
+  releaseOriginalBlob,
+  computeFileSelectionSignature,
+  convertImageBlobForAi,
+  generateVideoThumbnailAndMeta,
+  getAudioDurationSeconds,
+} from "../services/attachmentPipeline";
 import { AttachmentBottomSheet } from "./AttachmentBottomSheet";
 import { CameraCaptureModal } from "./CameraCaptureModal";
 import { CameraPhotoReviewModal } from "./CameraPhotoReviewModal";
 import { puterProvider } from "../providers/puterProvider";
+
+function resolveFileCategory(fileName: string, mimeType?: string): NonNullable<MediaMetadata["category"]> {
+  const mime = normalizeMimeType(mimeType || "");
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  const cat = resolveFormatFromFilename(fileName || "attachment").category;
+  if (cat === "code") return "code";
+  if (cat === "archive") return "archive";
+  if (cat === "image" || cat === "video" || cat === "audio") return cat;
+  if (cat === "document" || cat === "spreadsheet" || cat === "presentation" || cat === "data" || cat === "subtitle") {
+    return "document";
+  }
+  return "unknown";
+}
 
 export type AttachmentStatus = 'queued' | 'preparing' | 'processing' | 'ready' | 'failed' | 'cancelled';
 
@@ -51,7 +88,14 @@ export interface PendingAttachment {
   size: number;
   localPreviewUrl: string;
   status: AttachmentStatus;
+  statusLabel?: string;
   progress: number;
+  category?: NonNullable<MediaMetadata["category"]>;
+  durationSeconds?: number;
+  thumbnailDataUrl?: string;
+  extractionStatus?: "pending" | "completed" | "partial" | "not_applicable" | "unsupported" | "failed";
+  limitationNote?: string;
+  selectionSignature?: string;
   parsedContent?: string;
   downloadURL?: string;
   mediaMetadata?: MediaMetadata;
@@ -61,6 +105,39 @@ export interface PendingAttachment {
   aspectRatio?: string;
   previewFailed?: boolean;
   convertedFromHeic?: boolean;
+}
+
+function formatDurationBadge(seconds?: number): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return "";
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+function getAttachmentTileVisual(fileName: string, mimeType: string) {
+  const lower = (fileName || "").toLowerCase();
+  const mime = (mimeType || "").toLowerCase();
+  const ext = lower.includes(".") ? lower.split(".").pop() || "" : "";
+  if (ext === "pdf" || mime === "application/pdf") {
+    return { Icon: FileText, colorClass: "text-rose-500", bgLight: "bg-[#f3f3f3]", bgDark: "bg-[#2a2d3a]", label: "PDF" };
+  }
+  if (["zip", "7z", "tar", "gz", "tgz", "rar"].includes(ext) || mime.includes("zip") || mime.includes("tar") || mime.includes("gzip") || mime.includes("7z")) {
+    return { Icon: FileArchive, colorClass: "text-amber-500", bgLight: "bg-[#f3f3f3]", bgDark: "bg-[#2a2d3a]", label: ext.toUpperCase() || "ZIP" };
+  }
+  if (["xlsx", "xls", "csv", "tsv", "ods"].includes(ext) || mime.includes("spreadsheet") || mime.includes("excel") || mime === "text/csv") {
+    return { Icon: FileSpreadsheet, colorClass: "text-emerald-600", bgLight: "bg-[#f3f3f3]", bgDark: "bg-[#2a2d3a]", label: ext.toUpperCase() || "XLS" };
+  }
+  if (["pptx", "ppt", "odp"].includes(ext) || mime.includes("presentation") || mime.includes("powerpoint")) {
+    return { Icon: Presentation, colorClass: "text-orange-500", bgLight: "bg-[#f3f3f3]", bgDark: "bg-[#2a2d3a]", label: ext.toUpperCase() || "PPT" };
+  }
+  if (["doc", "docx", "odt", "rtf", "epub"].includes(ext) || mime.includes("wordprocessing") || mime === "application/msword") {
+    return { Icon: FileText, colorClass: "text-blue-600", bgLight: "bg-[#f3f3f3]", bgDark: "bg-[#2a2d3a]", label: ext.toUpperCase() || "DOC" };
+  }
+  if (["js", "jsx", "ts", "tsx", "mjs", "py", "java", "c", "cpp", "h", "cs", "go", "rs", "rb", "php", "sql", "html", "htm", "css", "scss", "json", "xml", "yaml", "yml", "toml", "sh", "bash", "zsh", "kt", "swift"].includes(ext)) {
+    return { Icon: FileCode2, colorClass: "text-indigo-500", bgLight: "bg-[#f3f3f3]", bgDark: "bg-[#2a2d3a]", label: ext.toUpperCase() || "CODE" };
+  }
+  return { Icon: FileText, colorClass: "text-slate-500", bgLight: "bg-[#f3f3f3]", bgDark: "bg-[#2a2d3a]", label: ext ? ext.slice(0, 4).toUpperCase() : "FILE" };
 }
 
 const ASPECT_RATIO_OPTIONS = [
@@ -241,6 +318,30 @@ function InputAreaComponent({
   const draftTimeoutRef = useRef<any>(null);
   const resizeRafRef = useRef<number | null>(null);
   const lastEnterPressRef = useRef<number>(0);
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const selectedSignaturesRef = useRef<Set<string>>(new Set());
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    pendingAttachmentsRef.current = pendingAttachments;
+  }, [pendingAttachments]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const [, controller] of abortControllersRef.current.entries()) {
+        try { controller.abort(); } catch {}
+      }
+      abortControllersRef.current.clear();
+      for (const att of pendingAttachmentsRef.current) {
+        if (att.localPreviewUrl && att.localPreviewUrl.startsWith("blob:")) {
+          try { URL.revokeObjectURL(att.localPreviewUrl); } catch {}
+        }
+      }
+    };
+  }, []);
 
   const scheduleTextareaResize = useCallback((maxHeight = 220) => {
     if (resizeRafRef.current !== null) return;
@@ -497,51 +598,107 @@ function InputAreaComponent({
 
   const handleSubmit = useCallback((e?: React.FormEvent) => {
     e?.preventDefault();
-    const readyAttachments = pendingAttachments.filter(a => a.status === 'ready');
-    const isReady = pendingAttachments.every(a => a.status === 'ready' || a.status === 'failed' || a.status === 'cancelled');
-    if ((input.trim() || readyAttachments.length > 0) && !isLoading && isReady) {
+    const hasInFlight = pendingAttachments.some(
+      (a) => a.status === 'queued' || a.status === 'preparing' || a.status === 'processing'
+    );
+    if (hasInFlight || isLoading) {
+      if (hasInFlight) {
+        setUploadErrorMessage("Please wait until your attachments finish preparing before sending.");
+      }
+      return;
+    }
+
+    const readyAttachments = pendingAttachments.filter((a) => a.status === 'ready');
+    const failedAttachments = pendingAttachments.filter((a) => a.status === 'failed');
+
+    if (failedAttachments.length > 0 && readyAttachments.length === 0 && !input.trim()) {
+      setUploadErrorMessage("Fix or remove failed attachments before sending.");
+      return;
+    }
+    if (failedAttachments.length > 0) {
+      setUploadErrorMessage(
+        `${failedAttachments.length} failed attachment${failedAttachments.length > 1 ? "s were" : " was"} not included. Retry or remove failed items.`
+      );
+    }
+
+    if (input.trim() || readyAttachments.length > 0) {
       if (typeof localStorage !== "undefined") {
         localStorage.setItem("adi_ui_selected_aspect_ratio", selectedRatio);
       }
-      const downloadUrls = readyAttachments.map(a => a.downloadURL || a.parsedContent || "");
-      const mediaItems: MediaMetadata[] = readyAttachments.map((a) => {
-        const baseUrl = a.downloadURL || a.parsedContent || "";
+
+      const sentIds: string[] = [];
+      const downloadUrls: string[] = [];
+      const mediaItems: MediaMetadata[] = [];
+
+      for (const a of readyAttachments) {
+        sentIds.push(a.id);
+        const preferredUrl = a.mediaMetadata?.downloadURL || a.downloadURL || "";
+        const fallbackLocalRef = a.localPreviewUrl && !a.localPreviewUrl.startsWith("blob:")
+          ? a.localPreviewUrl
+          : `local-att:${a.id}`;
+        const deliveryRef = preferredUrl && !preferredUrl.startsWith("blob:")
+          ? preferredUrl
+          : (preferredUrl || fallbackLocalRef);
+
+        if (deliveryRef) {
+          bindUrlToOriginalBlob(a.id, deliveryRef);
+        }
+        downloadUrls.push(deliveryRef);
+
+        const normMime = normalizeMimeType(a.mediaMetadata?.mimeType || a.type || "application/octet-stream");
         const fallbackType: "image" | "video" | "audio" | "file" =
-          a.type.startsWith("image/") || a.convertedFromHeic
+          normMime.startsWith("image/") || a.convertedFromHeic
             ? "image"
-            : a.type.startsWith("video/")
+            : normMime.startsWith("video/")
             ? "video"
-            : a.type.startsWith("audio/")
+            : normMime.startsWith("audio/")
             ? "audio"
             : "file";
+        const isBlobOnly = !preferredUrl || preferredUrl.startsWith("blob:");
+
         if (a.mediaMetadata) {
-          return {
+          mediaItems.push({
             ...a.mediaMetadata,
+            fileId: a.mediaMetadata.fileId || a.mediaMetadata.mediaId,
             fileName: a.mediaMetadata.fileName || a.name,
-            mimeType: a.mediaMetadata.mimeType || a.type || "application/octet-stream",
-            downloadURL: a.mediaMetadata.downloadURL || baseUrl,
-          };
+            mimeType: a.mediaMetadata.mimeType || normMime,
+            downloadURL: deliveryRef,
+            category: a.mediaMetadata.category || a.category || resolveFileCategory(a.name, normMime),
+            thumbnailURL: a.mediaMetadata.thumbnailURL || a.thumbnailDataUrl,
+            durationSeconds: a.mediaMetadata.durationSeconds ?? a.durationSeconds,
+            uploadStatus: a.mediaMetadata.uploadStatus || "ready",
+            processingStatus: "ready",
+            extractionStatus: a.extractionStatus || a.mediaMetadata.extractionStatus || "not_applicable",
+            storageProvider: a.mediaMetadata.storageProvider || (isBlobOnly ? "memory" : "server_vault"),
+          });
+        } else {
+          mediaItems.push({
+            mediaId: `local_${a.id}`,
+            fileId: `local_${a.id}`,
+            type: fallbackType,
+            mimeType: normMime,
+            storagePath: isBlobOnly ? "memory-only" : "inline-data",
+            downloadURL: deliveryRef,
+            fileName: a.name,
+            size: a.size,
+            width: a.origWidth,
+            height: a.origHeight,
+            category: a.category || resolveFileCategory(a.name, normMime),
+            thumbnailURL: a.thumbnailDataUrl,
+            durationSeconds: a.durationSeconds,
+            uploadStatus: "ready",
+            processingStatus: "ready",
+            extractionStatus: a.extractionStatus || "not_applicable",
+            storageProvider: isBlobOnly ? "memory" : "indexeddb",
+            createdAt: Date.now(),
+          });
         }
-        return {
-          mediaId: `local_${a.id}`,
-          type: fallbackType,
-          mimeType: a.type || "application/octet-stream",
-          storagePath: "memory-only",
-          downloadURL: baseUrl,
-          fileName: a.name,
-          size: a.size,
-          width: a.origWidth,
-          height: a.origHeight,
-          createdAt: Date.now(),
-        };
-      });
+      }
 
       const cleanPrompt = input.trim();
       const activeMode = creationMode;
 
       let finalPrompt = cleanPrompt;
-      
-      // Real function tags for web search & deep think:
       if (isWebSearchActive) {
         finalPrompt = `[Web Search Active: Search the live web for verified, up-to-date real-time data]: ${finalPrompt}`;
       }
@@ -555,6 +712,21 @@ function InputAreaComponent({
         mediaItems.length > 0 ? mediaItems : undefined,
         activeMode || undefined
       );
+
+      // Delay releasing ephemeral blobs so downstream Gemini/Puter/AMAI resolution reads them reliably
+      if (sentIds.length > 0) {
+        window.setTimeout(() => {
+          sentIds.forEach((id) => releaseOriginalBlob(id));
+        }, 120_000);
+      }
+
+      // Cancel any leftover controllers and clear selection signatures
+      for (const [, ctrl] of abortControllersRef.current.entries()) {
+        try { ctrl.abort(); } catch {}
+      }
+      abortControllersRef.current.clear();
+      selectedSignaturesRef.current.clear();
+
       setInput("");
       setCreationMode(null);
       localStorage.removeItem("adi_input_draft");
@@ -646,52 +818,165 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
   }, [handleEnhancePrompt]);
 
   const updateAttachment = useCallback((id: string, updates: Partial<PendingAttachment>) => {
-    setPendingAttachments(prev => prev.map(a => a.id === id ? { ...a, ...updates } : a));
+    if (!mountedRef.current) return;
+    setPendingAttachments((prev) => prev.map((a) => (a.id === id ? { ...a, ...updates } : a)));
   }, []);
 
   const uploadAndProcessFile = useCallback(async (id: string, file: File) => {
-    // 1. Strict mime type, security, and size validation
+    // Replace any previous controller for retries
+    const prevCtrl = abortControllersRef.current.get(id);
+    if (prevCtrl) {
+      try { prevCtrl.abort(); } catch {}
+    }
+    const controller = new AbortController();
+    abortControllersRef.current.set(id, controller);
+    const { signal } = controller;
+
+    const safeName = sanitizeAttachmentFileName(file.name || "attachment");
+    const isAborted = () => signal.aborted || !mountedRef.current;
+
+    updateAttachment(id, {
+      status: 'preparing',
+      statusLabel: 'Validating...',
+      progress: 8,
+      name: safeName,
+      errorMessage: undefined,
+      previewFailed: false,
+    });
+
+    logAttachmentEvent({
+      attachmentId: id,
+      fileName: safeName,
+      mimeType: normalizeMimeType(file.type || "application/octet-stream"),
+      originalSize: file.size,
+      uploadStage: "preparing",
+    });
+
+    // 1. Strict MIME, extension, security, and size validation
     const validation = validateFile(file, { context: 'chat' });
     if (!validation.valid) {
+      abortControllersRef.current.delete(id);
       updateAttachment(id, {
         status: 'failed',
-        errorMessage: validation.error,
+        statusLabel: 'Blocked',
+        errorMessage: validation.error || 'Unsupported or invalid file format.',
         progress: 0,
+        previewFailed: true,
       });
       setUploadErrorMessage(validation.error || 'Invalid file format');
+      logAttachmentEvent(
+        {
+          attachmentId: id,
+          fileName: safeName,
+          mimeType: validation.normalizedMime,
+          originalSize: file.size,
+          uploadStage: "failed",
+          failureReason: validation.error || "validation_failed",
+        },
+        "warn"
+      );
+      return;
+    }
+
+    // 2. Magic-byte anti-spoofing check (blocks disguised executables & refines MIME)
+    const sigCheck = await validateFileSignature(file, safeName);
+    if (isAborted()) return;
+    if (!sigCheck.valid) {
+      abortControllersRef.current.delete(id);
+      updateAttachment(id, {
+        status: 'failed',
+        statusLabel: 'Blocked',
+        errorMessage: sigCheck.error || 'File contents do not match a safe supported format.',
+        progress: 0,
+        previewFailed: true,
+      });
+      setUploadErrorMessage(sigCheck.error || 'File failed safety inspection.');
+      logAttachmentEvent(
+        {
+          attachmentId: id,
+          fileName: safeName,
+          mimeType: sigCheck.detectedMime || validation.normalizedMime,
+          originalSize: file.size,
+          uploadStage: "failed",
+          failureReason: sigCheck.error || "signature_blocked",
+        },
+        "warn"
+      );
       return;
     }
 
     setUploadErrorMessage(null);
-    updateAttachment(id, { status: 'processing', progress: 25, type: validation.normalizedMime });
+
     let origWidth: number | undefined;
     let origHeight: number | undefined;
+    let durationSeconds: number | undefined;
+    let thumbnailDataUrl: string | undefined;
+    let convertedFromHeic = false;
 
     try {
-      const mimeType = validation.normalizedMime || file.type || "application/octet-stream";
-      const isImage = mimeType.startsWith("image/");
-      const isVideo = mimeType.startsWith("video/");
-      const isAudio = mimeType.startsWith("audio/");
+      let effectiveMime = normalizeMimeType(sigCheck.detectedMime || validation.normalizedMime || file.type || "application/octet-stream");
+      const category = resolveFileCategory(safeName, effectiveMime);
+      const isImage = effectiveMime.startsWith("image/");
+      const isVideo = effectiveMime.startsWith("video/");
+      const isAudio = effectiveMime.startsWith("audio/");
+
+      // Register original bytes immediately so delivery never loses the user's file
+      registerOriginalBlob(id, file, { fileName: safeName, mimeType: effectiveMime });
+
+      updateAttachment(id, {
+        status: 'processing',
+        statusLabel: isImage && isHeicFileNameOrMime(safeName, effectiveMime) ? 'Converting...' : 'Preparing...',
+        progress: 18,
+        type: effectiveMime,
+        category,
+        limitationNote: validation.limitationNote,
+      });
 
       let activeFileOrBlob: File | Blob = file;
-      let initialUrl = "";
+      let localRefUrl = "";
 
-      const fileIsHeic = isHeicFileNameOrMime(file.name, file.type) || (await isHeicFile(file));
+      const fileIsHeic = isHeicFileNameOrMime(safeName, effectiveMime) || (await isHeicFile(file));
+      if (isAborted()) return;
 
-      // Automatically optimize images (and convert HEIC/HEIF to JPEG) so previews and Gemini Vision work everywhere
-      if ((isImage || fileIsHeic) && !mimeType.includes("svg")) {
+      // 3. Format-specific client preparation
+      if ((isImage || fileIsHeic) && effectiveMime !== "image/svg+xml") {
+        const isSpecialImage =
+          fileIsHeic ||
+          ["image/bmp", "image/tiff", "image/x-icon", "image/vnd.microsoft.icon", "image/avif"].includes(effectiveMime);
+
         try {
-          updateAttachment(id, { progress: 45 });
-          const opt = await compressAndOptimizeImage(file, {
+          updateAttachment(id, {
+            statusLabel: isSpecialImage ? 'Converting...' : 'Optimizing...',
+            progress: 30,
+          });
+          if (isSpecialImage && !fileIsHeic) {
+            const conv = await convertImageBlobForAi(file, effectiveMime, safeName);
+            if (isAborted()) return;
+            if (conv.converted) {
+              activeFileOrBlob = conv.blob;
+              effectiveMime = conv.mimeType;
+            }
+          }
+          const opt = await compressAndOptimizeImage(fileIsHeic ? file : activeFileOrBlob, {
             maxWidth: 1600,
             maxHeight: 1600,
-            quality: 0.85,
+            quality: 0.86,
             preferredFormat: fileIsHeic ? 'image/jpeg' : 'image/webp',
           });
+          if (isAborted()) return;
           activeFileOrBlob = opt.blob;
-          initialUrl = opt.dataUrl;
+          effectiveMime = normalizeMimeType(opt.blob.type || (fileIsHeic ? 'image/jpeg' : 'image/webp'));
+          localRefUrl = opt.dataUrl;
           origWidth = opt.width;
           origHeight = opt.height;
+          convertedFromHeic = fileIsHeic;
+
+          registerOriginalBlob(id, activeFileOrBlob, {
+            fileName: safeName,
+            mimeType: effectiveMime,
+            previewUrl: opt.dataUrl,
+          });
+
           setPendingAttachments((prev) =>
             prev.map((a) => {
               if (a.id !== id) return a;
@@ -700,8 +985,9 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
               }
               return {
                 ...a,
-                type: opt.blob.type || a.type || 'image/jpeg',
+                type: effectiveMime,
                 localPreviewUrl: opt.dataUrl,
+                thumbnailDataUrl: opt.dataUrl,
                 previewFailed: false,
                 convertedFromHeic: fileIsHeic || undefined,
                 origWidth,
@@ -709,280 +995,288 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
               };
             })
           );
-        } catch (optErr) {
-          console.warn("[InputArea] Image optimization fallback:", optErr);
+        } catch (optErr: any) {
           if (fileIsHeic) {
-            setPendingAttachments((prev) =>
-              prev.map((a) => {
-                if (a.id !== id) return a;
-                if (a.localPreviewUrl && a.localPreviewUrl.startsWith('blob:')) {
-                  try { URL.revokeObjectURL(a.localPreviewUrl); } catch {}
-                }
-                return {
-                  ...a,
-                  localPreviewUrl: '',
-                  previewFailed: true,
-                };
-              })
-            );
             throw new Error(
-              `Could not decode HEIC photo "${file.name}". Please try again or upload a JPEG/PNG version.`
+              `Could not decode HEIC photo "${safeName}". Please retry or upload a JPG/PNG copy.`
             );
           }
-          initialUrl = URL.createObjectURL(file);
+          console.warn("[InputArea] Image optimization fallback:", optErr);
+          if (file.size <= 3.5 * 1024 * 1024) {
+            try {
+              localRefUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || ""));
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(file);
+              });
+            } catch {}
+          }
         }
-      } else if (!isVideo && file.size <= 5 * 1024 * 1024) {
-        // Encode small/medium documents, spreadsheets, presentations, code, and audio as reliable data URLs
-        // so attachments survive immediately even before background vault upload completes or across reloads/AMAI
+      } else if (isVideo) {
+        updateAttachment(id, { statusLabel: 'Analyzing video...', progress: 28 });
+        const meta = await generateVideoThumbnailAndMeta(file, { maxEdge: 320 });
+        if (isAborted()) return;
+        durationSeconds = meta.durationSeconds;
+        origWidth = meta.width;
+        origHeight = meta.height;
+        thumbnailDataUrl = meta.thumbnailDataUrl;
+        if (thumbnailDataUrl) {
+          updateAttachment(id, { thumbnailDataUrl, durationSeconds, origWidth, origHeight });
+        } else {
+          updateAttachment(id, { durationSeconds, origWidth, origHeight });
+        }
+      } else if (isAudio) {
+        updateAttachment(id, { statusLabel: 'Reading audio...', progress: 28 });
+        durationSeconds = await getAudioDurationSeconds(file);
+        if (isAborted()) return;
+        if (durationSeconds) {
+          updateAttachment(id, { durationSeconds });
+        }
+      } else if (file.size <= 3 * 1024 * 1024) {
+        // Encode small non-video files as inline data URL fallback so guest/offline sessions survive cleanly
         try {
-          initialUrl = await new Promise<string>((resolve, reject) => {
+          localRefUrl = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(String(reader.result || ""));
             reader.onerror = () => reject(reader.error);
             reader.readAsDataURL(file);
           });
-        } catch {
-          initialUrl = URL.createObjectURL(file);
-        }
-      } else {
-        initialUrl = URL.createObjectURL(file);
-      }
-
-      // Mark attachment ready with 100% progress and reliable URL so user can send immediately without lag
-      updateAttachment(id, {
-        status: 'ready',
-        progress: 100,
-        downloadURL: initialUrl,
-        parsedContent: initialUrl,
-        origWidth,
-        origHeight,
-        previewFailed: false,
-      });
-
-      // Run persistent media storage upload ONLY when signed in (never persist guest uploads)
-      (async () => {
-        try {
-          const { auth } = await import("../services/firebase");
-          const currentUser = auth?.currentUser;
-          if (!currentUser || currentUser.isAnonymous) {
-            return;
-          }
-          const meta = await uploadMediaFile(activeFileOrBlob, {
-            fileName: file.name,
-            width: origWidth,
-            height: origHeight,
-            onProgress: (pct) => {
-              updateAttachment(id, { progress: pct });
-            }
-          });
-          if (meta?.downloadURL) {
-            setPendingAttachments(prev => prev.map(a => {
-              if (a.id !== id) return a;
-              const hasExtractedText = Boolean(
-                a.parsedContent &&
-                !a.parsedContent.startsWith("blob:") &&
-                !a.parsedContent.startsWith("data:")
-              );
-              return {
-                ...a,
-                mediaMetadata: meta,
-                downloadURL: meta.downloadURL,
-                parsedContent: hasExtractedText ? a.parsedContent : meta.downloadURL,
-              };
-            }));
-          }
-        } catch (uploadErr) {
-          console.warn("[InputArea] Background upload completed with local cache fallback:", uploadErr);
-        }
-      })();
-
-      // Optional text extraction for documents in the background without blocking upload readiness
-      const fileNameLower = file.name.toLowerCase();
-      if (fileNameLower.endsWith('.txt') || fileNameLower.endsWith('.md') || fileNameLower.endsWith('.json') || fileNameLower.endsWith('.csv')) {
-        file.text().then((extracted) => {
-          if (extracted) updateAttachment(id, { parsedContent: extracted });
-        }).catch(() => {});
-      } else if (fileNameLower.endsWith('.docx') || fileNameLower.endsWith('.pdf')) {
-        (async () => {
-          try {
-            if (fileNameLower.endsWith('.docx')) {
-              const arrayBuffer = await file.arrayBuffer();
-              const mammoth = (await import('mammoth')).default;
-              const result = await mammoth.extractRawText({ arrayBuffer });
-              if (result?.value) updateAttachment(id, { parsedContent: result.value });
-            } else if (fileNameLower.endsWith('.pdf')) {
-              const arrayBuffer = await file.arrayBuffer();
-              const pdfjsLib = await import('pdfjs-dist');
-              if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
-                pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
-              }
-              const doc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-              let fullPdfText = "";
-              for (let pageNum = 1; pageNum <= Math.min(doc.numPages, 10); pageNum++) {
-                const page = await doc.getPage(pageNum);
-                const content = await page.getTextContent();
-                fullPdfText += content.items.map((item: any) => item.str).join(" ") + "\n";
-              }
-              if (fullPdfText) updateAttachment(id, { parsedContent: fullPdfText });
-            }
-          } catch (docErr) {
-            console.warn("[InputArea] Background document parsing notice:", docErr);
-          }
-        })();
-      }
-    } catch (err: any) {
-      const errMsg = err?.message || 'Upload failed. Please check the file format.';
-      console.warn("[InputArea] File upload failed:", errMsg);
-      const isHeicErr = isHeicFileNameOrMime(file.name, file.type);
-      if (!isHeicErr && !errMsg.toLowerCase().includes('heic')) {
-        try {
-          const fallbackUrl = URL.createObjectURL(file);
-          updateAttachment(id, {
-            status: 'ready',
-            progress: 100,
-            downloadURL: fallbackUrl,
-            parsedContent: fallbackUrl,
-            origWidth,
-            origHeight,
-          });
-          return;
         } catch {}
       }
+
+      if (isAborted()) return;
+
+      // 4. AWAIT persistent upload for signed-in users BEFORE marking ready
+      let uploadedMeta: MediaMetadata | undefined;
+      let currentUser: any = null;
+      try {
+        const { auth } = await import("../services/firebase");
+        currentUser = auth?.currentUser;
+      } catch {}
+
+      if (currentUser && !currentUser.isAnonymous) {
+        updateAttachment(id, { statusLabel: 'Uploading...', progress: 40 });
+        uploadedMeta = await uploadMediaFile(activeFileOrBlob, {
+          attachmentId: id,
+          fileName: safeName,
+          category,
+          width: origWidth,
+          height: origHeight,
+          durationSeconds,
+          thumbnailURL: thumbnailDataUrl,
+          extractionStatus: isImage || isVideo || isAudio ? "not_applicable" : "pending",
+          signal,
+          onProgress: (pct) => {
+            if (!isAborted()) {
+              updateAttachment(id, {
+                statusLabel: pct >= 99 ? 'Finalizing...' : `Uploading ${Math.round(pct)}%`,
+                progress: Math.max(40, Math.min(98, Math.round(pct))),
+              });
+            }
+          },
+        });
+        if (isAborted()) return;
+        if (!uploadedMeta?.downloadURL) {
+          throw new Error(`Upload finished without a valid file link for "${safeName}".`);
+        }
+        bindUrlToOriginalBlob(id, uploadedMeta.downloadURL);
+      } else if (!localRefUrl) {
+        // Guest session: large file stays reliably in the ephemeral in-memory blob registry
+        localRefUrl = `local-att:${id}`;
+        bindUrlToOriginalBlob(id, localRefUrl);
+      } else {
+        bindUrlToOriginalBlob(id, localRefUrl);
+      }
+
+      const finalDownloadUrl = uploadedMeta?.downloadURL || localRefUrl;
+      if (!finalDownloadUrl) {
+        throw new Error(`Could not prepare "${safeName}" for delivery.`);
+      }
+
+      abortControllersRef.current.delete(id);
+      updateAttachment(id, {
+        status: 'ready',
+        statusLabel: 'Ready',
+        progress: 100,
+        type: uploadedMeta?.mimeType || effectiveMime,
+        category,
+        downloadURL: finalDownloadUrl,
+        mediaMetadata: uploadedMeta,
+        origWidth,
+        origHeight,
+        durationSeconds,
+        thumbnailDataUrl: thumbnailDataUrl || (isImage ? localRefUrl : undefined),
+        convertedFromHeic: convertedFromHeic || undefined,
+        previewFailed: false,
+        extractionStatus: isImage || isVideo || isAudio ? "not_applicable" : "pending",
+      });
+
+      logAttachmentEvent({
+        attachmentId: id,
+        fileName: safeName,
+        mimeType: uploadedMeta?.mimeType || effectiveMime,
+        originalSize: file.size,
+        uploadStage: "ready",
+        storageProvider: uploadedMeta?.storageProvider || (currentUser && !currentUser.isAnonymous ? "unknown" : "memory"),
+      });
+    } catch (err: any) {
+      abortControllersRef.current.delete(id);
+      if (err?.name === "AbortError" || isAborted()) {
+        releaseOriginalBlob(id);
+        return;
+      }
+      const errMsg = err?.message || `Failed to process "${safeName}". Please retry.`;
+      console.warn("[InputArea] Attachment processing failed:", errMsg);
       updateAttachment(id, {
         status: 'failed',
+        statusLabel: 'Failed',
+        progress: 0,
         errorMessage: errMsg,
         previewFailed: true,
       });
       setUploadErrorMessage(errMsg);
+      logAttachmentEvent(
+        {
+          attachmentId: id,
+          fileName: safeName,
+          mimeType: normalizeMimeType(file.type || "application/octet-stream"),
+          originalSize: file.size,
+          uploadStage: "failed",
+          failureReason: errMsg,
+        },
+        "error"
+      );
     }
   }, [updateAttachment]);
+
+  const enqueueFiles = useCallback(
+    (rawFiles: File[], source: "photos" | "files" | "camera" | "drop" | "paste") => {
+      if (!rawFiles || rawFiles.length === 0) return;
+
+      let selected = rawFiles;
+      if (source === "photos") {
+        const imgFiles = rawFiles.filter((f) => f.type.startsWith("image/") || isHeicFileNameOrMime(f.name, f.type));
+        const vidFiles = rawFiles.filter((f) => f.type.startsWith("video/"));
+        const otherFiles = rawFiles.filter(
+          (f) => !f.type.startsWith("image/") && !f.type.startsWith("video/") && !isHeicFileNameOrMime(f.name, f.type)
+        );
+        const warnings: string[] = [];
+        if (imgFiles.length > 12) warnings.push("Photos gallery supports max 12 images.");
+        if (vidFiles.length > 8) warnings.push("Videos support max 8 videos.");
+        if (warnings.length > 0) setUploadErrorMessage(warnings.join(" "));
+        selected = [...imgFiles.slice(0, 12), ...vidFiles.slice(0, 8), ...otherFiles];
+      }
+
+      const newItems: PendingAttachment[] = [];
+      let skippedDuplicates = 0;
+
+      for (const file of selected) {
+        const sig = computeFileSelectionSignature(file);
+        if (selectedSignaturesRef.current.has(sig)) {
+          skippedDuplicates++;
+          continue;
+        }
+        selectedSignaturesRef.current.add(sig);
+
+        const id = crypto.randomUUID();
+        const safeName = sanitizeAttachmentFileName(
+          file.name || (file.type.startsWith("image/") ? "pasted-screenshot.png" : "attachment")
+        );
+        const normMime = normalizeMimeType(file.type || "application/octet-stream");
+        const skipRawPreview = isHeicFileNameOrMime(safeName, normMime);
+        let localPreviewUrl = "";
+        if (!skipRawPreview && (normMime.startsWith("image/") || normMime.startsWith("video/"))) {
+          try {
+            localPreviewUrl = URL.createObjectURL(file);
+          } catch {}
+        }
+
+        newItems.push({
+          id,
+          originalFile: file,
+          name: safeName,
+          type: normMime,
+          size: file.size,
+          localPreviewUrl,
+          category: resolveFileCategory(safeName, normMime),
+          selectionSignature: sig,
+          status: 'queued',
+          statusLabel: 'Queued...',
+          progress: 0,
+        });
+      }
+
+      if (skippedDuplicates > 0 && newItems.length === 0) {
+        setUploadErrorMessage(
+          skippedDuplicates === 1 ? "That file is already attached." : "Those files are already attached."
+        );
+        return;
+      }
+
+      if (newItems.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...newItems]);
+        newItems.forEach((item) => {
+          void uploadAndProcessFile(item.id, item.originalFile);
+        });
+      }
+    },
+    [uploadAndProcessFile]
+  );
 
   const handlePhotosChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     window.dispatchEvent(new CustomEvent('spinLogo', { detail: { degrees: 180, duration: 0.8 } }));
     const files = Array.from(e.target.files || []);
-    if (files.length === 0) return;
-
-    const imgFiles = files.filter(f => f.type.startsWith("image/") || isHeicFileNameOrMime(f.name, f.type));
-    const vidFiles = files.filter(f => f.type.startsWith("video/"));
-    const otherFiles = files.filter(f => !f.type.startsWith("image/") && !f.type.startsWith("video/") && !isHeicFileNameOrMime(f.name, f.type));
-
-    let warningMsg = "";
-    if (imgFiles.length > 12) {
-      warningMsg += "Photos gallery supports max 12 images. ";
-    }
-    if (vidFiles.length > 8) {
-      warningMsg += "Videos support max 8 videos. ";
-    }
-
-    const finalImgs = imgFiles.slice(0, 12);
-    const finalVids = vidFiles.slice(0, 8);
-    const selectedFiles = [...finalImgs, ...finalVids, ...otherFiles];
-
-    if (warningMsg) {
-      setUploadErrorMessage(warningMsg.trim());
-    }
-
-    selectedFiles.forEach((file) => {
-      const id = crypto.randomUUID();
-      const skipRawPreview = isHeicFileNameOrMime(file.name, file.type);
-      const localPreviewUrl = skipRawPreview ? "" : URL.createObjectURL(file);
-      
-      setPendingAttachments(prev => [...prev, {
-        id,
-        originalFile: file,
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        localPreviewUrl,
-        status: 'processing',
-        progress: 20
-      }]);
-
-      uploadAndProcessFile(id, file);
-    });
-
-    if (photosInputRef.current) {
-      photosInputRef.current.value = "";
-    }
-  }, [uploadAndProcessFile]);
+    enqueueFiles(files, "photos");
+    if (photosInputRef.current) photosInputRef.current.value = "";
+  }, [enqueueFiles]);
 
   const handleFileChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     window.dispatchEvent(new CustomEvent('spinLogo', { detail: { degrees: 180, duration: 0.8 } }));
     const files = Array.from(e.target.files || []);
-    
-    files.forEach((file) => {
-      const id = crypto.randomUUID();
-      const skipRawPreview = isHeicFileNameOrMime(file.name, file.type);
-      const localPreviewUrl = skipRawPreview ? "" : URL.createObjectURL(file);
-      
-      setPendingAttachments(prev => [...prev, {
-        id,
-        originalFile: file,
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        localPreviewUrl,
-        status: 'processing',
-        progress: 20
-      }]);
-
-      uploadAndProcessFile(id, file);
-    });
-
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-    if (cameraInputRef.current) {
-      cameraInputRef.current.value = "";
-    }
-    if (documentInputRef.current) {
-      documentInputRef.current.value = "";
-    }
-  }, [uploadAndProcessFile]);
+    enqueueFiles(files, "files");
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    if (cameraInputRef.current) cameraInputRef.current.value = "";
+    if (documentInputRef.current) documentInputRef.current.value = "";
+  }, [enqueueFiles]);
 
   const handleRetryAttachment = useCallback((att: PendingAttachment) => {
-    updateAttachment(att.id, { status: 'processing', progress: 10, errorMessage: undefined, previewFailed: false });
-    uploadAndProcessFile(att.id, att.originalFile);
+    setUploadErrorMessage(null);
+    updateAttachment(att.id, { status: 'queued', statusLabel: 'Retrying...', progress: 5, errorMessage: undefined, previewFailed: false });
+    void uploadAndProcessFile(att.id, att.originalFile);
   }, [updateAttachment, uploadAndProcessFile]);
 
   const removeAttachment = useCallback((id: string) => {
+    const controller = abortControllersRef.current.get(id);
+    if (controller) {
+      try { controller.abort(); } catch {}
+      abortControllersRef.current.delete(id);
+    }
+    releaseOriginalBlob(id);
     setPendingAttachments((prev) => {
       const target = prev.find((a) => a.id === id);
+      if (target?.selectionSignature) {
+        selectedSignaturesRef.current.delete(target.selectionSignature);
+      }
       if (target?.localPreviewUrl && target.localPreviewUrl.startsWith("blob:")) {
         try { URL.revokeObjectURL(target.localPreviewUrl); } catch {}
       }
-      return prev.filter(a => a.id !== id);
+      return prev.filter((a) => a.id !== id);
     });
   }, []);
 
   const handleCapturedPhoto = useCallback((file: File) => {
     window.dispatchEvent(new CustomEvent('spinLogo', { detail: { degrees: 180, duration: 0.8 } }));
-    const id = crypto.randomUUID();
-    const localPreviewUrl = URL.createObjectURL(file);
-    setPendingAttachments(prev => [...prev, {
-      id,
-      originalFile: file,
-      name: file.name,
-      type: file.type || "image/jpeg",
-      size: file.size,
-      localPreviewUrl,
-      status: 'processing',
-      progress: 20
-    }]);
-    uploadAndProcessFile(id, file);
-  }, [uploadAndProcessFile]);
+    enqueueFiles([file], "camera");
+  }, [enqueueFiles]);
 
   const handleCameraPhotoSelected = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
     window.dispatchEvent(new CustomEvent('spinLogo', { detail: { degrees: 180, duration: 0.8 } }));
     setCameraCapturedFile(file);
     setIsPhotoReviewOpen(true);
-
-    if (cameraInputRef.current) {
-      cameraInputRef.current.value = "";
-    }
+    if (cameraInputRef.current) cameraInputRef.current.value = "";
   }, []);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
@@ -1002,60 +1296,21 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
     e.stopPropagation();
     setIsDraggingOver(false);
     const files = Array.from(e.dataTransfer.files || []);
-    if (files.length === 0) return;
-
-    files.forEach((file) => {
-      const id = crypto.randomUUID();
-      const skipRawPreview = isHeicFileNameOrMime(file.name, file.type);
-      let localPreviewUrl = "";
-      if (!skipRawPreview) {
-        try {
-          localPreviewUrl = URL.createObjectURL(file);
-        } catch {}
-      }
-
-      setPendingAttachments(prev => [...prev, {
-        id,
-        originalFile: file,
-        name: file.name,
-        type: file.type,
-        size: file.size,
-        localPreviewUrl,
-        status: 'processing',
-        progress: 20
-      }]);
-
-      uploadAndProcessFile(id, file);
-    });
-  }, [uploadAndProcessFile]);
+    enqueueFiles(files, "drop");
+  }, [enqueueFiles]);
 
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = Array.from(e.clipboardData?.items || []);
-    const fileItems = items.filter(item => item.kind === 'file');
+    const fileItems = items.filter((item) => item.kind === 'file');
     if (fileItems.length > 0) {
-      const files = fileItems.map(item => item.getAsFile()).filter(Boolean) as File[];
+      const files = fileItems.map((item) => item.getAsFile()).filter(Boolean) as File[];
       if (files.length > 0) {
         e.preventDefault();
         window.dispatchEvent(new CustomEvent('spinLogo', { detail: { degrees: 180, duration: 0.8 } }));
-        files.forEach((file) => {
-          const id = crypto.randomUUID();
-          let localPreviewUrl = "";
-          try { localPreviewUrl = URL.createObjectURL(file); } catch {}
-          setPendingAttachments(prev => [...prev, {
-            id,
-            originalFile: file,
-            name: file.name || (file.type.startsWith("image/") ? "pasted-screenshot.png" : "pasted-file"),
-            type: file.type || "application/octet-stream",
-            size: file.size,
-            localPreviewUrl,
-            status: 'processing',
-            progress: 20
-          }]);
-          uploadAndProcessFile(id, file);
-        });
+        enqueueFiles(files, "paste");
       }
     }
-  }, [uploadAndProcessFile]);
+  }, [enqueueFiles]);
 
   return (
     <div 
@@ -1250,109 +1505,178 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
           </div>
         )}
 
-        {/* 1. Horizontal Attachment Strip (Sideways Left-to-Right) */}
-        {pendingAttachments.length > 0 && (
-          <div className="px-4 pt-3 pb-1 flex flex-row flex-nowrap items-center gap-2.5 overflow-x-auto scrollbar-none border-b border-gray-100">
-            {pendingAttachments.map((attachment, attIdx) => {
-              const isImage = attachment.type.startsWith("image/");
-              const isVideo = attachment.type.startsWith("video/");
-              const isAudio = attachment.type.startsWith("audio/");
-              const isReady = attachment.status === 'ready';
-              const isProcessing = attachment.status === 'preparing' || attachment.status === 'processing' || attachment.status === 'queued';
-              const isFailed = attachment.status === 'failed';
+        {/* 1. Compact ChatGPT-Inspired Attachment Strip */}
+        {pendingAttachments.length > 0 && (() => {
+          const inFlightCount = pendingAttachments.filter(
+            (a) => a.status === 'queued' || a.status === 'preparing' || a.status === 'processing'
+          ).length;
+          const failedCount = pendingAttachments.filter((a) => a.status === 'failed').length;
+          const readyCount = pendingAttachments.filter((a) => a.status === 'ready').length;
+          const totalCount = pendingAttachments.length;
 
-              return (
-                <div
-                  key={`att-${attachment.id || attIdx}`}
-                  className="relative group shrink-0 flex items-center gap-2 p-1.5 pr-2.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs shadow-sm"
-                >
-                  <div 
-                    onClick={isFailed ? () => handleRetryAttachment(attachment) : undefined}
-                    className="relative w-10 h-10 rounded-xl overflow-hidden bg-slate-200 shrink-0 flex items-center justify-center border border-slate-200"
-                  >
-                    {isImage && attachment.localPreviewUrl && !attachment.previewFailed ? (
-                      <img
-                        src={attachment.localPreviewUrl}
-                        alt={attachment.name || "Attachment preview"}
-                        className={`w-full h-full object-cover ${!isReady ? 'opacity-40 blur-xs' : ''}`}
-                        onError={() => {
-                          if (isHeicFileNameOrMime(attachment.name, attachment.type)) {
-                            updateAttachment(attachment.id, { previewFailed: true });
-                          } else {
-                            updateAttachment(attachment.id, { previewFailed: true });
-                          }
-                        }}
-                      />
-                    ) : isVideo && attachment.localPreviewUrl ? (
-                      <video src={attachment.localPreviewUrl} className={`w-full h-full object-cover ${!isReady ? 'opacity-40' : ''}`} muted />
-                    ) : isImage && attachment.previewFailed ? (
-                      <AlertCircle className="w-5 h-5 text-amber-500" />
-                    ) : isImage || isVideo ? (
-                      <ImageIcon className="w-5 h-5 text-slate-500" />
-                    ) : isAudio ? (
-                      <Music className="w-5 h-5 text-pink-500" />
-                    ) : (
-                      <FileText className="w-5 h-5 text-blue-500" />
-                    )}
+          const statusPillText = failedCount > 0 && inFlightCount === 0
+            ? `${failedCount} failed`
+            : inFlightCount > 0
+            ? `Preparing ${readyCount}/${totalCount}`
+            : 'Ready';
 
-                    {isProcessing && (
-                      <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
-                        <div className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                      </div>
-                    )}
-                    {isReady && !attachment.previewFailed && (
-                      <div className="absolute bottom-0.5 right-0.5 w-3 h-3 bg-emerald-500 rounded-full flex items-center justify-center shadow">
-                        <Check className="w-2 h-2 text-white stroke-[3]" />
-                      </div>
-                    )}
-                    {isFailed && (
-                      <div className="absolute inset-0 bg-red-500/80 flex items-center justify-center cursor-pointer" title={attachment.errorMessage || "Failed. Click to retry."}>
-                        <RotateCw className="w-3.5 h-3.5 text-white" />
-                      </div>
-                    )}
-                  </div>
+          const statusPillClasses = failedCount > 0 && inFlightCount === 0
+            ? isDarkMode
+              ? 'bg-red-500/20 text-red-300'
+              : 'bg-red-50 text-red-600'
+            : inFlightCount > 0
+            ? isDarkMode
+              ? 'bg-amber-500/20 text-amber-300'
+              : 'bg-amber-50 text-amber-700'
+            : isDarkMode
+            ? 'bg-emerald-500/20 text-emerald-300'
+            : 'bg-emerald-50 text-emerald-700';
 
-                  <div className="flex flex-col min-w-0 max-w-[140px]">
-                    <span className="truncate text-slate-800 font-medium text-[11px]" title={attachment.name}>
-                      {attachment.name}
-                    </span>
-                    <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
-                      <span>
-                        {isFailed
-                          ? "Failed"
-                          : isProcessing
-                          ? isHeicFileNameOrMime(attachment.name, attachment.type)
-                            ? "Converting..."
-                            : "Uploading..."
-                          : attachment.previewFailed
-                          ? "Preview unavailable"
-                          : formatFileSize(attachment.size)}
+          return (
+            <div className={`px-4 pt-3 pb-2.5 border-b ${isDarkMode ? 'border-gray-800/80' : 'border-gray-100'}`}>
+              <div className="flex items-center justify-between mb-2.5">
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${statusPillClasses}`}>
+                  {inFlightCount > 0 && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {statusPillText}
+                </span>
+                <span className={`text-[11px] font-medium ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                  {totalCount} {totalCount === 1 ? 'attachment' : 'attachments'}
+                </span>
+              </div>
+
+              <div className="flex flex-row flex-nowrap items-start gap-2.5 overflow-x-auto scrollbar-none pb-0.5">
+                {pendingAttachments.map((attachment, attIdx) => {
+                  const isImage = attachment.type.startsWith("image/");
+                  const isVideo = attachment.type.startsWith("video/");
+                  const isAudio = attachment.type.startsWith("audio/");
+                  const isProcessing =
+                    attachment.status === 'preparing' ||
+                    attachment.status === 'processing' ||
+                    attachment.status === 'queued';
+                  const isFailed = attachment.status === 'failed';
+                  const visual = getAttachmentTileVisual(attachment.name, attachment.type);
+                  const TileIcon = visual.Icon;
+                  const durationLabel = formatDurationBadge(attachment.durationSeconds);
+
+                  return (
+                    <div
+                      key={`att-${attachment.id || attIdx}`}
+                      className="relative group shrink-0 flex flex-col w-[68px] sm:w-[74px]"
+                    >
+                      <div
+                        onClick={isFailed ? () => handleRetryAttachment(attachment) : undefined}
+                        title={isFailed ? (attachment.errorMessage || "Failed. Click to retry.") : `${attachment.name} (${formatFileSize(attachment.size)})`}
+                        className={`relative w-[68px] h-[68px] sm:w-[74px] sm:h-[74px] rounded-2xl overflow-hidden flex items-center justify-center transition-all ${
+                          isFailed
+                            ? 'ring-2 ring-red-500/70 cursor-pointer'
+                            : isDarkMode
+                            ? 'ring-1 ring-white/10'
+                            : 'ring-1 ring-black/5'
+                        } ${isImage || isVideo ? (isDarkMode ? 'bg-slate-800' : 'bg-slate-100') : (isDarkMode ? visual.bgDark : visual.bgLight)}`}
+                      >
+                        {isImage && attachment.localPreviewUrl && !attachment.previewFailed ? (
+                          <img
+                            src={attachment.localPreviewUrl}
+                            alt={attachment.name || "Attachment preview"}
+                            className={`w-full h-full object-cover transition-opacity ${isProcessing ? 'opacity-50' : ''}`}
+                            onError={() => updateAttachment(attachment.id, { previewFailed: true })}
+                          />
+                        ) : isVideo && attachment.thumbnailDataUrl ? (
+                          <>
+                            <img
+                              src={attachment.thumbnailDataUrl}
+                              alt={attachment.name || "Video thumbnail"}
+                              className={`w-full h-full object-cover ${isProcessing ? 'opacity-50' : ''}`}
+                            />
+                            <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
+                              <div className="w-6 h-6 rounded-full bg-black/60 text-white flex items-center justify-center">
+                                <Play className="w-3 h-3 fill-current ml-0.5" />
+                              </div>
+                            </div>
+                          </>
+                        ) : isVideo && attachment.localPreviewUrl ? (
+                          <>
+                            <video
+                              src={attachment.localPreviewUrl}
+                              className={`w-full h-full object-cover ${isProcessing ? 'opacity-50' : ''}`}
+                              muted
+                              playsInline
+                            />
+                            <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
+                              <div className="w-6 h-6 rounded-full bg-black/60 text-white flex items-center justify-center">
+                                <Play className="w-3 h-3 fill-current ml-0.5" />
+                              </div>
+                            </div>
+                          </>
+                        ) : isAudio ? (
+                          <div className="flex flex-col items-center justify-center gap-0.5">
+                            <Music className="w-6 h-6 text-violet-500" />
+                            {durationLabel && (
+                              <span className={`text-[9px] font-semibold ${isDarkMode ? 'text-slate-300' : 'text-slate-600'}`}>
+                                {durationLabel}
+                              </span>
+                            )}
+                          </div>
+                        ) : isImage && attachment.previewFailed ? (
+                          <AlertCircle className="w-6 h-6 text-amber-500" />
+                        ) : (
+                          <TileIcon className={`w-7 h-7 ${visual.colorClass}`} strokeWidth={1.75} />
+                        )}
+
+                        {isVideo && durationLabel && !isProcessing && !isFailed && (
+                          <span className="absolute bottom-1 left-1 px-1 py-0.2 rounded bg-black/65 text-[9px] font-semibold text-white">
+                            {durationLabel}
+                          </span>
+                        )}
+
+                        {isProcessing && (
+                          <div className="absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-0.5">
+                            <div className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                            {attachment.progress > 0 && (
+                              <span className="text-[9px] font-semibold text-white tabular-nums">
+                                {Math.round(attachment.progress)}%
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {isFailed && (
+                          <div className="absolute inset-0 bg-red-600/80 flex flex-col items-center justify-center gap-0.5 text-white">
+                            <RotateCw className="w-4 h-4" />
+                            <span className="text-[9px] font-semibold">Retry</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => removeAttachment(attachment.id)}
+                        className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-slate-900/85 hover:bg-red-600 text-white flex items-center justify-center shadow-sm transition-colors cursor-pointer z-10"
+                        title={`Remove ${attachment.name}`}
+                        aria-label={`Remove ${attachment.name}`}
+                      >
+                        <X className="w-3 h-3 stroke-[2.5]" />
+                      </button>
+
+                      <span
+                        className={`mt-1.5 text-[11px] font-medium truncate leading-tight ${
+                          isFailed
+                            ? 'text-red-500'
+                            : isDarkMode
+                            ? 'text-slate-200'
+                            : 'text-slate-800'
+                        }`}
+                        title={attachment.errorMessage || attachment.name}
+                      >
+                        {attachment.name}
                       </span>
-                      {(isFailed || attachment.previewFailed) && (
-                        <button
-                          type="button"
-                          onClick={() => handleRetryAttachment(attachment)}
-                          className="text-blue-600 hover:underline font-medium cursor-pointer"
-                        >
-                          Retry
-                        </button>
-                      )}
                     </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => removeAttachment(attachment.id)}
-                    className="ml-1 text-slate-400 hover:text-red-500 p-1 rounded-full transition-colors cursor-pointer"
-                    title="Remove attachment"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* 2. Active Mode Badges (Search, Think, Creation Mode) */}
         {(isWebSearchActive || isDeepThinkActive || creationMode) && (
@@ -1650,18 +1974,27 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
                 >
                   <Square className="w-3.5 h-3.5 fill-current" />
                 </button>
-              ) : (input.trim().length > 0 || pendingAttachments.length > 0) ? (
-                <button
-                  type="submit"
-                  disabled={pendingAttachments.some(a => a.status === 'preparing' || a.status === 'processing')}
-                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-all shadow-md active:scale-95 cursor-pointer text-white ${accentStyle.bg}`}
-                  style={accentStyle.style}
-                  title="Send message"
-                  aria-label="Send message"
-                >
-                  <Send className="w-4 h-4 -rotate-12 translate-x-px" />
-                </button>
-              ) : (
+              ) : (input.trim().length > 0 || pendingAttachments.length > 0) ? (() => {
+                const isAttBusy = pendingAttachments.some(
+                  (a) => a.status === 'queued' || a.status === 'preparing' || a.status === 'processing'
+                );
+                return (
+                  <button
+                    type="submit"
+                    disabled={isAttBusy}
+                    className={`w-9 h-9 rounded-full flex items-center justify-center transition-all shadow-md text-white ${
+                      isAttBusy
+                        ? "opacity-50 cursor-not-allowed"
+                        : "active:scale-95 cursor-pointer"
+                    } ${accentStyle.bg}`}
+                    style={accentStyle.style}
+                    title={isAttBusy ? "Waiting for attachments to finish..." : "Send message"}
+                    aria-label={isAttBusy ? "Waiting for attachments to finish" : "Send message"}
+                  >
+                    <Send className="w-4 h-4 -rotate-12 translate-x-px" />
+                  </button>
+                );
+              })() : (
                 <button
                   type="button"
                   onClick={onLiveModeClick}

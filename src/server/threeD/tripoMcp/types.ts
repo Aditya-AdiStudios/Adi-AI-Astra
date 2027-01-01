@@ -1,9 +1,22 @@
 export const TRIPO_MCP_SERVER_URL = "https://msapi.tripo3d.ai/mcp";
 export const TRIPO_MCP_PROTECTED_RESOURCE_URL =
   "https://msapi.tripo3d.ai/.well-known/oauth-protected-resource/mcp";
-export const TRIPO_MCP_FREE_MONTHLY_CREDITS = 200;
+export const TRIPO_MCP_FREE_MONTHLY_CREDITS_REFERENCE = 200;
+/** Kept as alias for backwards compatibility; represents unverified informational reference only. */
+export const TRIPO_MCP_FREE_MONTHLY_CREDITS = TRIPO_MCP_FREE_MONTHLY_CREDITS_REFERENCE;
 export const TRIPO_MCP_AUTH_RENEWAL_DAYS = 30;
 export const TRIPO_MCP_AUTH_RENEWAL_MS = TRIPO_MCP_AUTH_RENEWAL_DAYS * 24 * 60 * 60 * 1000;
+export const TRIPO_MCP_DEFAULT_MAX_JOB_CREDITS = 150;
+export const TRIPO_PRICING_POLICY_VERIFIED_AT = "2027-01-01T00:00:00.000Z";
+export const TRIPO_PRICING_POLICY_SOURCE_URL = "https://www.tripo3d.ai/pricing";
+
+export type TripoPricingModelKey =
+  | "h3.5-preview"
+  | "h3.1"
+  | "smart-mesh-p1"
+  | "smart-mesh-p2"
+  | "mcp-default"
+  | "unknown";
 
 export interface TripoProtectedResourceMetadata {
   resource: string;
@@ -50,6 +63,7 @@ export interface TripoMcpToolSchemaProperty {
   default?: unknown;
   minimum?: number;
   maximum?: number;
+  maxLength?: number;
   items?: Record<string, unknown>;
 }
 
@@ -111,7 +125,10 @@ export interface TripoMcpCapabilitySummary {
 export interface TripoCreditBalanceInfo {
   verified: boolean;
   availableCredits: number | null;
-  monthlyAllowance: number;
+  /** Verified monthly allowance ONLY when reported by Tripo; null when unverified. */
+  monthlyAllowance: number | null;
+  /** Informational baseline for Free plan accounts (never treated as a verified balance). */
+  referenceFreeMonthlyCredits?: number;
   planName?: string;
   rawSummary?: string;
   fetchedAt?: number;
@@ -121,10 +138,13 @@ export interface TripoCreditBalanceInfo {
 export interface TripoUsageHistoryEntry {
   id: string;
   taskId?: string;
+  planId?: string;
   prompt: string;
   operation: string;
   modelSelected?: string;
+  generationMode?: string;
   estimatedCredits: number;
+  costSource?: "mcp_live_estimate" | "policy_reference";
   actualCredits?: number;
   status: "pending" | "completed" | "failed" | "cancelled";
   refundConfirmed?: boolean;
@@ -136,6 +156,7 @@ export interface TripoUsageHistoryEntry {
 export interface TripoUserSpendingSettings {
   autoApproveEnabled: boolean;
   autoApproveMaxCredits: number;
+  maxCreditsPerJob: number;
   preferredModel?: string;
   preferHdForRealistic: boolean;
 }
@@ -195,6 +216,8 @@ export interface PublicTripoMcpStatus {
   recentTasks: TripoUsageHistoryEntry[];
   monthlyHistory: TripoUsageHistoryEntry[];
   requiresReauth: boolean;
+  persistenceMode?: string;
+  persistenceReady?: boolean;
 }
 
 export interface DeepReasoningStage {
@@ -218,23 +241,52 @@ export interface DeepReasoningBlueprint {
   optimizedPrompt: string;
   negativeConstraints: string;
   validationNotes: string[];
+  /** Structured analysis sections produced in a single AI call (or local template fallback). */
   stages: DeepReasoningStage[];
   reasoningModel: string;
   deepThinkingUsed: boolean;
+  executionMode: "ai_single_pass" | "deterministic_fallback";
+  thinkingLevelUsed: "high" | "medium" | "low" | "none";
+  aiCallCount: number;
+  promptMaxLengthUsed?: number;
+  modelAvailabilityVerified?: boolean;
 }
 
 export interface TripoModelOption {
   id: string;
   label: string;
   description: string;
+  pricingKey: TripoPricingModelKey;
   tier: "hd" | "standard" | "smart_mesh";
   estimatedCredits: number;
-  costSource: "mcp_estimate" | "policy_reference";
+  costSource: "mcp_live_estimate" | "policy_reference";
+  estimateTimestamp: string;
+  estimateNote: string;
+  isGuaranteedQuote: boolean;
   available: boolean;
-  affordable: boolean;
+  affordable: boolean | null;
   recommended: boolean;
   reason: string;
   toolName?: string;
+}
+
+export interface SignedTripoGenerationPlan {
+  planId: string;
+  userId: string;
+  mode: "text-to-3d" | "image-to-3d" | "hd-model" | "smart-mesh";
+  maxCreditsPerJob: number;
+  allowedModels: Record<
+    string,
+    {
+      pricingKey: TripoPricingModelKey;
+      estimatedCredits: number;
+      costSource: "mcp_live_estimate" | "policy_reference";
+      estimateTimestamp: string;
+      toolName: string;
+    }
+  >;
+  issuedAt: number;
+  expiresAt: number;
 }
 
 export interface TripoVisualInspectionReport {
@@ -258,4 +310,10 @@ export interface TripoVisualInspectionReport {
     requiresConfirmation: true;
   }>;
   viewsAnalyzed: string[];
+  meshStats?: {
+    vertexCount?: number;
+    meshCount?: number;
+    format?: string;
+    hasTextures?: boolean;
+  };
 }

@@ -5,7 +5,7 @@ import { emitBackendNotificationSafe } from '../notifications/notificationServic
 import { buildProjectZipBuffer } from './codeFileEngine.js';
 import { annotatePdfFile, compressPdfFile, editUserFile, mergePdfFiles, splitPdfFile } from './fileEditingService.js';
 import {
-  appendUploadChunk, buildStructuredFilePreview, compareDocuments, convertUserFile, createZipArchiveFromUserFiles,
+  appendUploadChunk, buildStructuredFilePreview, cancelUploadChunk, cleanupStaleUploadChunks, compareDocuments, convertUserFile, createZipArchiveFromUserFiles,
   deleteUserFile, enqueueFileJob, extractFullDocumentText, generateDocumentFile, getFileJob, getUserFileRecord,
   getUserFileStream, listUserFiles, readFilePaginated, renameUserFile, saveUserFileBuffer, searchInsideDocument,
 } from './fileIntelligenceEngine.js';
@@ -43,9 +43,10 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
       const buffer = (body.contentBase64 || body.base64)
         ? Buffer.from(String(body.contentBase64 || body.base64).replace(/^data:[^;]+;base64,/, ''), 'base64')
         : Buffer.from(String(body.content ?? ''), 'utf8');
-      const validated = validateUploadedFile(filename, buffer.length);
+      const validated = validateUploadedFile(filename, buffer.length, { buffer });
       if (body.uploadId) {
-        const chunkRes = appendUploadChunk(caller.userId, String(body.uploadId), validated.safeFilename, buffer, body.isFinal !== false, body.mimeType || validated.mimeType);
+        const expectedSize = typeof body.expectedSize === 'number' && body.expectedSize > 0 ? body.expectedSize : undefined;
+        const chunkRes = appendUploadChunk(caller.userId, String(body.uploadId), validated.safeFilename, buffer, body.isFinal !== false, body.mimeType || validated.mimeType, { expectedSize });
         return res.json({ success: true, ...chunkRes, ...(chunkRes.record ? { file: attachDownloadMeta(chunkRes.record, caller.userId) } : {}) });
       }
       const record = saveUserFileBuffer(caller.userId, validated.safeFilename, buffer, { mimeType: body.mimeType || validated.mimeType, folder: body.folder });
@@ -59,11 +60,31 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     if (!caller) return;
     if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
     try {
-      const validated = validateUploadedFile(String(req.headers['x-file-name'] || 'upload.bin'), Buffer.isBuffer(req.body) ? req.body.length : Buffer.byteLength(req.body || ''));
-      const mimeType = String(req.headers['x-file-mime'] || req.headers['content-type'] || validated.mimeType);
-      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
       const uploadId = String(req.headers['x-upload-id'] || '');
-      if (uploadId) return res.json({ success: true, ...appendUploadChunk(caller.userId, uploadId, validated.safeFilename, buf, req.headers['x-upload-final'] !== 'false', mimeType) });
+      const rawFileName = String(req.headers['x-file-name'] || 'upload.bin');
+      if (uploadId && req.headers['x-upload-cancel'] === 'true') {
+        const cancelled = cancelUploadChunk(caller.userId, uploadId, rawFileName);
+        return res.json({ success: true, cancelled });
+      }
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      const expectedSizeRaw = Number(req.headers['x-expected-size'] || 0);
+      const expectedSize = Number.isFinite(expectedSizeRaw) && expectedSizeRaw > 0 ? expectedSizeRaw : undefined;
+      const chunkIndexRaw = Number(req.headers['x-chunk-index'] || 0);
+      const chunkIndex = Number.isFinite(chunkIndexRaw) && chunkIndexRaw >= 0 ? chunkIndexRaw : undefined;
+      const validated = validateUploadedFile(rawFileName, buf.length, { buffer: buf });
+      const rawMimeHeader = String(req.headers['x-file-mime'] || '');
+      const mimeType = rawMimeHeader && rawMimeHeader !== 'application/octet-stream'
+        ? rawMimeHeader
+        : validated.mimeType;
+      if (uploadId) {
+        const isFinal = req.headers['x-upload-final'] !== 'false';
+        const chunkRes = appendUploadChunk(caller.userId, uploadId, validated.safeFilename, buf, isFinal, mimeType, { expectedSize, chunkIndex });
+        return res.json({
+          success: true,
+          ...chunkRes,
+          ...(chunkRes.record ? { file: attachDownloadMeta(chunkRes.record, caller.userId) } : {}),
+        });
+      }
       return res.status(201).json({ success: true, file: attachDownloadMeta(saveUserFileBuffer(caller.userId, validated.safeFilename, buf, { mimeType }), caller.userId) });
     } catch (err: any) { return res.status(400).json({ error: err?.message || 'Streaming upload failed' }); }
   });
@@ -259,7 +280,9 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
   router.post('/api/files/cleanup', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
-    res.json({ success: true, ...cleanupExpiredTempFiles(caller.userId, typeof req.body?.maxAgeMs === 'number' ? req.body.maxAgeMs : undefined) });
+    const maxAgeMs = typeof req.body?.maxAgeMs === 'number' ? req.body.maxAgeMs : undefined;
+    const removedChunks = cleanupStaleUploadChunks(caller.userId, maxAgeMs);
+    res.json({ success: true, removedChunks, ...cleanupExpiredTempFiles(caller.userId, maxAgeMs) });
   });
 
   router.get('/api/files/jobs/:jobId', async (req, res) => {

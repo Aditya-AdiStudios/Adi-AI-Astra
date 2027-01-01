@@ -74,8 +74,9 @@ export function rejectOversizedAttachmentsMiddleware(
   }
   if (exceedsUploadLimit(body)) {
     res.status(413).json({
-      error: "File exceeds the 20 MB limit",
+      error: `Inline attachment exceeds the ${MAX_UPLOAD_LIMIT_MB} MB limit. Please upload larger files via chunked binary upload (/api/files/upload-stream).`,
       limitMb: MAX_UPLOAD_LIMIT_MB,
+      recommendedEndpoint: "/api/files/upload-stream",
     });
     return;
   }

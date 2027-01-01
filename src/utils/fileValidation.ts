@@ -4,6 +4,17 @@
  * friendly user error messages, and client-side image optimization.
  */
 
+import {
+  detectDangerousBinarySignature,
+  detectMimeBySignature,
+  extractExtension,
+  getFormatCapabilities,
+  isBlockedUploadExtension,
+  normalizeMimeType,
+  resolveFormatFromFilename,
+  type FileFormatCategory,
+} from '../shared/fileFormatRegistry';
+
 export type FileCategory = 'image' | 'video' | 'audio' | 'document' | 'code' | 'archive' | 'unknown';
 
 export interface ValidationOptions {
@@ -18,114 +29,34 @@ export interface ValidationResult {
   category: FileCategory;
   normalizedMime: string;
   suggestedAction?: string;
+  limitationNote?: string;
 }
 
-// Prohibited executable and potentially dangerous file extensions
-const BLOCKED_EXTENSIONS = new Set([
-  'exe', 'dll', 'bat', 'cmd', 'sh', 'vbs', 'msi', 'scr', 'com', 'pif', 'hta', 'cpl', 'jar'
-]);
+function mapRegistryCategoryToFileCategory(cat: FileFormatCategory): FileCategory {
+  if (cat === 'image') return 'image';
+  if (cat === 'video') return 'video';
+  if (cat === 'audio') return 'audio';
+  if (cat === 'archive') return 'archive';
+  if (cat === 'code' || cat === 'web' || cat === 'config') return 'code';
+  if (cat === 'document' || cat === 'spreadsheet' || cat === 'presentation' || cat === 'data' || cat === 'subtitle' || cat === 'ebook') {
+    return 'document';
+  }
+  return 'unknown';
+}
 
-// Known MIME mappings by extension for files with missing or generic browser MIME types
-const EXTENSION_TO_MIME: Record<string, { mime: string; category: FileCategory }> = {
-  // Images
-  jpg: { mime: 'image/jpeg', category: 'image' },
-  jpeg: { mime: 'image/jpeg', category: 'image' },
-  png: { mime: 'image/png', category: 'image' },
-  webp: { mime: 'image/webp', category: 'image' },
-  gif: { mime: 'image/gif', category: 'image' },
-  svg: { mime: 'image/svg+xml', category: 'image' },
-  bmp: { mime: 'image/bmp', category: 'image' },
-  heic: { mime: 'image/heic', category: 'image' },
-  heif: { mime: 'image/heif', category: 'image' },
-  avif: { mime: 'image/avif', category: 'image' },
-  tif: { mime: 'image/tiff', category: 'image' },
-  tiff: { mime: 'image/tiff', category: 'image' },
-  ico: { mime: 'image/x-icon', category: 'image' },
-  
-  // Videos
-  mp4: { mime: 'video/mp4', category: 'video' },
-  webm: { mime: 'video/webm', category: 'video' },
-  mov: { mime: 'video/quicktime', category: 'video' },
-  m4v: { mime: 'video/x-m4v', category: 'video' },
-  avi: { mime: 'video/x-msvideo', category: 'video' },
-  mkv: { mime: 'video/x-matroska', category: 'video' },
-
-  // Audio
-  mp3: { mime: 'audio/mpeg', category: 'audio' },
-  wav: { mime: 'audio/wav', category: 'audio' },
-  ogg: { mime: 'audio/ogg', category: 'audio' },
-  m4a: { mime: 'audio/mp4', category: 'audio' },
-  aac: { mime: 'audio/aac', category: 'audio' },
-  flac: { mime: 'audio/flac', category: 'audio' },
-
-  // Documents & Spreadsheets & Presentations
-  pdf: { mime: 'application/pdf', category: 'document' },
-  doc: { mime: 'application/msword', category: 'document' },
-  docx: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', category: 'document' },
-  odt: { mime: 'application/vnd.oasis.opendocument.text', category: 'document' },
-  xlsx: { mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', category: 'document' },
-  xls: { mime: 'application/vnd.ms-excel', category: 'document' },
-  ods: { mime: 'application/vnd.oasis.opendocument.spreadsheet', category: 'document' },
-  pptx: { mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', category: 'document' },
-  ppt: { mime: 'application/vnd.ms-powerpoint', category: 'document' },
-  odp: { mime: 'application/vnd.oasis.opendocument.presentation', category: 'document' },
-  epub: { mime: 'application/epub+zip', category: 'document' },
-  txt: { mime: 'text/plain', category: 'document' },
-  rtf: { mime: 'application/rtf', category: 'document' },
-  csv: { mime: 'text/csv', category: 'document' },
-  tsv: { mime: 'text/tab-separated-values', category: 'document' },
-  json: { mime: 'application/json', category: 'document' },
-  md: { mime: 'text/markdown', category: 'document' },
-  markdown: { mime: 'text/markdown', category: 'document' },
-  xml: { mime: 'application/xml', category: 'document' },
-  yaml: { mime: 'application/x-yaml', category: 'document' },
-  yml: { mime: 'application/x-yaml', category: 'document' },
-  toml: { mime: 'text/plain', category: 'document' },
-  ini: { mime: 'text/plain', category: 'document' },
-  env: { mime: 'text/plain', category: 'document' },
-  log: { mime: 'text/plain', category: 'document' },
-  srt: { mime: 'application/x-subrip', category: 'document' },
-  vtt: { mime: 'text/vtt', category: 'document' },
-  tex: { mime: 'text/x-tex', category: 'document' },
-
-  // Archives
-  zip: { mime: 'application/zip', category: 'archive' },
-  tar: { mime: 'application/x-tar', category: 'archive' },
-  gz: { mime: 'application/gzip', category: 'archive' },
-
-  // Source Code
-  js: { mime: 'text/javascript', category: 'code' },
-  mjs: { mime: 'text/javascript', category: 'code' },
-  cjs: { mime: 'text/javascript', category: 'code' },
-  jsx: { mime: 'text/javascript', category: 'code' },
-  ts: { mime: 'text/typescript', category: 'code' },
-  tsx: { mime: 'text/typescript', category: 'code' },
-  html: { mime: 'text/html', category: 'code' },
-  htm: { mime: 'text/html', category: 'code' },
-  css: { mime: 'text/css', category: 'code' },
-  scss: { mime: 'text/x-scss', category: 'code' },
-  less: { mime: 'text/x-less', category: 'code' },
-  vue: { mime: 'text/plain', category: 'code' },
-  svelte: { mime: 'text/plain', category: 'code' },
-  py: { mime: 'text/x-python', category: 'code' },
-  pyw: { mime: 'text/x-python', category: 'code' },
-  java: { mime: 'text/x-java-source', category: 'code' },
-  c: { mime: 'text/x-c', category: 'code' },
-  h: { mime: 'text/x-c', category: 'code' },
-  cpp: { mime: 'text/x-c++', category: 'code' },
-  hpp: { mime: 'text/x-c++', category: 'code' },
-  cs: { mime: 'text/x-csharp', category: 'code' },
-  php: { mime: 'text/x-php', category: 'code' },
-  rb: { mime: 'text/x-ruby', category: 'code' },
-  kt: { mime: 'text/x-kotlin', category: 'code' },
-  swift: { mime: 'text/x-swift', category: 'code' },
-  rs: { mime: 'text/rust', category: 'code' },
-  go: { mime: 'text/x-go', category: 'code' },
-  sql: { mime: 'text/sql', category: 'code' },
-  graphql: { mime: 'application/graphql', category: 'code' },
-  sh: { mime: 'text/x-sh', category: 'code' },
-  ps1: { mime: 'text/plain', category: 'code' },
-};
+/**
+ * Sanitizes a user-supplied filename for safe display, logging, and storage keys.
+ */
+export function sanitizeAttachmentFileName(rawName: string, fallback = 'attachment.bin'): string {
+  const cleaned = String(rawName || '')
+    .replace(/\0/g, '')
+    .replace(/[\r\n\t]/g, ' ')
+    .replace(/\\/g, '/');
+  const base = cleaned.split('/').pop()?.trim() || '';
+  const safe = base.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').replace(/\.{2,}/g, '.');
+  if (!safe || safe === '.' || safe === '..') return fallback;
+  return safe.length > 160 ? safe.slice(0, 120) + (safe.includes('.') ? safe.slice(safe.lastIndexOf('.')).slice(0, 20) : '') : safe;
+}
 
 /**
  * Formats byte count into human-readable size string (e.g., "1.4 MB").
@@ -143,102 +74,33 @@ export function formatFileSize(bytes: number): string {
  */
 export function getFileExtension(fileName: string): string {
   if (!fileName || !fileName.includes('.')) return '';
-  return fileName.split('.').pop()?.toLowerCase().trim() || '';
+  return extractExtension(fileName);
 }
 
 /**
- * Determines category and normalized MIME type of a file.
+ * Determines category and normalized MIME type of a file using the centralized registry.
  */
 export function detectFileCategory(file: File | Blob, fileName?: string): { category: FileCategory; normalizedMime: string } {
   const name = fileName || ('name' in file ? file.name : '');
-  const ext = getFileExtension(name);
-  const rawType = (file.type || '').toLowerCase();
+  const rawType = normalizeMimeType(file.type || '');
+  const spec = resolveFormatFromFilename(name, rawType);
+  const category = mapRegistryCategoryToFileCategory(spec.category);
 
-  // 1. Check known extension table
-  if (ext && EXTENSION_TO_MIME[ext]) {
-    return {
-      category: EXTENSION_TO_MIME[ext].category,
-      normalizedMime: EXTENSION_TO_MIME[ext].mime,
-    };
-  }
+  // Prefer registry MIME when browser sends empty/generic octet-stream or image/jpg alias
+  const normalizedMime =
+    rawType && rawType !== 'application/octet-stream' && spec.ext !== 'jpg' && spec.ext !== 'jpeg'
+      ? (spec.mimeType !== 'application/octet-stream' ? spec.mimeType : rawType)
+      : spec.mimeType || rawType || 'application/octet-stream';
 
-  // 2. Fall back to raw MIME type checking
-  if (rawType.startsWith('image/')) return { category: 'image', normalizedMime: rawType };
-  if (rawType.startsWith('video/')) return { category: 'video', normalizedMime: rawType };
-  if (rawType.startsWith('audio/')) return { category: 'audio', normalizedMime: rawType };
-  if (rawType.startsWith('text/')) return { category: 'document', normalizedMime: rawType };
-  if (rawType.includes('pdf')) return { category: 'document', normalizedMime: 'application/pdf' };
-  if (rawType.includes('spreadsheetml') || rawType.includes('ms-excel') || rawType.includes('opendocument.spreadsheet')) {
-    return { category: 'document', normalizedMime: rawType };
-  }
-  if (rawType.includes('presentationml') || rawType.includes('ms-powerpoint') || rawType.includes('opendocument.presentation')) {
-    return { category: 'document', normalizedMime: rawType };
-  }
-  if (rawType.includes('wordprocessingml') || rawType.includes('msword') || rawType.includes('opendocument.text')) {
-    return { category: 'document', normalizedMime: rawType };
-  }
-  if (rawType.includes('zip') || rawType.includes('compressed')) return { category: 'archive', normalizedMime: 'application/zip' };
-
-  return { category: 'unknown', normalizedMime: rawType || 'application/octet-stream' };
+  return { category, normalizedMime: normalizeMimeType(normalizedMime) };
 }
 
-const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
-
 /**
- * Detects real image format from magic bytes (PNG, JPEG, GIF, WEBP, BMP, TIFF, SVG, HEIC/HEIF, AVIF).
+ * Detects real image format from magic bytes (delegates to centralized registry).
  */
 export function detectImageFormatBySignature(bytes: Uint8Array): string | null {
-  if (!bytes || bytes.length < 4) return null;
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-    return 'image/png';
-  }
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
-    return 'image/gif';
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
-    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
-  ) {
-    return 'image/webp';
-  }
-  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
-    return 'image/bmp';
-  }
-  if (
-    (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
-    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
-  ) {
-    return 'image/tiff';
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
-  ) {
-    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
-    if (brand === 'avif' || brand === 'avis') return 'image/avif';
-    if (HEIC_BRANDS.has(brand)) return 'image/heic';
-    for (let offset = 16; offset + 4 <= Math.min(bytes.length, 64); offset += 4) {
-      const compat = String.fromCharCode(
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3]
-      ).toLowerCase();
-      if (compat === 'avif' || compat === 'avis') return 'image/avif';
-      if (HEIC_BRANDS.has(compat)) return 'image/heic';
-    }
-  }
-  if (bytes.length >= 5) {
-    const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 256)).trimStart().toLowerCase();
-    if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
-      return 'image/svg+xml';
-    }
-  }
-  return null;
+  const detected = detectMimeBySignature(bytes);
+  return detected && detected.startsWith('image/') ? detected : null;
 }
 
 export function isHeicBytes(bytes: Uint8Array): boolean {
@@ -255,9 +117,29 @@ export function isHeicFileNameOrMime(name?: string, mime?: string): boolean {
 export async function inspectFileFormat(fileOrBlob: File | Blob): Promise<string | null> {
   try {
     const slice = await fileOrBlob.slice(0, 256).arrayBuffer();
-    return detectImageFormatBySignature(new Uint8Array(slice));
+    return detectMimeBySignature(new Uint8Array(slice));
   } catch {
     return null;
+  }
+}
+
+/**
+ * Async magic-byte check to catch executable files disguised with benign extensions/MIME types.
+ */
+export async function validateFileSignature(fileOrBlob: File | Blob, fileName?: string): Promise<{ valid: boolean; error?: string; detectedMime?: string | null }> {
+  try {
+    const head = new Uint8Array(await fileOrBlob.slice(0, 256).arrayBuffer());
+    const danger = detectDangerousBinarySignature(head);
+    if (danger) {
+      return {
+        valid: false,
+        error: `Security check blocked "${sanitizeAttachmentFileName(fileName || ('name' in fileOrBlob ? fileOrBlob.name : 'file'))}": detected disguised ${danger}.`,
+      };
+    }
+    const detectedMime = detectMimeBySignature(head);
+    return { valid: true, detectedMime };
+  } catch {
+    return { valid: true, detectedMime: null };
   }
 }
 
@@ -381,8 +263,8 @@ export function validateFile(file: File | Blob, options: ValidationOptions = {})
     };
   }
 
-  // 2. Check for prohibited security-sensitive executables
-  if (ext && BLOCKED_EXTENSIONS.has(ext)) {
+  // 2. Check for prohibited security-sensitive executables / launchers
+  if (ext && isBlockedUploadExtension(fileName)) {
     return {
       valid: false,
       error: `Files with the extension ".${ext}" cannot be uploaded for security reasons.`,
@@ -393,6 +275,7 @@ export function validateFile(file: File | Blob, options: ValidationOptions = {})
   }
 
   const { category, normalizedMime } = detectFileCategory(file, fileName);
+  const capabilities = getFormatCapabilities(fileName, normalizedMime);
 
   // 3. Context-specific rules
   if (context === 'profile') {
@@ -423,14 +306,14 @@ export function validateFile(file: File | Blob, options: ValidationOptions = {})
   }
 
   // 5. Size limits by category and context
-  let defaultMaxMB = 50;
+  let defaultMaxMB = capabilities.maxSizeMB || 50;
   if (context === 'profile') {
     defaultMaxMB = 10;
   } else if (context === 'chat') {
-    if (category === 'video') defaultMaxMB = 80;
-    else if (category === 'audio') defaultMaxMB = 30;
-    else if (category === 'image') defaultMaxMB = 25;
-    else defaultMaxMB = 40;
+    if (category === 'video') defaultMaxMB = Math.max(80, capabilities.maxSizeMB);
+    else if (category === 'audio') defaultMaxMB = Math.max(30, capabilities.maxSizeMB);
+    else if (category === 'image') defaultMaxMB = Math.max(25, capabilities.maxSizeMB);
+    else defaultMaxMB = Math.max(40, capabilities.maxSizeMB);
   } else if (context === 'codex') {
     if (category === 'archive') defaultMaxMB = 60;
     else if (category === 'video') defaultMaxMB = 60;
@@ -454,6 +337,7 @@ export function validateFile(file: File | Blob, options: ValidationOptions = {})
     valid: true,
     category,
     normalizedMime,
+    limitationNote: capabilities.limitationNote,
   };
 }
 

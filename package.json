@@ -16,6 +16,8 @@
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
     "test:skills": "tsx scripts/test-skills.ts",
+    "test:tripo-mcp": "tsx scripts/test-tripo-mcp.ts",
+    "test:attachments": "tsx scripts/test-attachments.ts",
     "smoke": "node scripts/smoke.mjs",
     "release:prepare": "node scripts/release-version.mjs"
   },

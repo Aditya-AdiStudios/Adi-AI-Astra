@@ -5,7 +5,6 @@ import type { DeepReasoningBlueprint, TripoVisualInspectionReport } from "./type
 const VISION_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-3-flash-preview",
-  "gemini-3.1-flash-lite",
   "gemini-4-hydrogen",
 ];
 
@@ -55,12 +54,14 @@ const INSPECTION_SCHEMA = {
 
 /**
  * Performs qualitative visual inspection using Gemini Vision on rendered views.
- * Strictly avoids inventing arbitrary numerical quality scores.
+ * Strictly avoids inventing arbitrary numerical quality scores and preserves
+ * overallAssessment: "unverified" whenever views or Vision are unavailable.
  */
 export async function inspectTripoGeneratedModel(params: {
   prompt: string;
   blueprint?: DeepReasoningBlueprint | null;
   renderedViews: Array<{ angle: string; dataUri: string }>;
+  meshStats?: TripoVisualInspectionReport["meshStats"];
 }): Promise<TripoVisualInspectionReport> {
   const validViews = (params.renderedViews || [])
     .filter((v) => typeof v.dataUri === "string" && v.dataUri.startsWith("data:image/"))
@@ -71,7 +72,8 @@ export async function inspectTripoGeneratedModel(params: {
       inspected: false,
       visionVerified: false,
       overallAssessment: "unverified",
-      summary: "No rendered multi-angle preview images were available for Gemini Vision inspection.",
+      summary:
+        "No rendered preview images were available for Gemini Vision inspection. Visual quality remains unverified.",
       objectIdentity: "Unverified (no preview views)",
       silhouetteCheck: "Unverified",
       componentPresence: "Unverified",
@@ -82,6 +84,7 @@ export async function inspectTripoGeneratedModel(params: {
       defects: [],
       targetedImprovements: [],
       viewsAnalyzed: [],
+      meshStats: params.meshStats,
     };
   }
 
@@ -98,14 +101,39 @@ export async function inspectTripoGeneratedModel(params: {
     });
   }
 
+  if (parts.length === 0) {
+    return {
+      inspected: false,
+      visionVerified: false,
+      overallAssessment: "unverified",
+      summary: "Preview image payloads could not be parsed. Visual quality remains unverified.",
+      objectIdentity: "Unverified",
+      silhouetteCheck: "Unverified",
+      componentPresence: "Unverified",
+      proportionsCheck: "Unverified",
+      geometryQuality: "Unverified",
+      surfaceAndMaterials: "Unverified",
+      missingOrDisconnectedParts: [],
+      defects: [],
+      targetedImprovements: [],
+      viewsAnalyzed: [],
+      meshStats: params.meshStats,
+    };
+  }
+
   const expectedParts = params.blueprint
     ? `Main assembly: ${params.blueprint.mainAssembly.join(", ")}. Secondary: ${params.blueprint.secondaryComponents.join(", ")}. Materials: ${params.blueprint.surfaceMaterials.join(", ")}.`
     : "Use the prompt to verify expected major components and materials.";
+
+  const statsLine = params.meshStats
+    ? `Mesh stats: format=${params.meshStats.format || "unknown"}, meshes=${params.meshStats.meshCount ?? "unknown"}, vertices=${params.meshStats.vertexCount ?? "unknown"}, hasTextures=${params.meshStats.hasTextures ?? "unknown"}.`
+    : "";
 
   parts.push({
     text: `Inspect this generated 3D model against the user's request.
 User request: "${params.prompt}"
 ${expectedParts}
+${statsLine}
 
 Evaluate strictly and honestly:
 - Object identity
@@ -115,7 +143,7 @@ Evaluate strictly and honestly:
 - Geometry quality (no melted, warped, or hollow artifacts)
 - Surface & PBR material appearance
 - Missing or disconnected parts
-Do NOT invent numerical quality scores. Set overallAssessment to "pass" only if the model convincingly represents the requested object without serious defects; otherwise "needs_improvement". Any targeted improvement must include a plain reason and rough estimated additional Tripo credits.`,
+Do NOT invent numerical quality scores. Set overallAssessment to "pass" only if the model convincingly represents the requested object without serious defects; otherwise "needs_improvement". Any targeted improvement must include a plain reason and rough estimated additional Tripo credits (reference estimate only).`,
   });
 
   for (const model of VISION_MODELS) {
@@ -128,7 +156,9 @@ Do NOT invent numerical quality scores. Set overallAssessment to "pass" only if 
         config: {
           responseMimeType: "application/json",
           responseSchema: INSPECTION_SCHEMA,
-          temperature: 0.15,
+          ...(model.startsWith("gemini-4") || model === "gemini-helium"
+            ? {}
+            : { temperature: 0.15 }),
           maxOutputTokens: 1200,
         },
       });
@@ -161,6 +191,7 @@ Do NOT invent numerical quality scores. Set overallAssessment to "pass" only if 
         defects: Array.isArray(parsed.defects) ? parsed.defects.map(String) : [],
         targetedImprovements: improvements,
         viewsAnalyzed: validViews.map((v) => v.angle),
+        meshStats: params.meshStats,
       };
     } catch (err: any) {
       markModelCooldownFromError(model, err);
@@ -171,7 +202,8 @@ Do NOT invent numerical quality scores. Set overallAssessment to "pass" only if 
     inspected: false,
     visionVerified: false,
     overallAssessment: "unverified",
-    summary: "Gemini Vision inspection was temporarily unavailable. Model binary was downloaded and validated.",
+    summary:
+      "Gemini Vision inspection was unavailable. Model binary was downloaded and technically validated; visual quality remains unverified.",
     objectIdentity: "Unverified (Vision unavailable)",
     silhouetteCheck: "Unverified",
     componentPresence: "Unverified",
@@ -182,5 +214,6 @@ Do NOT invent numerical quality scores. Set overallAssessment to "pass" only if 
     defects: [],
     targetedImprovements: [],
     viewsAnalyzed: validViews.map((v) => v.angle),
+    meshStats: params.meshStats,
   };
 }
