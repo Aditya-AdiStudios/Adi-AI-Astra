@@ -22,11 +22,14 @@ import {
 import { resolveApiUrl } from "../config/api";
 import { normalizeMimeType } from "../shared/fileFormatRegistry";
 import {
+  bindUrlToOriginalBlob,
   chunkedUploadToVault,
+  computeBlobSha256Hex,
   convertImageBlobForAi,
   getOriginalBlob,
   isValidNonEmptyBase64,
   logAttachmentEvent,
+  registerOriginalBlob,
   resolveAccurateMime,
 } from "./attachmentPipeline";
 
@@ -261,23 +264,26 @@ export async function uploadMediaFile(
 
   // STRICT PRIVACY RULE: Never store user media/files on disk, IndexedDB, Supabase, or server when signed out.
   if (!isSignedIn || !uid) {
-    const ephemeralUrl = URL.createObjectURL(activeBlob);
+    const localId = options.attachmentId || `mem_${crypto.randomUUID()}`;
+    const localRef = `local-att:${localId}`;
+    registerOriginalBlob(localId, activeBlob, { fileName: options.fileName || `ephemeral.${ext}`, mimeType });
+    bindUrlToOriginalBlob(localId, localRef);
     if (options.onProgress) options.onProgress(100);
     return {
-      mediaId: `mem_${crypto.randomUUID()}`,
+      mediaId: localId,
       type,
       category: resolvedCategory,
       mimeType,
       storagePath: "memory-only",
-      downloadURL: ephemeralUrl,
+      downloadURL: localRef,
       thumbnailURL: options.thumbnailURL,
       fileName: options.fileName || `ephemeral.${ext}`,
       size: activeBlob.size,
       width: finalWidth,
       height: finalHeight,
       durationSeconds: options.durationSeconds,
-      uploadStatus: "ready",
-      processingStatus: "ready",
+      uploadStatus: "local_only",
+      processingStatus: "local_only",
       extractionStatus: options.extractionStatus,
       extractedPreview: options.extractedPreview,
       storageProvider: "memory",
@@ -335,14 +341,13 @@ export async function uploadMediaFile(
   let uploadedFileId: string | undefined;
 
   // 2. Upload to remote durable storage:
-  //    - Supabase Storage when configured and payload fits
-  //    - Chunked binary upload (/api/files/upload-stream) for large files / non-image docs / fallback
-  //      so Vercel serverless 4.5 MB request body limits never break uploads.
+  //    - Private Supabase Storage direct presigned binary upload (works beyond 4.5 MB on Vercel!)
+  //    - Chunked binary upload (/api/files/upload-stream) fallback
+  let remoteUploaded = false;
+  const contentHash = await computeBlobSha256Hex(activeBlob);
   try {
-    let remoteUploaded = false;
     const { isSupabaseConfigured, uploadMediaToSupabaseStorage } = await import("./supabase");
-    // Only send via JSON Supabase bridge when <= 2.5 MB; larger files use chunked binary upload
-    if (isSupabaseConfigured() && activeBlob.size <= 2.5 * 1024 * 1024) {
+    if (isSupabaseConfigured() && activeBlob.size <= 80 * 1024 * 1024) {
       const supaResult = await uploadMediaToSupabaseStorage(
         activeBlob,
         fileName,
@@ -350,6 +355,7 @@ export async function uploadMediaFile(
         uid,
         {
           mediaId,
+          contentHash,
           type,
           conversationId: options.conversationId,
           width: finalWidth,
@@ -465,12 +471,14 @@ export async function uploadMediaFile(
 
   if (options.onProgress) options.onProgress(100);
 
+  const finalUploadStatus: MediaMetadata["uploadStatus"] = remoteUploaded ? "ready" : "local_only";
+
   logAttachmentEvent({
     attachmentId: options.attachmentId || mediaId,
     fileName,
     mimeType,
     originalSize: activeBlob.size,
-    uploadStage: "complete",
+    uploadStage: remoteUploaded ? "complete" : "local_only",
     storageProvider,
   });
 
@@ -488,11 +496,12 @@ export async function uploadMediaFile(
     width: finalWidth,
     height: finalHeight,
     durationSeconds: options.durationSeconds,
-    uploadStatus: "ready",
-    processingStatus: "ready",
+    uploadStatus: finalUploadStatus,
+    processingStatus: remoteUploaded ? "ready" : "local_only",
     extractionStatus: options.extractionStatus,
     extractedPreview: options.extractedPreview,
     storageProvider,
+    contentHash,
     createdAt: Date.now(),
   };
 
@@ -605,7 +614,7 @@ export async function resolveMediaUrl(
  */
 export async function getMediaBase64ForGemini(
   urlOrMediaId: string,
-  hintMeta?: { fileName?: string; mimeType?: string; attachmentId?: string }
+  hintMeta?: { fileName?: string; mimeType?: string; attachmentId?: string; storagePath?: string }
 ): Promise<{ mimeType: string; data: string } | null> {
   if (!urlOrMediaId) return null;
 
@@ -784,6 +793,46 @@ export async function getMediaBase64ForGemini(
         "warn"
       );
       if (String(fetchErr?.message || "").includes("Blocked unsafe binary")) throw fetchErr;
+    }
+
+    // Auto-resign expired Supabase signed URLs using storagePath
+    if (
+      hintMeta?.storagePath &&
+      !hintMeta.storagePath.startsWith("users/") &&
+      !hintMeta.storagePath.startsWith("memory-only") &&
+      !hintMeta.storagePath.startsWith("inline-data") &&
+      isUserSignedInForStorage()
+    ) {
+      try {
+        const token = await getSignedInIdToken();
+        if (token) {
+          const signRes = await fetch(resolveApiUrl("/api/supabase/bridge/media/sign"), {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ storagePath: hintMeta.storagePath, expiresInSeconds: 3600 }),
+          });
+          if (signRes.ok) {
+            const signJson = await signRes.json();
+            if (signJson?.signedUrl) {
+              const resigned = await tryFetch(signJson.signedUrl);
+              if (resigned && resigned.data) return resigned;
+            }
+          }
+        }
+      } catch (signErr: any) {
+        logAttachmentEvent(
+          {
+            attachmentId: hintMeta?.attachmentId || "resign",
+            fileName: hintMeta?.fileName,
+            extractionStage: "supabase_resign",
+            failureReason: signErr?.message || String(signErr),
+          },
+          "warn"
+        );
+      }
     }
 
     if (isRemoteHttp && typeof window !== "undefined") {

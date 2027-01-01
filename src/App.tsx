@@ -2226,6 +2226,7 @@ export default function App() {
                   fileName,
                   mimeType,
                   attachmentId: matched?.fileId || matched?.mediaId,
+                  storagePath: matched?.storagePath,
                 });
                 if (!b64?.data) {
                   throw new Error(`Could not read attachment "${fileName}". Please re-attach and try again.`);
@@ -3108,21 +3109,30 @@ export default function App() {
         assistantMsg.amaiIdempotencyKey || `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
       try {
+        const { matchMediaMetadata: matchResumeMeta } = await import("./services/attachmentPipeline");
         const resolvedResumeAttachments = await Promise.all(
           (precedingUserMsg?.attachments || []).map(async (a, idx) => {
+            const matched = matchResumeMeta(a, precedingUserMsg?.mediaItems);
+            const fileName = matched?.fileName || `attachment-${idx + 1}`;
+            let mimeType = matched?.mimeType || "application/octet-stream";
             let resolvedDataUrl = a;
             if (a && !a.startsWith("data:") && !a.startsWith("http")) {
-              try {
-                const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
-                const b64 = await getMediaBase64ForGemini(a);
-                if (b64?.data) {
-                  resolvedDataUrl = `data:${b64.mimeType};base64,${b64.data}`;
-                }
-              } catch {}
+              const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
+              const b64 = await getMediaBase64ForGemini(a, {
+                fileName,
+                mimeType,
+                attachmentId: matched?.fileId || matched?.mediaId,
+                storagePath: matched?.storagePath,
+              });
+              if (!b64?.data) {
+                throw new Error(`Could not read attachment "${fileName}". Please re-attach and try again.`);
+              }
+              mimeType = b64.mimeType || mimeType;
+              resolvedDataUrl = `data:${mimeType};base64,${b64.data}`;
             }
             return {
-              name: precedingUserMsg?.mediaItems?.[idx]?.fileName || `attachment-${idx + 1}`,
-              type: precedingUserMsg?.mediaItems?.[idx]?.mimeType || "application/octet-stream",
+              name: fileName,
+              type: mimeType,
               dataUrl: resolvedDataUrl,
             };
           })

@@ -28,10 +28,14 @@ import {
   bindUrlToOriginalBlob,
   getOriginalBlob,
   releaseOriginalBlob,
+  computeBlobSha256Hex,
+  resolveAttachmentForAI,
 } from "../src/services/attachmentPipeline";
 import {
   validateUploadedFile,
   inspectZipSafety,
+  sanitizeSvgContent,
+  checkUploadRateLimit,
 } from "../src/server/files/fileSecurityService";
 import {
   appendUploadChunk,
@@ -290,6 +294,95 @@ async function main() {
     const pdfBytes = await pdfDoc.save();
     assert.equal(detectMimeBySignature(pdfBytes), "application/pdf");
     assert.ok(pdfBytes.length > 100);
+  });
+
+  await test("sanitizeSvgContent strips active scripts/handlers/foreignObject and keeps safe shapes", () => {
+    const dirty = `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><foreignObject><div>hi</div></foreignObject><circle cx="10" cy="10" r="5" onerror="evil()" onclick='bad()' /><a href="javascript:alert(2)">link</a></svg>`;
+    const clean = sanitizeSvgContent(dirty);
+    assert.ok(!/<script/i.test(clean), "script tag must be removed");
+    assert.ok(!/<foreignObject/i.test(clean), "foreignObject must be removed");
+    assert.ok(!/onerror\s*=/i.test(clean), "onerror handler must be removed");
+    assert.ok(!/onclick\s*=/i.test(clean), "onclick handler must be removed");
+    assert.ok(!/javascript:/i.test(clean), "javascript: URI must be neutralized");
+    assert.ok(clean.includes("<circle"), "safe SVG geometry must be preserved");
+  });
+
+  await test("checkUploadRateLimit allows requests within limit and blocks overflow", () => {
+    const uid = `rate_test_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    assert.equal(checkUploadRateLimit(uid, 3).allowed, true);
+    assert.equal(checkUploadRateLimit(uid, 3).allowed, true);
+    assert.equal(checkUploadRateLimit(uid, 3).allowed, true);
+    const blocked = checkUploadRateLimit(uid, 3);
+    assert.equal(blocked.allowed, false);
+    assert.ok((blocked.retryAfterSec ?? 0) > 0);
+  });
+
+  await test("computeBlobSha256Hex returns stable digest for identical bytes and differs on change", async () => {
+    const a1 = await computeBlobSha256Hex(new Blob(["adi-attachment-bytes"], { type: "text/plain" }));
+    const a2 = await computeBlobSha256Hex(new Blob(["adi-attachment-bytes"], { type: "text/plain" }));
+    const b1 = await computeBlobSha256Hex(new Blob(["different-bytes"], { type: "text/plain" }));
+    assert.ok(a1 && a1.length === 64);
+    assert.equal(a1, a2);
+    assert.notEqual(a1, b1);
+  });
+
+  await test("resolveAttachmentForAI handles Blob, data URL, local-att, empty, disguised PE, and remote callback", async () => {
+    // 1. Valid Blob
+    const validPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const blobRes = await resolveAttachmentForAI(new Blob([validPngBytes], { type: "image/png" }), { fileName: "pic.png" });
+    assert.equal(blobRes.ok, true);
+    if (blobRes.ok) {
+      assert.equal(blobRes.source, "blob");
+      assert.equal(blobRes.mimeType, "image/png");
+      assert.equal(isValidNonEmptyBase64(blobRes.data), true);
+    }
+
+    // 2. Empty Blob rejected
+    const emptyBlobRes = await resolveAttachmentForAI(new Blob([], { type: "text/plain" }), { fileName: "empty.txt" });
+    assert.equal(emptyBlobRes.ok, false);
+    if (!emptyBlobRes.ok) assert.equal(emptyBlobRes.code, "empty");
+
+    // 3. Valid data URL
+    const textB64 = Buffer.from("hello from data url").toString("base64");
+    const dataRes = await resolveAttachmentForAI(`data:text/plain;base64,${textB64}`, { fileName: "hi.txt" });
+    assert.equal(dataRes.ok, true);
+    if (dataRes.ok) assert.equal(dataRes.source, "data_url");
+
+    // 4. Empty data URL rejected
+    const emptyDataRes = await resolveAttachmentForAI("data:text/plain;base64,", { fileName: "empty.txt" });
+    assert.equal(emptyDataRes.ok, false);
+    if (!emptyDataRes.ok) assert.equal(emptyDataRes.code, "empty");
+
+    // 5. Disguised PE in data URL blocked
+    const peB64 = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]).toString("base64");
+    const peRes = await resolveAttachmentForAI(`data:image/png;base64,${peB64}`, { fileName: "fake.png" });
+    assert.equal(peRes.ok, false);
+    if (!peRes.ok) assert.equal(peRes.code, "blocked_signature");
+
+    // 6. Ephemeral local-att: reference resolved
+    const ephId = `res_eph_${Date.now()}`;
+    registerOriginalBlob(ephId, new Blob(["local-only-payload"], { type: "text/plain" }), { fileName: "local.txt", mimeType: "text/plain" });
+    bindUrlToOriginalBlob(ephId, `local-att:${ephId}`);
+    try {
+      const ephRes = await resolveAttachmentForAI(`local-att:${ephId}`, { fileName: "local.txt" });
+      assert.equal(ephRes.ok, true);
+      if (ephRes.ok) assert.equal(ephRes.source, "ephemeral");
+    } finally {
+      releaseOriginalBlob(ephId);
+    }
+
+    // 7. Remote callback success & empty failure
+    const remoteOk = await resolveAttachmentForAI("https://storage.example.com/signed.pdf", { fileName: "doc.pdf" }, {
+      fetchBase64: async () => ({ mimeType: "application/pdf", data: Buffer.from("%PDF-1.7 test").toString("base64") }),
+    });
+    assert.equal(remoteOk.ok, true);
+    if (remoteOk.ok) assert.equal(remoteOk.source, "remote");
+
+    const remoteEmpty = await resolveAttachmentForAI("https://storage.example.com/missing.pdf", { fileName: "doc.pdf" }, {
+      fetchBase64: async () => null,
+    });
+    assert.equal(remoteEmpty.ok, false);
+    if (!remoteEmpty.ok) assert.equal(remoteEmpty.code, "unavailable");
   });
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);

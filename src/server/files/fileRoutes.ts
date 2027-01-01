@@ -9,7 +9,14 @@ import {
   deleteUserFile, enqueueFileJob, extractFullDocumentText, generateDocumentFile, getFileJob, getUserFileRecord,
   getUserFileStream, listUserFiles, readFilePaginated, renameUserFile, saveUserFileBuffer, searchInsideDocument,
 } from './fileIntelligenceEngine.js';
-import { buildContentDisposition, mintSignedDownloadToken, validateUploadedFile, verifySignedDownloadToken } from './fileSecurityService.js';
+import {
+  buildContentDisposition,
+  checkUploadRateLimit,
+  mintSignedDownloadToken,
+  sanitizeSvgContent,
+  validateUploadedFile,
+  verifySignedDownloadToken,
+} from './fileSecurityService.js';
 import { cleanupExpiredTempFiles, listFileVersions, recordFileVersion } from './fileVersionService.js';
 
 export interface FileRoutesOptions { authAdmin?: any; }
@@ -36,14 +43,19 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
     if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
+    const rate = checkUploadRateLimit(`vault:${caller.userId}`, 60);
+    if (!rate.allowed) return res.status(429).json({ error: `Too many uploads. Retry in ${rate.retryAfterSec}s.` });
     try {
       const body = req.body || {};
       const filename = body.filename || body.fileName;
       if (!filename || typeof filename !== 'string') return res.status(400).json({ error: 'filename is required' });
-      const buffer = (body.contentBase64 || body.base64)
+      let buffer = (body.contentBase64 || body.base64)
         ? Buffer.from(String(body.contentBase64 || body.base64).replace(/^data:[^;]+;base64,/, ''), 'base64')
         : Buffer.from(String(body.content ?? ''), 'utf8');
       const validated = validateUploadedFile(filename, buffer.length, { buffer });
+      if (validated.mimeType === 'image/svg+xml' || validated.safeFilename.toLowerCase().endsWith('.svg')) {
+        buffer = Buffer.from(sanitizeSvgContent(buffer.toString('utf8')), 'utf8');
+      }
       if (body.uploadId) {
         const expectedSize = typeof body.expectedSize === 'number' && body.expectedSize > 0 ? body.expectedSize : undefined;
         const chunkRes = appendUploadChunk(caller.userId, String(body.uploadId), validated.safeFilename, buffer, body.isFinal !== false, body.mimeType || validated.mimeType, { expectedSize });
@@ -59,6 +71,8 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
     if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
+    const rate = checkUploadRateLimit(`stream:${caller.userId}`, 120);
+    if (!rate.allowed) return res.status(429).json({ error: `Too many upload chunks. Retry in ${rate.retryAfterSec}s.` });
     try {
       const uploadId = String(req.headers['x-upload-id'] || '');
       const rawFileName = String(req.headers['x-file-name'] || 'upload.bin');
@@ -66,7 +80,7 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
         const cancelled = cancelUploadChunk(caller.userId, uploadId, rawFileName);
         return res.json({ success: true, cancelled });
       }
-      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+      let buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
       const expectedSizeRaw = Number(req.headers['x-expected-size'] || 0);
       const expectedSize = Number.isFinite(expectedSizeRaw) && expectedSizeRaw > 0 ? expectedSizeRaw : undefined;
       const chunkIndexRaw = Number(req.headers['x-chunk-index'] || 0);
@@ -76,6 +90,11 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
       const mimeType = rawMimeHeader && rawMimeHeader !== 'application/octet-stream'
         ? rawMimeHeader
         : validated.mimeType;
+      const isSingleSvg = (!uploadId || (chunkIndex === 0 && req.headers['x-upload-final'] !== 'false')) &&
+        (mimeType === 'image/svg+xml' || validated.safeFilename.toLowerCase().endsWith('.svg'));
+      if (isSingleSvg) {
+        buf = Buffer.from(sanitizeSvgContent(buf.toString('utf8')), 'utf8');
+      }
       if (uploadId) {
         const isFinal = req.headers['x-upload-final'] !== 'false';
         const chunkRes = appendUploadChunk(caller.userId, uploadId, validated.safeFilename, buf, isFinal, mimeType, { expectedSize, chunkIndex });

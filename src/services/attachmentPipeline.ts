@@ -663,3 +663,222 @@ export function isPermanentAttachmentRef(ref?: string): boolean {
 export function describeAttachmentCapabilities(fileName?: string, mimeType?: string) {
   return getFormatCapabilities(fileName || "", mimeType || "");
 }
+
+/**
+ * Computes a lowercase hex SHA-256 hash of a Blob/File for content-hash deduplication.
+ */
+export async function computeBlobSha256Hex(blob: Blob): Promise<string | undefined> {
+  try {
+    if (!blob || blob.size <= 0) return undefined;
+    if (typeof crypto !== "undefined" && crypto.subtle?.digest) {
+      const buf = await blob.arrayBuffer();
+      const hashBuf = await crypto.subtle.digest("SHA-256", buf);
+      return Array.from(new Uint8Array(hashBuf))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+  } catch {}
+  return undefined;
+}
+
+export type ResolveAttachmentForAIResult =
+  | {
+      ok: true;
+      mimeType: string;
+      data: string;
+      approxBytes: number;
+      fileName?: string;
+      source: "blob" | "data_url" | "ephemeral" | "indexeddb" | "remote" | "vault";
+    }
+  | {
+      ok: false;
+      reason: string;
+      code: "empty" | "blocked_signature" | "size_limit" | "unavailable" | "invalid_input";
+      fileName?: string;
+    };
+
+/**
+ * Central validated attachment resolver for ALL AI providers (Gemini, Puter, AMAI).
+ * Supports File/Blob objects, data: URLs, local-att: refs, idb-media:/idb-img:,
+ * Supabase signed URLs (auto-resigning via resolver callback), and /api/files/ IDs.
+ * Never returns empty base64 payloads or silently drops attachments.
+ */
+export async function resolveAttachmentForAI(
+  input: string | File | Blob,
+  hintMeta?: {
+    fileName?: string;
+    mimeType?: string;
+    attachmentId?: string;
+    storagePath?: string;
+  },
+  options?: {
+    maxBytes?: number;
+    fetchBase64?: (
+      ref: string,
+      meta?: { fileName?: string; mimeType?: string; attachmentId?: string; storagePath?: string }
+    ) => Promise<{ mimeType: string; data: string } | null>;
+  }
+): Promise<ResolveAttachmentForAIResult> {
+  const maxBytes = options?.maxBytes ?? 80 * 1024 * 1024;
+  const fallbackName = hintMeta?.fileName || (input instanceof File ? input.name : undefined);
+
+  if (!input) {
+    return { ok: false, code: "invalid_input", reason: "Attachment reference is missing.", fileName: fallbackName };
+  }
+
+  // Direct File / Blob input
+  if (typeof input !== "string") {
+    if (input.size <= 0) {
+      return { ok: false, code: "empty", reason: "Attachment data is empty (0 bytes).", fileName: fallbackName };
+    }
+    if (input.size > maxBytes) {
+      return {
+        ok: false,
+        code: "size_limit",
+        reason: `Attachment exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.`,
+        fileName: fallbackName,
+      };
+    }
+    const { mimeType, dangerousSignature } = await resolveAccurateMime(input, fallbackName, hintMeta?.mimeType);
+    if (dangerousSignature) {
+      return {
+        ok: false,
+        code: "blocked_signature",
+        reason: `Blocked unsafe binary (${dangerousSignature}).`,
+        fileName: fallbackName,
+      };
+    }
+    let activeBlob: Blob = input;
+    let finalMime = normalizeMimeType(mimeType);
+    if (finalMime.startsWith("image/") && finalMime !== "image/svg+xml") {
+      try {
+        const conv = await convertImageBlobForAi(activeBlob, finalMime, fallbackName);
+        if (conv.converted && conv.blob.size > 0) {
+          activeBlob = conv.blob;
+          finalMime = normalizeMimeType(conv.mimeType);
+        }
+      } catch {}
+    }
+    const bytes = new Uint8Array(await activeBlob.arrayBuffer());
+    const data = bytesToBase64(bytes);
+    if (!isValidNonEmptyBase64(data)) {
+      return { ok: false, code: "empty", reason: "Attachment encoding produced empty data.", fileName: fallbackName };
+    }
+    return {
+      ok: true,
+      mimeType: finalMime,
+      data,
+      approxBytes: bytes.length,
+      fileName: fallbackName,
+      source: "blob",
+    };
+  }
+
+  // String reference (data:, local-att:, idb-*, http(s), /api/files/*)
+  const ref = input.trim();
+  if (!ref) {
+    return { ok: false, code: "invalid_input", reason: "Attachment reference is blank.", fileName: fallbackName };
+  }
+
+  if (ref.startsWith("data:")) {
+    const commaIdx = ref.indexOf(",");
+    if (commaIdx === -1) {
+      return { ok: false, code: "invalid_input", reason: "Malformed data URL attachment.", fileName: fallbackName };
+    }
+    const header = ref.slice(0, commaIdx);
+    const data = ref.slice(commaIdx + 1).trim();
+    if (!isValidNonEmptyBase64(data)) {
+      return { ok: false, code: "empty", reason: "Data URL attachment payload is empty.", fileName: fallbackName };
+    }
+    const rawMime = header.match(/data:([^;]+)/i)?.[1] || hintMeta?.mimeType || "application/octet-stream";
+    const mimeType = normalizeMimeType(rawMime);
+    const headBytes = decodeBase64ToBytes(data.slice(0, 64));
+    const danger = detectDangerousBinarySignature(headBytes);
+    if (danger) {
+      return {
+        ok: false,
+        code: "blocked_signature",
+        reason: `Blocked unsafe binary (${danger}).`,
+        fileName: fallbackName,
+      };
+    }
+    const approxBytes = Math.floor((data.length * 3) / 4);
+    if (approxBytes > maxBytes) {
+      return {
+        ok: false,
+        code: "size_limit",
+        reason: `Attachment exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.`,
+        fileName: fallbackName,
+      };
+    }
+    return { ok: true, mimeType, data, approxBytes, fileName: fallbackName, source: "data_url" };
+  }
+
+  // Ephemeral original-Blob registry check
+  const eph = getOriginalBlob(ref) || (hintMeta?.attachmentId ? getOriginalBlob(hintMeta.attachmentId) : null);
+  if (eph?.blob && eph.blob.size > 0) {
+    const resolvedBlob = await resolveAttachmentForAI(eph.blob, {
+      ...hintMeta,
+      fileName: hintMeta?.fileName || eph.fileName,
+      mimeType: hintMeta?.mimeType || eph.mimeType,
+    }, options);
+    if (resolvedBlob.ok) {
+      return { ...resolvedBlob, source: "ephemeral" };
+    }
+    return resolvedBlob;
+  }
+
+  // Delegate remote / IndexedDB / vault lookup to injected resolver (or mediaStorage)
+  try {
+    const fn = options?.fetchBase64;
+    if (fn) {
+      const res = await fn(ref, hintMeta);
+      if (!res || !isValidNonEmptyBase64(res.data)) {
+        return {
+          ok: false,
+          code: "unavailable",
+          reason: "Attachment data was empty or unavailable.",
+          fileName: fallbackName,
+        };
+      }
+      const approxBytes = Math.floor((res.data.length * 3) / 4);
+      if (approxBytes > maxBytes) {
+        return {
+          ok: false,
+          code: "size_limit",
+          reason: `Attachment exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit.`,
+          fileName: fallbackName,
+        };
+      }
+      const source = ref.startsWith("idb-")
+        ? "indexeddb"
+        : ref.startsWith("/api/files/") || ref.startsWith("/api/media/")
+        ? "vault"
+        : "remote";
+      return {
+        ok: true,
+        mimeType: normalizeMimeType(res.mimeType || hintMeta?.mimeType || "application/octet-stream"),
+        data: res.data,
+        approxBytes,
+        fileName: fallbackName,
+        source,
+      };
+    }
+  } catch (err: any) {
+    const msg = err?.message || "Failed to resolve attachment.";
+    return {
+      ok: false,
+      code: /blocked unsafe binary/i.test(msg) ? "blocked_signature" : "unavailable",
+      reason: msg,
+      fileName: fallbackName,
+    };
+  }
+
+  return {
+    ok: false,
+    code: "unavailable",
+    reason: "Attachment data was empty or unavailable.",
+    fileName: fallbackName,
+  };
+}
+

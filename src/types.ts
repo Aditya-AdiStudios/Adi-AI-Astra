@@ -132,10 +132,11 @@ export interface MediaMetadata {
   width?: number;
   height?: number;
   durationSeconds?: number;
-  uploadStatus?: "queued" | "preparing" | "processing" | "ready" | "failed" | "cancelled";
-  processingStatus?: "queued" | "preparing" | "processing" | "ready" | "failed" | "cancelled";
+  uploadStatus?: "queued" | "validating" | "preparing" | "processing" | "uploading" | "ready" | "local_only" | "failed" | "cancelled";
+  processingStatus?: "queued" | "validating" | "preparing" | "processing" | "uploading" | "ready" | "local_only" | "failed" | "cancelled";
   extractionStatus?: "not_applicable" | "pending" | "completed" | "partial" | "unsupported" | "failed";
   storageProvider?: "memory" | "indexeddb" | "supabase" | "server_vault" | "firebase";
+  contentHash?: string;
   extractedPreview?: string;
   createdAt: number;
 }

@@ -615,46 +615,116 @@ export async function uploadMediaToSupabaseStorage(
   if (!userId) return null;
 
   try {
-    let base64Data: string;
-
-    if (typeof payload === 'string') {
-      base64Data = payload;
-    } else {
-      // Convert Blob/File to base64
-      base64Data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result as string);
-        reader.onerror = reject;
-        reader.readAsDataURL(payload);
-      });
+    let blobPayload: Blob | null = null;
+    if (typeof payload !== 'string') {
+      blobPayload = payload;
+    } else if (payload.startsWith('data:')) {
+      const commaIdx = payload.indexOf(',');
+      if (commaIdx !== -1) {
+        const mimeMatch = payload.slice(0, commaIdx).match(/:(.*?);/);
+        const resolvedMime = mimeMatch ? mimeMatch[1] : mimeType;
+        const bstr = atob(payload.slice(commaIdx + 1));
+        const u8arr = new Uint8Array(bstr.length);
+        for (let i = 0; i < bstr.length; i++) u8arr[i] = bstr.charCodeAt(i);
+        blobPayload = new Blob([u8arr], { type: resolvedMime });
+      }
     }
 
-    // 1. Try secure server-side bridge (handles private bucket & generates secure signed URL)
-    try {
-      const headers = await getAuthHeaders(userId);
-      const res = await apiFetch('/api/supabase/bridge/media/upload', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          fileData: base64Data,
-          fileName,
-          mimeType,
-          sessionId: metadata?.conversationId || metadata?.sessionId,
-          metadata,
-        }),
-      });
+    const headers = await getAuthHeaders(userId);
 
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success && json.downloadURL) {
-          return {
-            publicUrl: json.downloadURL, // Authenticated signed URL
-            storagePath: json.storagePath,
-          };
+    // 1. Preferred: Direct authenticated presigned binary upload (bypasses Vercel 4.5 MB JSON limit!)
+    if (blobPayload && blobPayload.size > 0) {
+      try {
+        const urlRes = await apiFetch('/api/supabase/bridge/media/upload-url', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            fileName,
+            mimeType,
+            contentHash: metadata?.contentHash,
+          }),
+        });
+        if (urlRes.ok) {
+          const urlJson = await urlRes.json();
+          if (urlJson?.signedUrl && urlJson?.storagePath) {
+            const putRes = await fetch(urlJson.signedUrl, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': urlJson.mimeType || mimeType || 'application/octet-stream',
+                'x-upsert': 'true',
+              },
+              body: blobPayload,
+            });
+            if (putRes.ok) {
+              const confirmRes = await apiFetch('/api/supabase/bridge/media/confirm', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  storagePath: urlJson.storagePath,
+                  fileName,
+                  mimeType: urlJson.mimeType || mimeType,
+                  fileSize: blobPayload.size,
+                  sessionId: metadata?.conversationId || metadata?.sessionId,
+                  metadata,
+                }),
+              });
+              if (confirmRes.ok) {
+                const confirmJson = await confirmRes.json();
+                if (confirmJson?.success && confirmJson?.downloadURL) {
+                  return {
+                    publicUrl: confirmJson.downloadURL,
+                    storagePath: confirmJson.storagePath || urlJson.storagePath,
+                  };
+                }
+              }
+            }
+          }
         }
+      } catch (directErr) {
+        console.warn('[Supabase Media Direct Upload] Fallback notice:', directErr);
       }
-    } catch (bridgeErr) {
-      console.warn('[Supabase Media Bridge] Upload fallback notice:', bridgeErr);
+    }
+
+    // 2. Fallback: Server-side JSON bridge for small payloads (<= 2.5 MB)
+    const sizeBytes = blobPayload ? blobPayload.size : (typeof payload === 'string' ? Math.floor((payload.length * 3) / 4) : 0);
+    if (sizeBytes <= 2.5 * 1024 * 1024) {
+      let base64Data: string;
+      if (typeof payload === 'string') {
+        base64Data = payload;
+      } else {
+        base64Data = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onloadend = () => resolve(reader.result as string);
+          reader.onerror = reject;
+          reader.readAsDataURL(payload);
+        });
+      }
+
+      try {
+        const res = await apiFetch('/api/supabase/bridge/media/upload', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            fileData: base64Data,
+            fileName,
+            mimeType,
+            sessionId: metadata?.conversationId || metadata?.sessionId,
+            metadata,
+          }),
+        });
+
+        if (res.ok) {
+          const json = await res.json();
+          if (json.success && json.downloadURL) {
+            return {
+              publicUrl: json.downloadURL,
+              storagePath: json.storagePath,
+            };
+          }
+        }
+      } catch (bridgeErr) {
+        console.warn('[Supabase Media Bridge] Upload fallback notice:', bridgeErr);
+      }
     }
 
     // 2. Direct client fallback (when user is signed in to Supabase directly)

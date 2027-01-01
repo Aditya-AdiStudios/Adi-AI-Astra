@@ -1330,6 +1330,7 @@ ${formattedHistory}
                    fileName: meta?.fileName,
                    mimeType: meta?.mimeType,
                    attachmentId: meta?.fileId || meta?.mediaId,
+                   storagePath: meta?.storagePath,
                  });
                  const normMime = normalizeMimeType(res?.mimeType || "");
                  if (res && isValidNonEmptyBase64(res.data) && isTitleSafeInlineMime(normMime)) {
@@ -2756,6 +2757,7 @@ export async function chatWithAdi(
             fileName,
             mimeType: initialMime,
             attachmentId: mediaMeta?.fileId || mediaMeta?.mediaId,
+            storagePath: mediaMeta?.storagePath,
           });
           if (res && isValidNonEmptyBase64(res.data)) {
             const normalizedMime = inferMimeFromUrlOrMeta(att, res.mimeType, mediaMeta);

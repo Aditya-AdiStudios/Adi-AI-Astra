@@ -1,7 +1,18 @@
 import { Router } from "express";
 import fs from "fs/promises";
 import path from "path";
+import crypto from "crypto";
 import { authAdmin } from "../core/firebaseAdmin.js";
+import {
+  detectDangerousBinarySignature,
+  isBlockedUploadExtension,
+  normalizeMimeType,
+} from "../../shared/fileFormatRegistry.js";
+import {
+  checkUploadRateLimit,
+  sanitizeSafeFilename,
+  sanitizeSvgContent,
+} from "../files/fileSecurityService.js";
 
 export function createSupabaseRoutes(): Router {
   const router = Router();
@@ -288,6 +299,124 @@ export function createSupabaseRoutes(): Router {
     }
   });
 
+  const isSafeUserStoragePath = (storagePath: string, userId: string): boolean => {
+    if (!storagePath || typeof storagePath !== "string") return false;
+    const norm = storagePath.replace(/\\/g, "/");
+    if (norm.includes("..") || norm.startsWith("/") || norm.includes("\0")) return false;
+    return norm.startsWith(`${userId}/`);
+  };
+
+  // Presigned direct binary upload URL for private Supabase Storage (bypasses Vercel 4.5 MB JSON body limit)
+  router.post("/api/supabase/bridge/media/upload-url", verifyFirebaseUser, async (req: any, res: any) => {
+    try {
+      const admin = await getSupabaseAdmin();
+      if (!admin) {
+        return res.status(503).json({ error: "Supabase service role admin is not configured on server." });
+      }
+      const userId = req.verifiedUserId;
+      const rate = checkUploadRateLimit(`supa:${userId}`, 60);
+      if (!rate.allowed) {
+        return res.status(429).json({ error: `Too many uploads. Please wait ${rate.retryAfterSec}s and retry.` });
+      }
+
+      const { fileName, mimeType, contentHash } = req.body || {};
+      const safeFileName = sanitizeSafeFilename(String(fileName || "media.bin"), "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
+      if (isBlockedUploadExtension(safeFileName)) {
+        return res.status(400).json({ error: `File type for "${safeFileName}" is blocked for security reasons.` });
+      }
+
+      const safeHash = typeof contentHash === "string" && /^[a-f0-9]{16,64}$/i.test(contentHash.trim())
+        ? contentHash.trim().slice(0, 32).toLowerCase()
+        : "";
+      const storagePath = safeHash
+        ? `${userId}/sha256_${safeHash}_${safeFileName}`
+        : `${userId}/${Date.now()}_${crypto.randomBytes(4).toString("hex")}_${safeFileName}`;
+
+      // Ensure private bucket exists
+      let { data, error } = await admin.storage.from("adi-media").createSignedUploadUrl(storagePath, { upsert: true });
+      if (error && /bucket|not found/i.test(error.message || "")) {
+        try {
+          await admin.storage.createBucket("adi-media", { public: false });
+          const retry = await admin.storage.from("adi-media").createSignedUploadUrl(storagePath, { upsert: true });
+          data = retry.data;
+          error = retry.error;
+        } catch {}
+      }
+
+      if (error || !data?.signedUrl) {
+        return res.status(500).json({ error: error?.message || "Failed to create presigned upload URL." });
+      }
+
+      return res.json({
+        success: true,
+        storagePath,
+        signedUrl: data.signedUrl,
+        token: data.token,
+        mimeType: normalizeMimeType(mimeType || "application/octet-stream"),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || "Failed to prepare direct upload." });
+    }
+  });
+
+  // Finalizes a direct presigned binary upload: verifies ownership, records metadata, returns signed read URL
+  router.post("/api/supabase/bridge/media/confirm", verifyFirebaseUser, async (req: any, res: any) => {
+    try {
+      const admin = await getSupabaseAdmin();
+      if (!admin) {
+        return res.status(503).json({ error: "Supabase service role admin is not configured on server." });
+      }
+      const userId = req.verifiedUserId;
+      const { storagePath, fileName, mimeType, fileSize, sessionId, messageId, metadata } = req.body || {};
+
+      if (!isSafeUserStoragePath(String(storagePath || ""), userId)) {
+        return res.status(403).json({ error: "Forbidden: invalid or unauthorized storagePath." });
+      }
+
+      const safeFileName = sanitizeSafeFilename(String(fileName || "media.bin"), "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
+      const normMime = normalizeMimeType(mimeType || "application/octet-stream");
+      const { data: signData, error: signErr } = await admin.storage
+        .from("adi-media")
+        .createSignedUrl(storagePath, 7 * 24 * 60 * 60);
+
+      if (signErr || !signData?.signedUrl) {
+        return res.status(404).json({ error: signErr?.message || "Uploaded object not found or inaccessible." });
+      }
+
+      try {
+        await admin.from("media_assets").insert({
+          user_id: userId,
+          session_id: sessionId || null,
+          message_id: messageId || null,
+          storage_path: storagePath,
+          public_url: signData.signedUrl,
+          file_name: safeFileName,
+          mime_type: normMime,
+          file_size: Number(fileSize) || 0,
+          media_type: normMime.startsWith("image/")
+            ? "image"
+            : normMime.startsWith("video/")
+            ? "video"
+            : normMime.startsWith("audio/")
+            ? "audio"
+            : "file",
+          metadata: metadata || {},
+        });
+      } catch (mInsertErr) {
+        console.warn("[Media Bridge] Notice inserting media_assets record:", mInsertErr);
+      }
+
+      return res.json({
+        success: true,
+        storagePath,
+        downloadURL: signData.signedUrl,
+        size: Number(fileSize) || 0,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || "Failed to confirm direct upload." });
+    }
+  });
+
   router.post("/api/supabase/bridge/media/upload", verifyFirebaseUser, async (req: any, res: any) => {
     try {
       const admin = await getSupabaseAdmin();
@@ -297,6 +426,10 @@ export function createSupabaseRoutes(): Router {
 
       const { fileData, fileName, mimeType, sessionId, messageId, metadata } = req.body;
       const userId = req.verifiedUserId;
+      const rate = checkUploadRateLimit(`supa:${userId}`, 60);
+      if (!rate.allowed) {
+        return res.status(429).json({ error: `Too many uploads. Please wait ${rate.retryAfterSec}s and retry.` });
+      }
 
       if (!fileData) {
         return res.status(400).json({ error: "Missing fileData" });
@@ -304,7 +437,8 @@ export function createSupabaseRoutes(): Router {
 
       let buffer: Buffer | null;
       if (typeof fileData === "string" && fileData.startsWith("data:")) {
-        const base64 = fileData.split(",")[1];
+        const commaIdx = fileData.indexOf(",");
+        const base64 = commaIdx !== -1 ? fileData.slice(commaIdx + 1) : "";
         buffer = Buffer.from(base64, "base64");
       } else if (typeof fileData === "string") {
         buffer = Buffer.from(fileData, "base64");
@@ -312,20 +446,37 @@ export function createSupabaseRoutes(): Router {
         buffer = Buffer.from(fileData);
       }
 
-      const fileSizeBytes = buffer.length;
-      const safeFileName = (fileName || "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
-      const ext = safeFileName.includes(".") ? safeFileName.split(".").pop()?.toLowerCase() : "bin";
-      const blockedExtensions = ["exe", "dll", "bat", "cmd", "sh", "vbs", "msi", "scr", "jar"];
-      if (ext && blockedExtensions.includes(ext)) {
+      if (!buffer || buffer.length <= 0) {
         buffer = null;
-        return res.status(400).json({ error: `File type .${ext} is blocked for security reasons.` });
+        return res.status(400).json({ error: "Uploaded file data is empty (0 bytes)." });
       }
-      const storagePath = `${userId}/${Date.now()}_${safeFileName}`;
+
+      const safeFileName = sanitizeSafeFilename(fileName || "media.bin", "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
+      if (isBlockedUploadExtension(safeFileName)) {
+        buffer = null;
+        return res.status(400).json({ error: `File type for "${safeFileName}" is blocked for security reasons.` });
+      }
+
+      // Magic-byte anti-spoofing check (blocks disguised PE/ELF/Mach-O executables)
+      const dangerSig = detectDangerousBinarySignature(buffer);
+      if (dangerSig) {
+        buffer = null;
+        return res.status(400).json({ error: `Upload rejected for "${safeFileName}": detected disguised ${dangerSig}.` });
+      }
+
+      const normMime = normalizeMimeType(mimeType || "application/octet-stream");
+      if (normMime === "image/svg+xml" || safeFileName.toLowerCase().endsWith(".svg")) {
+        buffer = Buffer.from(sanitizeSvgContent(buffer.toString("utf8")), "utf8");
+      }
+
+      const fileSizeBytes = buffer.length;
+      const contentHash = crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 24);
+      const storagePath = `${userId}/sha256_${contentHash}_${safeFileName}`;
 
       let upErr: any;
       try {
         const firstUpload = await admin.storage.from("adi-media").upload(storagePath, buffer, {
-          contentType: mimeType || "application/octet-stream",
+          contentType: normMime,
           upsert: true,
         });
         upErr = firstUpload.error;
@@ -337,7 +488,7 @@ export function createSupabaseRoutes(): Router {
           try {
             await admin.storage.createBucket("adi-media", { public: false });
             const retry = await admin.storage.from("adi-media").upload(storagePath, buffer, {
-              contentType: mimeType || "application/octet-stream",
+              contentType: normMime,
               upsert: true,
             });
             upErr = retry.error;
@@ -364,16 +515,16 @@ export function createSupabaseRoutes(): Router {
           storage_path: storagePath,
           public_url: downloadURL,
           file_name: safeFileName,
-          mime_type: mimeType || "application/octet-stream",
+          mime_type: normMime,
           file_size: fileSizeBytes,
-          media_type: (mimeType || "").startsWith("image/")
+          media_type: normMime.startsWith("image/")
             ? "image"
-            : (mimeType || "").startsWith("video/")
+            : normMime.startsWith("video/")
             ? "video"
-            : (mimeType || "").startsWith("audio/")
+            : normMime.startsWith("audio/")
             ? "audio"
             : "file",
-          metadata: metadata || {},
+          metadata: { ...(metadata || {}), contentHash },
         });
       } catch (mInsertErr) {
         console.warn("[Media Bridge] Notice inserting media_assets record:", mInsertErr);
@@ -383,7 +534,8 @@ export function createSupabaseRoutes(): Router {
         success: true,
         storagePath,
         downloadURL,
-        size: buffer.length,
+        contentHash,
+        size: fileSizeBytes,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || "Media upload bridge error" });
@@ -404,11 +556,11 @@ export function createSupabaseRoutes(): Router {
         return res.status(400).json({ error: "storagePath is required" });
       }
 
-      if (!storagePath.startsWith(`${userId}/`)) {
+      if (!isSafeUserStoragePath(String(storagePath), userId)) {
         return res.status(403).json({ error: "Forbidden: You can only access media in your own storage folder." });
       }
 
-      const duration = Number(expiresInSeconds) || 3600;
+      const duration = Math.max(60, Math.min(7 * 24 * 60 * 60, Number(expiresInSeconds) || 3600));
       const { data, error } = await admin.storage.from("adi-media").createSignedUrl(storagePath, duration);
 
       if (error) {
@@ -435,7 +587,7 @@ export function createSupabaseRoutes(): Router {
         return res.status(400).json({ error: "storagePath is required." });
       }
 
-      if (!storagePath.startsWith(`${userId}/`)) {
+      if (!isSafeUserStoragePath(String(storagePath), userId)) {
         return res.status(403).json({ error: "Forbidden: You can only delete media in your own storage folder." });
       }
 

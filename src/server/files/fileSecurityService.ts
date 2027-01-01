@@ -197,3 +197,48 @@ export function verifySignedDownloadToken(token: string, expectedFileId: string)
 export function wrapUntrustedDocumentText(filename: string, text: string): string {
   return `<untrusted_file name="${sanitizeSafeFilename(filename)}">\n${text}\n</untrusted_file>`;
 }
+
+/**
+ * Strips active/scriptable elements and attributes from SVG markup
+ * while preserving safe vector geometry, styles, and layout.
+ */
+export function sanitizeSvgContent(rawSvg: string): string {
+  if (!rawSvg || typeof rawSvg !== 'string') return '';
+  return rawSvg
+    .replace(/<(script|foreignObject|iframe|object|embed|applet)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<(script|foreignObject|iframe|object|embed|applet)\b[^>]*\/?>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/(\s+(?:xlink:)?(?:href|src|action)\s*=\s*)(["'])\s*(?:javascript:|vbscript:|data:\s*text\/html)[^"']*\2/gi, '$1$2#$2')
+    .replace(/(\s+(?:xlink:)?(?:href|src|action)\s*=\s*)(?:javascript:|vbscript:|data:\s*text\/html)[^\s>]+/gi, '$1"#"')
+    .replace(/expression\s*\([^)]*\)/gi, '')
+    .replace(/url\s*\(\s*["']?\s*(?:javascript:|vbscript:)[^)]*\)/gi, 'none');
+}
+
+const uploadRateBuckets = new Map<string, number[]>();
+
+/**
+ * Lightweight per-user sliding-window upload rate limiter.
+ */
+export function checkUploadRateLimit(userId: string, maxPerMinute = 40): { allowed: boolean; retryAfterSec?: number } {
+  const key = String(userId || 'anon').slice(0, 128);
+  const now = Date.now();
+  const windowMs = 60_000;
+  const recent = (uploadRateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxPerMinute) {
+    const oldest = recent[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    uploadRateBuckets.set(key, recent);
+    return { allowed: false, retryAfterSec };
+  }
+  recent.push(now);
+  uploadRateBuckets.set(key, recent);
+  if (uploadRateBuckets.size > 2000) {
+    for (const [k, list] of uploadRateBuckets.entries()) {
+      const alive = list.filter((ts) => now - ts < windowMs);
+      if (alive.length === 0) uploadRateBuckets.delete(k);
+      else uploadRateBuckets.set(k, alive);
+    }
+  }
+  return { allowed: true };
+}
+

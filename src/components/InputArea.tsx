@@ -78,7 +78,16 @@ function resolveFileCategory(fileName: string, mimeType?: string): NonNullable<M
   return "unknown";
 }
 
-export type AttachmentStatus = 'queued' | 'preparing' | 'processing' | 'ready' | 'failed' | 'cancelled';
+export type AttachmentStatus =
+  | 'queued'
+  | 'validating'
+  | 'preparing'
+  | 'processing'
+  | 'uploading'
+  | 'ready'
+  | 'local_only'
+  | 'failed'
+  | 'cancelled';
 
 export interface PendingAttachment {
   id: string;
@@ -599,7 +608,12 @@ function InputAreaComponent({
   const handleSubmit = useCallback((e?: React.FormEvent) => {
     e?.preventDefault();
     const hasInFlight = pendingAttachments.some(
-      (a) => a.status === 'queued' || a.status === 'preparing' || a.status === 'processing'
+      (a) =>
+        a.status === 'queued' ||
+        a.status === 'validating' ||
+        a.status === 'preparing' ||
+        a.status === 'processing' ||
+        a.status === 'uploading'
     );
     if (hasInFlight || isLoading) {
       if (hasInFlight) {
@@ -608,7 +622,7 @@ function InputAreaComponent({
       return;
     }
 
-    const readyAttachments = pendingAttachments.filter((a) => a.status === 'ready');
+    const readyAttachments = pendingAttachments.filter((a) => a.status === 'ready' || a.status === 'local_only');
     const failedAttachments = pendingAttachments.filter((a) => a.status === 'failed');
 
     if (failedAttachments.length > 0 && readyAttachments.length === 0 && !input.trim()) {
@@ -638,7 +652,7 @@ function InputAreaComponent({
           : `local-att:${a.id}`;
         const deliveryRef = preferredUrl && !preferredUrl.startsWith("blob:")
           ? preferredUrl
-          : (preferredUrl || fallbackLocalRef);
+          : fallbackLocalRef;
 
         if (deliveryRef) {
           bindUrlToOriginalBlob(a.id, deliveryRef);
@@ -654,7 +668,7 @@ function InputAreaComponent({
             : normMime.startsWith("audio/")
             ? "audio"
             : "file";
-        const isBlobOnly = !preferredUrl || preferredUrl.startsWith("blob:");
+        const isLocalOnly = a.status === 'local_only' || a.mediaMetadata?.uploadStatus === 'local_only' || !preferredUrl || preferredUrl.startsWith("blob:");
 
         if (a.mediaMetadata) {
           mediaItems.push({
@@ -666,10 +680,11 @@ function InputAreaComponent({
             category: a.mediaMetadata.category || a.category || resolveFileCategory(a.name, normMime),
             thumbnailURL: a.mediaMetadata.thumbnailURL || a.thumbnailDataUrl,
             durationSeconds: a.mediaMetadata.durationSeconds ?? a.durationSeconds,
-            uploadStatus: a.mediaMetadata.uploadStatus || "ready",
-            processingStatus: "ready",
+            uploadStatus: a.mediaMetadata.uploadStatus || (isLocalOnly ? "local_only" : "ready"),
+            processingStatus: a.mediaMetadata.processingStatus || (isLocalOnly ? "local_only" : "ready"),
             extractionStatus: a.extractionStatus || a.mediaMetadata.extractionStatus || "not_applicable",
-            storageProvider: a.mediaMetadata.storageProvider || (isBlobOnly ? "memory" : "server_vault"),
+            storageProvider: a.mediaMetadata.storageProvider || (isLocalOnly ? "memory" : "server_vault"),
+            contentHash: a.mediaMetadata.contentHash,
           });
         } else {
           mediaItems.push({
@@ -677,7 +692,7 @@ function InputAreaComponent({
             fileId: `local_${a.id}`,
             type: fallbackType,
             mimeType: normMime,
-            storagePath: isBlobOnly ? "memory-only" : "inline-data",
+            storagePath: isLocalOnly ? "memory-only" : "inline-data",
             downloadURL: deliveryRef,
             fileName: a.name,
             size: a.size,
@@ -686,10 +701,10 @@ function InputAreaComponent({
             category: a.category || resolveFileCategory(a.name, normMime),
             thumbnailURL: a.thumbnailDataUrl,
             durationSeconds: a.durationSeconds,
-            uploadStatus: "ready",
-            processingStatus: "ready",
+            uploadStatus: isLocalOnly ? "local_only" : "ready",
+            processingStatus: isLocalOnly ? "local_only" : "ready",
             extractionStatus: a.extractionStatus || "not_applicable",
-            storageProvider: isBlobOnly ? "memory" : "indexeddb",
+            storageProvider: isLocalOnly ? "memory" : "indexeddb",
             createdAt: Date.now(),
           });
         }
@@ -836,7 +851,7 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
     const isAborted = () => signal.aborted || !mountedRef.current;
 
     updateAttachment(id, {
-      status: 'preparing',
+      status: 'validating',
       statusLabel: 'Validating...',
       progress: 8,
       name: safeName,
@@ -849,7 +864,7 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
       fileName: safeName,
       mimeType: normalizeMimeType(file.type || "application/octet-stream"),
       originalSize: file.size,
-      uploadStage: "preparing",
+      uploadStage: "validating",
     });
 
     // 1. Strict MIME, extension, security, and size validation
@@ -1055,8 +1070,9 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         currentUser = auth?.currentUser;
       } catch {}
 
-      if (currentUser && !currentUser.isAnonymous) {
-        updateAttachment(id, { statusLabel: 'Uploading...', progress: 40 });
+      const isSignedInAccount = Boolean(currentUser && !currentUser.isAnonymous);
+      if (isSignedInAccount) {
+        updateAttachment(id, { status: 'uploading', statusLabel: 'Uploading...', progress: 40 });
         uploadedMeta = await uploadMediaFile(activeFileOrBlob, {
           attachmentId: id,
           fileName: safeName,
@@ -1070,6 +1086,7 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
           onProgress: (pct) => {
             if (!isAborted()) {
               updateAttachment(id, {
+                status: 'uploading',
                 statusLabel: pct >= 99 ? 'Finalizing...' : `Uploading ${Math.round(pct)}%`,
                 progress: Math.max(40, Math.min(98, Math.round(pct))),
               });
@@ -1082,7 +1099,7 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         }
         bindUrlToOriginalBlob(id, uploadedMeta.downloadURL);
       } else if (!localRefUrl) {
-        // Guest session: large file stays reliably in the ephemeral in-memory blob registry
+        // Guest session: keep file bytes reliably in the ephemeral in-memory blob registry
         localRefUrl = `local-att:${id}`;
         bindUrlToOriginalBlob(id, localRefUrl);
       } else {
@@ -1094,10 +1111,18 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         throw new Error(`Could not prepare "${safeName}" for delivery.`);
       }
 
+      const isLocalOnlyOutcome =
+        !isSignedInAccount ||
+        uploadedMeta?.uploadStatus === "local_only" ||
+        finalDownloadUrl.startsWith("local-att:") ||
+        finalDownloadUrl.startsWith("blob:");
+      const finalStatus: AttachmentStatus = isLocalOnlyOutcome ? 'local_only' : 'ready';
+      const finalStatusLabel = isLocalOnlyOutcome ? 'Local only' : 'Ready';
+
       abortControllersRef.current.delete(id);
       updateAttachment(id, {
-        status: 'ready',
-        statusLabel: 'Ready',
+        status: finalStatus,
+        statusLabel: finalStatusLabel,
         progress: 100,
         type: uploadedMeta?.mimeType || effectiveMime,
         category,
@@ -1117,8 +1142,8 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         fileName: safeName,
         mimeType: uploadedMeta?.mimeType || effectiveMime,
         originalSize: file.size,
-        uploadStage: "ready",
-        storageProvider: uploadedMeta?.storageProvider || (currentUser && !currentUser.isAnonymous ? "unknown" : "memory"),
+        uploadStage: finalStatus,
+        storageProvider: uploadedMeta?.storageProvider || (isSignedInAccount ? "unknown" : "memory"),
       });
     } catch (err: any) {
       abortControllersRef.current.delete(id);
@@ -1508,16 +1533,30 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
         {/* 1. Compact ChatGPT-Inspired Attachment Strip */}
         {pendingAttachments.length > 0 && (() => {
           const inFlightCount = pendingAttachments.filter(
-            (a) => a.status === 'queued' || a.status === 'preparing' || a.status === 'processing'
+            (a) =>
+              a.status === 'queued' ||
+              a.status === 'validating' ||
+              a.status === 'preparing' ||
+              a.status === 'processing' ||
+              a.status === 'uploading'
           ).length;
+          const uploadingCount = pendingAttachments.filter((a) => a.status === 'uploading').length;
           const failedCount = pendingAttachments.filter((a) => a.status === 'failed').length;
-          const readyCount = pendingAttachments.filter((a) => a.status === 'ready').length;
+          const localOnlyCount = pendingAttachments.filter((a) => a.status === 'local_only').length;
+          const readyCount = pendingAttachments.filter(
+            (a) => a.status === 'ready' || a.status === 'local_only'
+          ).length;
           const totalCount = pendingAttachments.length;
+          const allLocalOnly = readyCount > 0 && localOnlyCount === readyCount && failedCount === 0 && inFlightCount === 0;
 
           const statusPillText = failedCount > 0 && inFlightCount === 0
             ? `${failedCount} failed`
             : inFlightCount > 0
-            ? `Preparing ${readyCount}/${totalCount}`
+            ? `${uploadingCount > 0 ? 'Uploading' : 'Preparing'} ${readyCount}/${totalCount}`
+            : allLocalOnly
+            ? 'Local only'
+            : localOnlyCount > 0
+            ? `Ready (${localOnlyCount} local)`
             : 'Ready';
 
           const statusPillClasses = failedCount > 0 && inFlightCount === 0
@@ -1528,6 +1567,10 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
             ? isDarkMode
               ? 'bg-amber-500/20 text-amber-300'
               : 'bg-amber-50 text-amber-700'
+            : allLocalOnly
+            ? isDarkMode
+              ? 'bg-sky-500/20 text-sky-300'
+              : 'bg-sky-50 text-sky-700'
             : isDarkMode
             ? 'bg-emerald-500/20 text-emerald-300'
             : 'bg-emerald-50 text-emerald-700';
@@ -1535,7 +1578,10 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
           return (
             <div className={`px-4 pt-3 pb-2.5 border-b ${isDarkMode ? 'border-gray-800/80' : 'border-gray-100'}`}>
               <div className="flex items-center justify-between mb-2.5">
-                <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${statusPillClasses}`}>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${statusPillClasses}`}
+                  title={allLocalOnly ? 'Kept locally in this session (not saved to cloud storage).' : undefined}
+                >
                   {inFlightCount > 0 && <Loader2 className="w-3 h-3 animate-spin" />}
                   {statusPillText}
                 </span>
@@ -1552,6 +1598,8 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
                   const isProcessing =
                     attachment.status === 'preparing' ||
                     attachment.status === 'processing' ||
+                    attachment.status === 'validating' ||
+                    attachment.status === 'uploading' ||
                     attachment.status === 'queued';
                   const isFailed = attachment.status === 'failed';
                   const visual = getAttachmentTileVisual(attachment.name, attachment.type);
@@ -1976,7 +2024,12 @@ Ensure high technical accuracy, natural readability, and clear formatting.`;
                 </button>
               ) : (input.trim().length > 0 || pendingAttachments.length > 0) ? (() => {
                 const isAttBusy = pendingAttachments.some(
-                  (a) => a.status === 'queued' || a.status === 'preparing' || a.status === 'processing'
+                  (a) =>
+                    a.status === 'queued' ||
+                    a.status === 'validating' ||
+                    a.status === 'preparing' ||
+                    a.status === 'processing' ||
+                    a.status === 'uploading'
                 );
                 return (
                   <button
