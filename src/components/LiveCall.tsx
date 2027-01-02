@@ -1765,8 +1765,23 @@ function LiveCallComponent({
     if (wasEverConnectedRef.current) {
       playCallEndSound();
     }
+    // Detach media & close socket immediately, while briefly deferring AudioContext teardown
+    // so mobile/Safari audio-session switching does not delay the pre-buffered end chime by 2-3s.
+    const inCtx = inputAudioCtxRef.current;
+    const outCtx = outputAudioCtxRef.current;
+    inputAudioCtxRef.current = null;
+    outputAudioCtxRef.current = null;
+    if (outCtx) {
+      try { outCtx.onstatechange = null; } catch {}
+    }
     stopAll();
     onClose();
+    if (inCtx || outCtx) {
+      window.setTimeout(() => {
+        try { inCtx?.close(); } catch {}
+        try { outCtx?.close(); } catch {}
+      }, 150);
+    }
   };
 
   const getStatusText = () => {

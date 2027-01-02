@@ -286,3 +286,236 @@ export function sanitizeLimitsConfig(
     },
   };
 }
+
+// ============================================================================
+// CLOUD BUCKET RECONCILIATION (Pure helpers shared by server & unit tests)
+// ============================================================================
+
+export interface BucketObjectEntry {
+  path: string;
+  size: number;
+  updatedAt?: string | null;
+}
+
+export interface MediaAssetMetadataEntry {
+  storage_path?: string | null;
+  file_size?: number | null;
+  media_type?: string | null;
+  metadata?: Record<string, any> | null;
+}
+
+export interface BucketReconciliationResult {
+  actualBucketBytes: number;
+  actualBucketObjectCount: number;
+  metadataBytes: number;
+  metadataCount: number;
+  duplicateRowsSkipped: number;
+  missingMetadataCount: number;
+  missingMetadataPaths: string[];
+  orphanedObjectCount: number;
+  orphanedObjectPaths: string[];
+  deletedObjectCount: number;
+  deletedObjectPaths: string[];
+  sizeMismatchCount: number;
+  sizeDeltaBytes: number;
+}
+
+const MAX_REPORTED_RECON_PATHS = 25;
+
+/**
+ * Reconciles physical Supabase Storage objects against `media_assets` metadata rows.
+ * Detects:
+ *  - `missingMetadata`: physical object exists in bucket but has no `media_assets` row (also reported as orphaned objects)
+ *  - `deletedObjects`: `media_assets` row exists but physical object is absent from bucket
+ *  - `sizeMismatch`: both exist but recorded size differs from physical size
+ */
+export function reconcileBucketWithMetadata(
+  bucketObjects: BucketObjectEntry[],
+  metadataRows: MediaAssetMetadataEntry[]
+): BucketReconciliationResult {
+  const bucketMap = new Map<string, number>();
+  let actualBucketBytes = 0;
+  for (const obj of bucketObjects) {
+    const p = typeof obj?.path === "string" ? obj.path.trim() : "";
+    if (!p || bucketMap.has(p)) continue;
+    const size = Math.max(0, Number(obj.size) || 0);
+    bucketMap.set(p, size);
+    actualBucketBytes += size;
+  }
+
+  const metaMap = new Map<string, number>();
+  let metadataBytes = 0;
+  let duplicateRowsSkipped = 0;
+  let metadataCount = 0;
+  for (const row of metadataRows) {
+    const p = typeof row?.storage_path === "string" ? row.storage_path.trim() : "";
+    const size = Math.max(0, Number(row?.file_size) || 0);
+    if (p) {
+      if (metaMap.has(p)) {
+        duplicateRowsSkipped++;
+        continue;
+      }
+      metaMap.set(p, size);
+    }
+    metadataCount++;
+    metadataBytes += size;
+  }
+
+  const missingMetadataPaths: string[] = [];
+  let missingMetadataCount = 0;
+  let sizeMismatchCount = 0;
+
+  for (const [p, actualSize] of bucketMap.entries()) {
+    if (!metaMap.has(p)) {
+      missingMetadataCount++;
+      if (missingMetadataPaths.length < MAX_REPORTED_RECON_PATHS) {
+        missingMetadataPaths.push(p);
+      }
+    } else {
+      const metaSize = metaMap.get(p) || 0;
+      if (actualSize !== metaSize) {
+        sizeMismatchCount++;
+      }
+    }
+  }
+
+  const deletedObjectPaths: string[] = [];
+  let deletedObjectCount = 0;
+  for (const p of metaMap.keys()) {
+    if (!bucketMap.has(p)) {
+      deletedObjectCount++;
+      if (deletedObjectPaths.length < MAX_REPORTED_RECON_PATHS) {
+        deletedObjectPaths.push(p);
+      }
+    }
+  }
+
+  return {
+    actualBucketBytes,
+    actualBucketObjectCount: bucketMap.size,
+    metadataBytes,
+    metadataCount,
+    duplicateRowsSkipped,
+    missingMetadataCount,
+    missingMetadataPaths,
+    orphanedObjectCount: missingMetadataCount,
+    orphanedObjectPaths: missingMetadataPaths,
+    deletedObjectCount,
+    deletedObjectPaths,
+    sizeMismatchCount,
+    sizeDeltaBytes: actualBucketBytes - metadataBytes,
+  };
+}
+
+// ============================================================================
+// SESSION SYNC STATE & DEDUPLICATION HELPERS
+// ============================================================================
+
+export type SessionSyncStatus = "pending" | "synced" | "failed";
+export type SessionSyncBackend = "supabase" | "firestore" | "local";
+
+export interface SessionSyncRecord {
+  status: SessionSyncStatus;
+  backend: SessionSyncBackend;
+  updatedAt: number;
+  lastSyncedAt?: number;
+  lastError?: string;
+  attempts: number;
+}
+
+export interface LightweightSessionIndexEntry {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  isPinned?: boolean;
+  isArchived?: boolean;
+  syncStatus?: SessionSyncStatus;
+}
+
+export interface MergeableMessage {
+  id: string;
+  timestamp?: Date | string | number;
+  [key: string]: any;
+}
+
+export interface MergeableSession {
+  id: string;
+  title: string;
+  messages: MergeableMessage[];
+  createdAt?: Date | string | number;
+  updatedAt?: Date | string | number;
+  isPinned?: boolean;
+  isArchived?: boolean;
+  [key: string]: any;
+}
+
+function toEpochMs(v: unknown): number {
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string") {
+    const parsed = Date.parse(v);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+/**
+ * Merges two versions of the same chat session using stable message IDs.
+ * Never duplicates messages, keeps the newest updated timestamp, and preserves unsynced local messages.
+ */
+export function mergeSessionPair<T extends MergeableSession>(primary: T, secondary: T): T {
+  const primaryUpdated = toEpochMs(primary.updatedAt || primary.createdAt);
+  const secondaryUpdated = toEpochMs(secondary.updatedAt || secondary.createdAt);
+  const newer = secondaryUpdated > primaryUpdated ? secondary : primary;
+  const older = newer === primary ? secondary : primary;
+
+  const msgMap = new Map<string, MergeableMessage>();
+  const order: string[] = [];
+
+  for (const m of older.messages || []) {
+    if (!m?.id) continue;
+    if (!msgMap.has(m.id)) order.push(m.id);
+    msgMap.set(m.id, m);
+  }
+  for (const m of newer.messages || []) {
+    if (!m?.id) continue;
+    const prev = msgMap.get(m.id);
+    if (!prev) {
+      order.push(m.id);
+      msgMap.set(m.id, m);
+    } else {
+      // Preserve non-empty media arrays from either copy so refs aren't wiped by a thinner snapshot
+      const pickArr = (key: string) => {
+        const a = Array.isArray(m[key]) ? m[key] : [];
+        const b = Array.isArray(prev[key]) ? prev[key] : [];
+        return a.length >= b.length ? (a.length > 0 ? a : undefined) : b;
+      };
+      msgMap.set(m.id, {
+        ...prev,
+        ...m,
+        generatedImages: pickArr("generatedImages"),
+        generatedVideos: pickArr("generatedVideos"),
+        generatedAudios: pickArr("generatedAudios"),
+        attachments: pickArr("attachments"),
+        mediaItems: pickArr("mediaItems"),
+        originalImageForEdit: m.originalImageForEdit || prev.originalImageForEdit,
+      });
+    }
+  }
+
+  const mergedMessages = order
+    .map((id) => msgMap.get(id)!)
+    .sort((a, b) => toEpochMs(a.timestamp) - toEpochMs(b.timestamp));
+
+  const maxUpdated = Math.max(primaryUpdated, secondaryUpdated);
+  return {
+    ...older,
+    ...newer,
+    id: primary.id,
+    messages: mergedMessages,
+    updatedAt: maxUpdated > 0 ? new Date(maxUpdated) : newer.updatedAt,
+  };
+}
+

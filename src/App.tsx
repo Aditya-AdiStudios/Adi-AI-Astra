@@ -54,7 +54,8 @@ import { runGalleryDedupMigrationOnce } from "./services/galleryDedupMigration";
 import { Message, ChatSession, SavedAnswer, MediaMetadata, PendingToolConfirmation, AgentEvent } from "./types";
 import { chatWithAdi } from "./services/gemini";
 import { isSessionStarted } from "./services/indexedDBCache";
-import { auth, db, signInWithGoogle, logout, loadSessionsFromFirebase, saveSessionToFirebase, deleteSessionFromFirebase, loadUserSettingsFromFirebase, saveUserSettingsToFirebase, UserSettings, getLocalUser, loadSessionsLocally, saveSessionsLocally } from "./services/firebase";
+import { auth, db, signInWithGoogle, logout, loadSessionsFromFirebase, loadUserSettingsFromFirebase, saveUserSettingsToFirebase, UserSettings, getLocalUser, loadSessionsLocally, saveSessionsLocally, pruneRedundantLocalSnapshots } from "./services/firebase";
+import { syncSessionToCloud, deleteSessionFromCloud, flushPendingSessionSyncs } from "./services/chatSync";
 import { onAuthStateChanged, User } from "firebase/auth";
 import { onSnapshot, doc, updateDoc } from "firebase/firestore";
 import { motion, AnimatePresence } from "motion/react";
@@ -1245,10 +1246,6 @@ export default function App() {
       if (currentUser) {
         try {
           localStorage.setItem('adi_current_user_uid', currentUser.uid);
-          currentUser.getIdToken().then((t) => {
-            localStorage.setItem('firebaseToken', t);
-            localStorage.setItem('firebase_token', t);
-          }).catch(() => {});
           const [{ loadUserSettingsFromSupabase }, fbSettingsRes] = await Promise.all([
             import('./services/supabase'),
             loadUserSettingsFromFirebase(currentUser.uid).catch(() => null),
@@ -1361,6 +1358,10 @@ export default function App() {
           });
           const targetId = activeSessionIdRef.current || activeSessionId || initialFreshSessionId.current;
           setActiveSessionId(targetId);
+          // Safely remove redundant legacy full-conversation localStorage snapshots once verified in IndexedDB
+          void pruneRedundantLocalSnapshots(currentUser.uid).catch(() => {});
+          // Retry any sessions left pending or failed while offline
+          void flushPendingSessionSyncs(currentUser.uid).catch(() => {});
         } catch (e) {
           console.warn("Failed to load sessions from cloud:", e);
         } finally {
@@ -1516,27 +1517,30 @@ export default function App() {
         activeSessionOnly: active && isSessionStarted(active) && !active.isTemporary ? active : undefined,
       });
 
-      // 2. Remote backend synchronization (ONLY when truly signed in)
+      // 2. Remote backend synchronization: Supabase primary, Firestore fallback only if Supabase fails
       if (signedInUid && active && isSessionStarted(active) && !active.isTemporary) {
-        // Supabase sync (bridge works via server SUPABASE_URL even without VITE_SUPABASE_*)
         try {
-          const { saveSessionToSupabase } = await import("./services/supabase");
-          await saveSessionToSupabase(active, signedInUid);
+          await syncSessionToCloud(active, signedInUid, { skipLocalWrite: true });
         } catch (e) {
-          console.warn("[Supabase] Debounced session sync notice:", e);
-        }
-
-        // Firebase sync
-        try {
-          await saveSessionToFirebase(signedInUid, active);
-        } catch (e) {
-          console.warn("[Firebase] Debounced session sync notice:", e);
+          console.warn("[ChatSync] Debounced session sync notice:", e);
         }
       }
     }, 1500);
 
     return () => clearTimeout(saveTimer);
   }, [sessions, activeSessionId, user, isLoading]);
+
+  // Retry pending/failed session syncs automatically when browser regains connectivity
+  useEffect(() => {
+    const handleOnline = () => {
+      const uid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : undefined;
+      if (uid) {
+        void flushPendingSessionSyncs(uid).catch(() => {});
+      }
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -2512,10 +2516,7 @@ export default function App() {
                   saveSessionsLocally(next.filter((s) => !s.isTemporary), completedUid, {
                     activeSessionOnly: updatedSession,
                   });
-                  import("./services/supabase")
-                    .then(({ saveSessionToSupabase }) => saveSessionToSupabase(updatedSession, completedUid))
-                    .catch(() => {});
-                  saveSessionToFirebase(completedUid, updatedSession).catch(() => {});
+                  void syncSessionToCloud(updatedSession, completedUid, { skipLocalWrite: true }).catch(() => {});
                 }
                 return next;
               });
@@ -2589,10 +2590,7 @@ export default function App() {
           if (finishedSession && isSessionStarted(finishedSession) && !finishedSession.isTemporary) {
             saveSessionsLocally(curr, completedUid || undefined, { activeSessionOnly: finishedSession });
             if (completedUid) {
-              import("./services/supabase").then(({ saveSessionToSupabase }) => {
-                return saveSessionToSupabase(finishedSession, completedUid);
-              }).catch(() => {});
-              saveSessionToFirebase(completedUid, finishedSession).catch(() => {});
+              void syncSessionToCloud(finishedSession, completedUid, { skipLocalWrite: true }).catch(() => {});
             }
           }
           return curr;
@@ -2862,10 +2860,7 @@ export default function App() {
 
       if (signedInUid && updatedSession && !(updatedSession as ChatSession).isTemporary) {
         const target = updatedSession as ChatSession;
-        import("./services/supabase")
-          .then(({ saveSessionToSupabase }) => saveSessionToSupabase(target, signedInUid))
-          .catch(() => {});
-        saveSessionToFirebase(signedInUid, target).catch(() => {});
+        void syncSessionToCloud(target, signedInUid).catch(() => {});
       }
       setShortcutToast("Document changes saved");
     },
@@ -2988,10 +2983,7 @@ export default function App() {
       if (uid) {
         for (const cs of changedSessions) {
           if (isSessionStarted(cs) && !cs.isTemporary) {
-            import("./services/supabase")
-              .then(({ saveSessionToSupabase }) => saveSessionToSupabase(cs, uid))
-              .catch(() => {});
-            saveSessionToFirebase(uid, cs).catch(() => {});
+            void syncSessionToCloud(cs, uid, { skipLocalWrite: true }).catch(() => {});
           }
         }
       }
@@ -3296,12 +3288,7 @@ export default function App() {
 
     if (user && !wasTemporary) {
        try {
-         await Promise.allSettled([
-           deleteSessionFromFirebase(user.uid, id),
-           import("./services/supabase").then(({ deleteSessionFromSupabase }) =>
-             deleteSessionFromSupabase(id, user.uid)
-           ),
-         ]);
+         await deleteSessionFromCloud(id, user.uid);
        } catch (error) {
          console.warn("Failed to delete session", error);
        }
@@ -3350,10 +3337,7 @@ export default function App() {
 
     const effectiveUid = user?.uid || (typeof localStorage !== "undefined" ? localStorage.getItem("adi_current_user_uid") : null);
     if (effectiveUid && isSessionStarted(savedSession)) {
-      import("./services/supabase")
-        .then(({ saveSessionToSupabase }) => saveSessionToSupabase(savedSession, effectiveUid))
-        .catch(() => {});
-      saveSessionToFirebase(effectiveUid, savedSession).catch(() => {});
+      void syncSessionToCloud(savedSession, effectiveUid, { skipLocalWrite: true }).catch(() => {});
     }
 
     if (firstUserMsg && target.messages.length > 0) {
@@ -3381,12 +3365,7 @@ export default function App() {
     if (user && sessionToSave) {
       const updated = { ...sessionToSave, title: newTitle, updatedAt: new Date() };
       try {
-        await Promise.allSettled([
-          saveSessionToFirebase(user.uid, updated),
-          import("./services/supabase").then(({ saveSessionToSupabase }) =>
-            saveSessionToSupabase(updated, user.uid)
-          ),
-        ]);
+        await syncSessionToCloud(updated, user.uid);
       } catch (error) {
         console.warn("Failed to rename session", error);
       }
@@ -3401,12 +3380,7 @@ export default function App() {
     if (user && sessionToSave) {
       const updated = { ...sessionToSave, isPinned: !sessionToSave.isPinned, updatedAt: new Date() };
       try {
-        await Promise.allSettled([
-          saveSessionToFirebase(user.uid, updated),
-          import("./services/supabase").then(({ saveSessionToSupabase }) =>
-            saveSessionToSupabase(updated, user.uid)
-          ),
-        ]);
+        await syncSessionToCloud(updated, user.uid);
       } catch (error) {
         console.warn("Failed to pin session", error);
       }
@@ -3433,12 +3407,7 @@ export default function App() {
     setShortcutToast("Chat archived");
     if (user) {
       try {
-        await Promise.allSettled([
-          saveSessionToFirebase(user.uid, updatedTarget),
-          import("./services/supabase").then(({ saveSessionToSupabase }) =>
-            saveSessionToSupabase(updatedTarget, user.uid)
-          ),
-        ]);
+        await syncSessionToCloud(updatedTarget, user.uid);
       } catch (error) {
         console.warn("Failed to archive session", error);
       }
@@ -3464,12 +3433,7 @@ export default function App() {
     setShortcutToast("Chat restored from archive");
     if (user) {
       try {
-        await Promise.allSettled([
-          saveSessionToFirebase(user.uid, updatedTarget),
-          import("./services/supabase").then(({ saveSessionToSupabase }) =>
-            saveSessionToSupabase(updatedTarget, user.uid)
-          ),
-        ]);
+        await syncSessionToCloud(updatedTarget, user.uid);
       } catch (error) {
         console.warn("Failed to unarchive session", error);
       }
@@ -3720,10 +3684,7 @@ export default function App() {
 
     if (updatedTargetSession) {
       saveSessionToIndexedDB(updatedTargetSession, uid).catch(() => {});
-      import("./services/supabase")
-        .then(({ saveSessionToSupabase }) => saveSessionToSupabase(updatedTargetSession!, uid))
-        .catch(() => {});
-      saveSessionToFirebase(uid, updatedTargetSession).catch(() => {});
+      void syncSessionToCloud(updatedTargetSession, uid, { skipLocalWrite: true }).catch(() => {});
     }
     setShortcutToast("Saved image to Adi AI Gallery");
   }, []);

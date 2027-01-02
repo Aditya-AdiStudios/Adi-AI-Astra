@@ -84,7 +84,7 @@ export interface SupabaseMessageRow {
 }
 
 // Helper to get authorization headers with cryptographic Firebase ID Token
-async function getAuthHeaders(userId: string): Promise<Record<string, string>> {
+async function getAuthHeaders(_userId: string, forceRefresh = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -95,13 +95,29 @@ async function getAuthHeaders(userId: string): Promise<Record<string, string>> {
       user = await ensureFirebaseAuth();
     }
     if (user && typeof user.getIdToken === 'function') {
-      const token = await user.getIdToken();
+      const token = await user.getIdToken(forceRefresh);
       if (token) headers['Authorization'] = `Bearer ${token}`;
     }
   } catch (err) {
     console.warn('[Supabase AuthHeaders] Token retrieval warning:', err);
   }
   return headers;
+}
+
+async function fetchBridgeWithTokenRetry(
+  url: string,
+  init: RequestInit,
+  userId: string
+): Promise<Response> {
+  const headers = await getAuthHeaders(userId, false);
+  let res = await apiFetch(url, { ...init, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
+  if (res.status === 401) {
+    const refreshedHeaders = await getAuthHeaders(userId, true);
+    if (refreshedHeaders['Authorization']) {
+      res = await apiFetch(url, { ...init, headers: { ...refreshedHeaders, ...(init.headers as Record<string, string> | undefined) } });
+    }
+  }
+  return res;
 }
 
 let bridgeUnavailableUntil = 0;
@@ -128,50 +144,52 @@ export async function saveSessionToSupabase(session: ChatSession, userId: string
   // 1. Try secure server-side bridge first
   if (!isBridgeTemporarilyUnavailable()) {
     try {
-      const headers = await getAuthHeaders(userId);
-      const res = await apiFetch('/api/supabase/bridge/session', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          session: {
-            id: session.id,
-            user_id: userId,
-            title: session.title || 'New Chat',
-            model: (session as any).model || 'auto',
-            isPinned: Boolean(session.isPinned),
-            metadata: {
-              messageCount: session.messages?.length || 0,
-              isArchived: Boolean(session.isArchived),
+      const res = await fetchBridgeWithTokenRetry(
+        '/api/supabase/bridge/session',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            session: {
+              id: session.id,
+              user_id: userId,
+              title: session.title || 'New Chat',
+              model: (session as any).model || 'auto',
+              isPinned: Boolean(session.isPinned),
+              metadata: {
+                messageCount: session.messages?.length || 0,
+                isArchived: Boolean(session.isArchived),
+              },
+              createdAt: session.createdAt instanceof Date ? session.createdAt.toISOString() : new Date(session.createdAt || Date.now()).toISOString(),
+              updatedAt: session.updatedAt instanceof Date ? session.updatedAt.toISOString() : new Date().toISOString(),
             },
-            createdAt: session.createdAt instanceof Date ? session.createdAt.toISOString() : new Date(session.createdAt || Date.now()).toISOString(),
-            updatedAt: session.updatedAt instanceof Date ? session.updatedAt.toISOString() : new Date().toISOString(),
-          },
-          messages: (session.messages || []).map((m) => ({
-            id: m.id,
-            session_id: session.id,
-            user_id: userId,
-            role: m.role,
-            content: m.content || '',
-            metadata: {
-              attachments: m.attachments || [],
-              mediaItems: m.mediaItems || [],
-              generatedImages: m.generatedImages || [],
-              generatedVideos: m.generatedVideos || [],
-              generatedAudios: m.generatedAudios || [],
-              webSources: m.webSources || [],
-              pluginSources: m.pluginSources || [],
-              artifacts: m.artifacts || [],
-              isStudyMode: m.isStudyMode || false,
-              modelUsed: (m as any).modelUsed || m.actualModelUsed,
-              actualModelUsed: m.actualModelUsed,
-              responseModelPublicId: m.responseModelPublicId,
-              responseDurationMs: m.responseDurationMs,
-              creationMode: m.creationMode,
-            },
-            created_at: m.timestamp instanceof Date ? m.timestamp.toISOString() : new Date(m.timestamp || Date.now()).toISOString(),
-          })),
-        }),
-      });
+            messages: (session.messages || []).map((m) => ({
+              id: m.id,
+              session_id: session.id,
+              user_id: userId,
+              role: m.role,
+              content: m.content || '',
+              metadata: {
+                attachments: m.attachments || [],
+                mediaItems: m.mediaItems || [],
+                generatedImages: m.generatedImages || [],
+                generatedVideos: m.generatedVideos || [],
+                generatedAudios: m.generatedAudios || [],
+                webSources: m.webSources || [],
+                pluginSources: m.pluginSources || [],
+                artifacts: m.artifacts || [],
+                isStudyMode: m.isStudyMode || false,
+                modelUsed: (m as any).modelUsed || m.actualModelUsed,
+                actualModelUsed: m.actualModelUsed,
+                responseModelPublicId: m.responseModelPublicId,
+                responseDurationMs: m.responseDurationMs,
+                creationMode: m.creationMode,
+              },
+              created_at: m.timestamp instanceof Date ? m.timestamp.toISOString() : new Date(m.timestamp || Date.now()).toISOString(),
+            })),
+          }),
+        },
+        userId
+      );
       markBridgeResponse(res);
 
       if (res.ok) {
@@ -259,11 +277,11 @@ export async function loadSessionsFromSupabase(userId: string): Promise<ChatSess
   // 1. Try secure server-side bridge first
   if (!isBridgeTemporarilyUnavailable()) {
     try {
-      const headers = await getAuthHeaders(userId);
-      const res = await apiFetch('/api/supabase/bridge/sessions', {
-        method: 'GET',
-        headers,
-      });
+      const res = await fetchBridgeWithTokenRetry(
+        '/api/supabase/bridge/sessions',
+        { method: 'GET' },
+        userId
+      );
       markBridgeResponse(res);
 
       if (res.ok) {
@@ -387,11 +405,11 @@ export async function deleteSessionFromSupabase(sessionId: string, userId: strin
   // 1. Try secure bridge
   if (!isBridgeTemporarilyUnavailable()) {
     try {
-      const headers = await getAuthHeaders(userId);
-      const res = await apiFetch(`/api/supabase/bridge/session/${encodeURIComponent(sessionId)}`, {
-        method: 'DELETE',
-        headers,
-      });
+      const res = await fetchBridgeWithTokenRetry(
+        `/api/supabase/bridge/session/${encodeURIComponent(sessionId)}`,
+        { method: 'DELETE' },
+        userId
+      );
       markBridgeResponse(res);
       if (res.ok) return true;
     } catch {}

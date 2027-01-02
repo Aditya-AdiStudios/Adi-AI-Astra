@@ -9,6 +9,8 @@ import {
   isActiveCacheStorageName,
   isCacheRecordProtected,
   isObsoleteCacheName,
+  mergeSessionPair,
+  reconcileBucketWithMetadata,
   sanitizeLimitsConfig,
   selectEvictionCandidates,
   type EvictableCacheRecord,
@@ -257,6 +259,118 @@ test("vite.config.ts uses statuses: [200] for runtime caches to prevent opaque q
 test("storageManager.ts never conflates localStorage sessions with cloud DB counts", () => {
   const src = fs.readFileSync(path.resolve(process.cwd(), "src/services/storageManager.ts"), "utf8");
   assert.equal(src.includes('localStorage.getItem("adi_chat_sessions_v1")'), false);
+});
+
+test("storage-stats route enforces verifyFirebaseUser and never trusts req.query.userId", () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), "src/server/routes/supabaseRoutes.ts"), "utf8");
+  const routeIdx = src.indexOf('router.get("/api/supabase/bridge/storage-stats"');
+  assert.ok(routeIdx !== -1, "storage-stats route definition not found");
+  const routeHeader = src.slice(routeIdx, routeIdx + 120);
+  assert.ok(routeHeader.includes("verifyFirebaseUser"), "storage-stats must use verifyFirebaseUser middleware");
+  const routeSlice = src.slice(routeIdx, src.indexOf('"/api/supabase/bridge/settings"', routeIdx));
+  assert.equal(routeSlice.includes("req.query.userId"), false, "storage-stats must never trust req.query.userId");
+  assert.ok(routeSlice.includes("req.verifiedUserId"), "storage-stats must derive userId from req.verifiedUserId");
+  assert.ok(routeSlice.includes("listAllUserBucketObjects"), "storage-stats must list actual bucket objects");
+  assert.ok(routeSlice.includes("reconcileBucketWithMetadata"), "storage-stats must reconcile bucket with metadata");
+  assert.ok(routeSlice.includes(".range(from, from + PAGE_SIZE - 1)"), "storage-stats must paginate media_assets");
+});
+
+test("reconcileBucketWithMetadata detects missing metadata, orphaned objects, deleted objects, duplicates, and size mismatches", () => {
+  const recon = reconcileBucketWithMetadata(
+    [
+      { path: "u1/a.webp", size: 1000 },
+      { path: "u1/b.mp4", size: 5000 }, // size mismatch vs metadata (4000)
+      { path: "u1/orphan.png", size: 2000 }, // missing metadata / orphan
+      { path: "u1/a.webp", size: 1000 }, // duplicate listing entry ignored
+    ],
+    [
+      { storage_path: "u1/a.webp", file_size: 1000 },
+      { storage_path: "u1/a.webp", file_size: 1000 }, // duplicate row skipped
+      { storage_path: "u1/b.mp4", file_size: 4000 },
+      { storage_path: "u1/deleted.webp", file_size: 3000 }, // deleted from physical bucket
+    ]
+  );
+  assert.equal(recon.actualBucketObjectCount, 3);
+  assert.equal(recon.actualBucketBytes, 8000);
+  assert.equal(recon.metadataCount, 3);
+  assert.equal(recon.metadataBytes, 8000);
+  assert.equal(recon.duplicateRowsSkipped, 1);
+  assert.equal(recon.missingMetadataCount, 1);
+  assert.deepEqual(recon.missingMetadataPaths, ["u1/orphan.png"]);
+  assert.equal(recon.orphanedObjectCount, 1);
+  assert.equal(recon.deletedObjectCount, 1);
+  assert.deepEqual(recon.deletedObjectPaths, ["u1/deleted.webp"]);
+  assert.equal(recon.sizeMismatchCount, 1);
+  assert.equal(recon.sizeDeltaBytes, 0);
+});
+
+test("mergeSessionPair deduplicates stable message IDs and preserves unsynced local messages and media", () => {
+  const t1 = Date.parse("2027-01-01T10:00:00Z");
+  const t2 = Date.parse("2027-01-01T10:01:00Z");
+  const t3 = Date.parse("2027-01-01T10:02:00Z");
+  const local = {
+    id: "sess_1",
+    title: "Local Title",
+    createdAt: new Date(t1),
+    updatedAt: new Date(t3),
+    messages: [
+      { id: "m1", role: "user", content: "Hi", timestamp: new Date(t1), attachments: ["idb-media:sha256:abc"] },
+      { id: "m2", role: "model", content: "Hello", timestamp: new Date(t2) },
+      { id: "m3", role: "user", content: "Offline follow-up", timestamp: new Date(t3) },
+    ],
+  };
+  const remote = {
+    id: "sess_1",
+    title: "Old Title",
+    createdAt: new Date(t1),
+    updatedAt: new Date(t2),
+    messages: [
+      { id: "m1", role: "user", content: "Hi", timestamp: new Date(t1), attachments: [] },
+      { id: "m2", role: "model", content: "Hello", timestamp: new Date(t2), generatedImages: ["https://cdn/img.webp"] },
+    ],
+  };
+  const merged = mergeSessionPair<any>(local, remote);
+  assert.equal(merged.messages.length, 3);
+  assert.equal(merged.title, "Local Title");
+  assert.deepEqual(merged.messages[0].attachments, ["idb-media:sha256:abc"]);
+  assert.deepEqual(merged.messages[1].generatedImages, ["https://cdn/img.webp"]);
+  assert.equal(merged.messages[2].id, "m3");
+});
+
+test("storageManager and firebase eliminate stale localStorage Firebase token fallbacks", () => {
+  const sm = fs.readFileSync(path.resolve(process.cwd(), "src/services/storageManager.ts"), "utf8");
+  assert.equal(sm.includes("adi_firebase_token"), false, "storageManager still reads adi_firebase_token");
+  assert.equal(sm.includes("?userId="), false, "storageManager still sends userId query param to storage-stats");
+  assert.ok(sm.includes("getIdToken(forceRefresh)"), "storageManager must refresh expired tokens");
+  const fb = fs.readFileSync(path.resolve(process.cwd(), "src/services/firebase.ts"), "utf8");
+  assert.equal(fb.includes('"local-token"'), false, "firebase getLocalUser must not return fake local-token");
+  assert.ok(fb.includes("adi_session_index_"), "firebase must store lightweight session index");
+  assert.equal(fb.includes('localStorage.setItem("adi_latest_sessions"'), false, "duplicate adi_latest_sessions snapshot must be removed");
+  const sec = fs.readFileSync(path.resolve(process.cwd(), "src/components/SecurityPrivacyView.tsx"), "utf8");
+  assert.equal(sec.includes('localStorage.setItem("adi_firebase_token"'), false);
+});
+
+test("chatSync.ts makes Supabase primary and only falls back to Firestore when Supabase fails", () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), "src/services/chatSync.ts"), "utf8");
+  assert.ok(src.includes("saveSessionToSupabase"), "chatSync must call Supabase first");
+  assert.ok(src.includes("if (ok) {") && src.includes('"supabase"'), "chatSync must return after Supabase succeeds");
+  assert.ok(src.includes("saveSessionToFirebase"), "chatSync must keep Firestore fallback");
+  assert.ok(src.includes("flushPendingSessionSyncs"), "chatSync must support safe retry");
+});
+
+test("vercel.json is valid JSON with git.deploymentEnabled set to false", () => {
+  const raw = fs.readFileSync(path.resolve(process.cwd(), "vercel.json"), "utf8");
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed?.git?.deploymentEnabled, false);
+  assert.ok(Array.isArray(parsed?.rewrites));
+});
+
+test("callSounds.ts uses pre-rendered AudioBuffers without per-play ConvolverNode overhead", () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), "src/utils/callSounds.ts"), "utf8");
+  assert.ok(src.includes("buildChimeBuffer"), "callSounds must pre-render AudioBuffers");
+  assert.ok(src.includes("createBufferSource"), "callSounds must play cached buffers immediately");
+  assert.equal(src.includes("createConvolver"), false, "callSounds must not allocate ConvolverNode per play");
+  assert.ok(src.includes("targetPeak: 0.88"), "callSounds start/end volume should be clearly boosted");
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

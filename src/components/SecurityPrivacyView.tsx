@@ -215,12 +215,7 @@ export const SecurityPrivacyView: React.FC<SecurityPrivacyViewProps> = ({
     }
     setIsRefreshingToken(true);
     try {
-      const token = await user.getIdToken(true);
-      try {
-        localStorage.setItem("adi_firebase_token", token);
-        localStorage.setItem("firebaseToken", token);
-        localStorage.setItem("firebase_token", token);
-      } catch {}
+      await user.getIdToken(true);
       showToast("success", "Session token refreshed and verified.");
     } catch {
       showToast("error", "Could not refresh session token. Please check your connection.");

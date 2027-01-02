@@ -1,16 +1,23 @@
 /**
- * Live Call audio cues — designed in the calm, luminous harmonic style
- * of Gemini Live / Google AI Studio Live.
+ * Live Call audio cues — calm, luminous harmonic style tuned for instant,
+ * silky-smooth, clearly audible playback on both mobile and desktop speakers.
  *
- * Root cause fix for missing start chime:
- * Previously, oscillators were scheduled immediately against a suspended AudioContext
- * right after `getUserMedia` / `navigator.audioSession.type = "play-and-record"`.
- * `scheduleOnRunningContext()` awaits `ctx.resume()` (and falls back to the persistent
- * shared context) before scheduling so both start and end chimes always play reliably.
+ * Root-cause fixes for latency, choppiness & low volume:
+ * 1. Pre-rendered cached stereo AudioBuffers: previously each play allocated a new
+ *    ConvolverNode + 0.9s noise impulse + BiquadFilter + DynamicsCompressor on the fly,
+ *    causing main-thread/audio-thread jank and startup delay. Baking the gentle hall
+ *    shimmer, harmonic bloom, raised-cosine envelopes, and soft tanh loudness limiter
+ *    directly into cached AudioBuffers makes every chime start at 0ms with zero clicks.
+ * 2. Persistent unlocked shared AudioContext: never closed on call hangup, so the
+ *    end chime plays immediately without stalling 2–3s during WebRTC/mic teardown.
+ * 3. Higher clean loudness: peak-normalized to ~0.88 through a gentle tanh soft-limiter
+ *    so chimes are clear and pleasant even on quiet phone speakers without clipping.
  */
 
 let sharedAudioCtx: AudioContext | null = null;
-const reverbCache = new WeakMap<AudioContext, ConvolverNode>();
+const bufferCache = new WeakMap<AudioContext, Map<SoundKind, AudioBuffer>>();
+
+type SoundKind = "start" | "end" | "toggleOn" | "toggleOff";
 
 function getAudioContextConstructor(): typeof AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -26,176 +33,222 @@ function getSharedAudioContext(): AudioContext | null {
   if (!Ctor) return null;
   if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
     try {
-      sharedAudioCtx = new Ctor();
+      sharedAudioCtx = new Ctor({ latencyHint: "interactive" });
     } catch {
-      return null;
+      try {
+        sharedAudioCtx = new Ctor();
+      } catch {
+        return null;
+      }
     }
   }
   return sharedAudioCtx;
 }
 
-/**
- * Generates a short, silky procedural stereo hall impulse for warm Gemini-like tails.
- */
-function getWarmReverb(ctx: AudioContext): ConvolverNode | null {
-  const cached = reverbCache.get(ctx);
-  if (cached) return cached;
-
-  try {
-    const sampleRate = ctx.sampleRate;
-    const length = Math.floor(sampleRate * 0.9);
-    const impulse = ctx.createBuffer(2, length, sampleRate);
-
-    for (let ch = 0; ch < 2; ch += 1) {
-      const data = impulse.getChannelData(ch);
-      for (let i = 0; i < length; i += 1) {
-        const t = i / length;
-        // Smooth exponential decay with soft onset (no harsh slap)
-        const env = Math.pow(1 - t, 2.8) * Math.min(1, i / (sampleRate * 0.014));
-        data[i] = (Math.random() * 2 - 1) * env * 0.5;
-      }
-    }
-
-    const convolver = ctx.createConvolver();
-    convolver.buffer = impulse;
-    reverbCache.set(ctx, convolver);
-    return convolver;
-  } catch {
-    return null;
-  }
-}
-
-interface ChimeNote {
+interface ChimeNoteSpec {
   freq: number;
   offset: number;
   duration: number;
   gain: number;
   shimmer?: boolean;
+  glideToFreq?: number;
 }
 
-function renderWarmChime(ctx: AudioContext, notes: ChimeNote[], masterPeak = 0.24): void {
-  const now = ctx.currentTime + 0.015;
+const SOUND_SPECS: Record<SoundKind, { notes: ChimeNoteSpec[]; tailSec: number; targetPeak: number }> = {
+  // Luminous rising major chord bloom (E4 -> B4 -> E5 -> G#5)
+  start: {
+    notes: [
+      { freq: 329.63, offset: 0.0, duration: 0.42, gain: 0.46, shimmer: true },
+      { freq: 493.88, offset: 0.048, duration: 0.48, gain: 0.42, shimmer: true },
+      { freq: 659.25, offset: 0.096, duration: 0.54, gain: 0.44, shimmer: true },
+      { freq: 830.61, offset: 0.144, duration: 0.62, gain: 0.34, shimmer: true },
+    ],
+    tailSec: 0.24,
+    targetPeak: 0.88,
+  },
+  // Smooth descending settle (G#5 -> E5 -> B4 -> E4)
+  end: {
+    notes: [
+      { freq: 830.61, offset: 0.0, duration: 0.24, gain: 0.36, shimmer: false },
+      { freq: 659.25, offset: 0.052, duration: 0.3, gain: 0.42, shimmer: true },
+      { freq: 493.88, offset: 0.104, duration: 0.38, gain: 0.44, shimmer: true },
+      { freq: 329.63, offset: 0.16, duration: 0.46, gain: 0.38, shimmer: false },
+    ],
+    tailSec: 0.22,
+    targetPeak: 0.88,
+  },
+  // Crisp upward toggle chime (C5 -> E5)
+  toggleOn: {
+    notes: [
+      { freq: 523.25, offset: 0.0, duration: 0.12, gain: 0.42, shimmer: false },
+      { freq: 659.25, offset: 0.042, duration: 0.18, gain: 0.44, shimmer: true },
+    ],
+    tailSec: 0.1,
+    targetPeak: 0.72,
+  },
+  // Soft downward toggle chime (C5 -> G4)
+  toggleOff: {
+    notes: [
+      { freq: 523.25, offset: 0.0, duration: 0.12, gain: 0.4, shimmer: false },
+      { freq: 392.0, offset: 0.042, duration: 0.18, gain: 0.38, shimmer: false },
+    ],
+    tailSec: 0.1,
+    targetPeak: 0.68,
+  },
+};
 
-  // Gentle master chain: lowpass air softener -> transparent limiter -> destination
-  const master = ctx.createGain();
-  master.gain.setValueAtTime(masterPeak, now);
+/**
+ * Synthesizes a smooth stereo AudioBuffer once with cosine-rounded attack/decay,
+ * gentle harmonic shimmer, subtle algorithmic stereo echo tail, and soft tanh limiting.
+ */
+function buildChimeBuffer(ctx: AudioContext, kind: SoundKind): AudioBuffer {
+  const spec = SOUND_SPECS[kind];
+  const sr = ctx.sampleRate;
+  const maxEnd = spec.notes.reduce((m, n) => Math.max(m, n.offset + n.duration), 0);
+  const totalSec = maxEnd + spec.tailSec;
+  const length = Math.ceil(totalSec * sr);
 
-  const airFilter = ctx.createBiquadFilter();
-  airFilter.type = "lowpass";
-  airFilter.frequency.setValueAtTime(4200, now);
-  airFilter.Q.setValueAtTime(0.6, now);
+  const buffer = ctx.createBuffer(2, length, sr);
+  const left = buffer.getChannelData(0);
+  const right = buffer.getChannelData(1);
 
-  const compressor = ctx.createDynamicsCompressor();
-  compressor.threshold.setValueAtTime(-14, now);
-  compressor.knee.setValueAtTime(18, now);
-  compressor.ratio.setValueAtTime(3.2, now);
-  compressor.attack.setValueAtTime(0.004, now);
-  compressor.release.setValueAtTime(0.18, now);
+  const twoPi = Math.PI * 2;
 
-  master.connect(airFilter);
-  airFilter.connect(compressor);
-  compressor.connect(ctx.destination);
+  for (const note of spec.notes) {
+    const startIdx = Math.floor(note.offset * sr);
+    const durSamples = Math.max(1, Math.floor(note.duration * sr));
+    const attackSamples = Math.max(1, Math.floor(0.012 * sr)); // 12ms raised-cosine attack (zero click)
+    const pan = note.freq >= 600 ? 0.14 : -0.1; // subtle airy stereo spread
+    const lGain = Math.cos(((pan + 1) * Math.PI) / 4);
+    const rGain = Math.sin(((pan + 1) * Math.PI) / 4);
 
-  const reverb = getWarmReverb(ctx);
-  let wetGain: GainNode | null = null;
-  if (reverb) {
-    wetGain = ctx.createGain();
-    wetGain.gain.setValueAtTime(0.28, now);
-    wetGain.connect(reverb);
-    reverb.connect(airFilter);
-  }
+    let phase = 0;
+    let phase2 = 0;
+    let phaseSub = 0;
 
-  for (const n of notes) {
-    const start = now + n.offset;
-    const stop = start + n.duration + 0.08;
+    for (let i = 0; i < durSamples; i++) {
+      const idx = startIdx + i;
+      if (idx >= length) break;
 
-    const env = ctx.createGain();
-    env.gain.setValueAtTime(0.0001, start);
-    env.gain.exponentialRampToValueAtTime(n.gain, start + 0.022);
-    env.gain.exponentialRampToValueAtTime(n.gain * 0.45, start + n.duration * 0.42);
-    env.gain.exponentialRampToValueAtTime(0.0001, start + n.duration);
+      const t = i / durSamples;
+      // Smooth raised-cosine attack, velvety exponential-cosine release
+      let env: number;
+      if (i < attackSamples) {
+        env = 0.5 * (1 - Math.cos((Math.PI * i) / attackSamples));
+      } else {
+        const rel = (i - attackSamples) / Math.max(1, durSamples - attackSamples);
+        env = Math.pow(1 - rel, 2.05) * (0.5 + 0.5 * Math.cos(Math.PI * rel * 0.25));
+      }
 
-    env.connect(master);
-    if (wetGain) env.connect(wetGain);
+      const freq = note.glideToFreq
+        ? note.freq + (note.glideToFreq - note.freq) * t
+        : note.freq;
 
-    // Pure sine fundamental
-    const fund = ctx.createOscillator();
-    fund.type = "sine";
-    fund.frequency.setValueAtTime(n.freq, start);
-    fund.connect(env);
-    fund.start(start);
-    fund.stop(stop);
+      phase += (twoPi * freq) / sr;
+      let sample = Math.sin(phase);
 
-    // Soft octave + slight detune shimmer for glass-like warmth
-    if (n.shimmer) {
-      const overtone = ctx.createOscillator();
-      const overtoneGain = ctx.createGain();
-      overtone.type = "sine";
-      overtone.frequency.setValueAtTime(n.freq * 2, start);
-      overtone.detune.setValueAtTime(4, start);
-      overtoneGain.gain.setValueAtTime(0.14, start);
+      // Gentle fundamental body warmth (soft 2nd harmonic low enough to avoid harshness)
+      phaseSub += (twoPi * freq * 0.5) / sr;
+      sample += Math.sin(phaseSub) * 0.12;
 
-      overtone.connect(overtoneGain);
-      overtoneGain.connect(env);
-      overtone.start(start);
-      overtone.stop(stop);
+      // Airy glass shimmer overtone
+      if (note.shimmer) {
+        phase2 += (twoPi * freq * 2.003) / sr;
+        sample += Math.sin(phase2) * 0.16 * (1 - t * 0.4);
+      }
+
+      const val = sample * env * note.gain;
+      left[idx] += val * lGain;
+      right[idx] += val * rGain;
     }
   }
+
+  // Subtle built-in stereo comb-free reflection tail (2 gentle taps, no heavy convolver)
+  const tap1 = Math.floor(0.068 * sr);
+  const tap2 = Math.floor(0.132 * sr);
+  for (let i = tap1; i < length; i++) {
+    left[i] += right[i - tap1] * 0.18;
+    right[i] += left[i - tap1] * 0.16;
+  }
+  for (let i = tap2; i < length; i++) {
+    left[i] += left[i - tap2] * 0.08;
+    right[i] += right[i - tap2] * 0.09;
+  }
+
+  // Soft-saturation drive + exact peak normalization + 4ms tail fade-out for zero pops
+  const drive = 1.65;
+  let peak = 0;
+  for (let i = 0; i < length; i++) {
+    const l = Math.tanh(left[i] * drive);
+    const r = Math.tanh(right[i] * drive);
+    left[i] = l;
+    right[i] = r;
+    const abs = Math.max(Math.abs(l), Math.abs(r));
+    if (abs > peak) peak = abs;
+  }
+
+  const norm = peak > 0.0001 ? spec.targetPeak / peak : 1;
+  const fadeOutSamples = Math.min(length, Math.floor(0.015 * sr));
+  for (let i = 0; i < length; i++) {
+    let f = norm;
+    if (i >= length - fadeOutSamples) {
+      f *= (length - i) / fadeOutSamples;
+    }
+    left[i] *= f;
+    right[i] *= f;
+  }
+
+  return buffer;
 }
 
-function scheduleOnRunningContext(
-  preferredCtx: AudioContext | null | undefined,
-  draw: (ctx: AudioContext) => void
-): void {
-  const ctx =
-    preferredCtx && preferredCtx.state !== "closed"
-      ? preferredCtx
-      : getSharedAudioContext();
+function getCachedBuffer(ctx: AudioContext, kind: SoundKind): AudioBuffer | null {
+  try {
+    let map = bufferCache.get(ctx);
+    if (!map) {
+      map = new Map<SoundKind, AudioBuffer>();
+      bufferCache.set(ctx, map);
+    }
+    let buf = map.get(kind);
+    if (!buf) {
+      buf = buildChimeBuffer(ctx, kind);
+      map.set(kind, buf);
+    }
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+function playBufferedSound(kind: SoundKind): void {
+  const ctx = getSharedAudioContext();
   if (!ctx) return;
 
-  const fire = () => {
+  const buf = getCachedBuffer(ctx, kind);
+  if (!buf) return;
+
+  const trigger = () => {
     try {
-      draw(ctx);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
     } catch {
       // Never let a UI chime throw into call lifecycle
     }
   };
 
   if (ctx.state === "running") {
-    fire();
+    trigger();
     return;
   }
 
+  // Context was suspended (rare after unlockCallAudio); resume and fire immediately
   ctx
     .resume()
     .then(() => {
-      if (ctx.state === "running") {
-        fire();
-      } else {
-        const fallback = getSharedAudioContext();
-        if (fallback && fallback !== ctx) {
-          fallback.resume().then(() => {
-            if (fallback.state === "running") {
-              try {
-                draw(fallback);
-              } catch {}
-            }
-          }).catch(() => {});
-        }
-      }
+      if (ctx.state === "running") trigger();
     })
-    .catch(() => {
-      const fallback = getSharedAudioContext();
-      if (fallback && fallback !== ctx) {
-        fallback.resume().then(() => {
-          if (fallback.state === "running") {
-            try {
-              draw(fallback);
-            } catch {}
-          }
-        }).catch(() => {});
-      }
-    });
+    .catch(() => {});
 }
 
 const CALL_SOUNDS_STORAGE_KEY = "adi_live_call_sounds_enabled";
@@ -226,7 +279,8 @@ export function setLiveCallSoundsEnabled(enabled: boolean): void {
 }
 
 /**
- * Call immediately inside a user gesture handler to unlock audio on iOS/Android/Safari.
+ * Call immediately inside a user gesture handler to unlock audio AND pre-render
+ * all chime buffers into RAM so start/end sounds play instantaneously with zero jank.
  */
 export function unlockCallAudio(): void {
   const ctx = getSharedAudioContext();
@@ -234,68 +288,39 @@ export function unlockCallAudio(): void {
   if (ctx.state === "suspended") {
     ctx.resume().catch(() => {});
   }
+  // Pre-build all buffers upfront while inside the tap gesture
+  try {
+    getCachedBuffer(ctx, "start");
+    getCachedBuffer(ctx, "end");
+    getCachedBuffer(ctx, "toggleOn");
+    getCachedBuffer(ctx, "toggleOff");
+  } catch {}
 }
 
 /**
- * Subtle soft chime for mute/unmute or hold/resume toggles.
+ * Subtle crisp chime for mute/unmute or hold/resume toggles.
  */
 export function playCallStateBeep(
   active: boolean,
-  preferredCtx?: AudioContext | null
+  _preferredCtx?: AudioContext | null
 ): void {
   if (!isLiveCallSoundsEnabled()) return;
-  scheduleOnRunningContext(preferredCtx, (ctx) => {
-    renderWarmChime(
-      ctx,
-      active
-        ? [
-            { freq: 523.25, offset: 0.0, duration: 0.14, gain: 0.18, shimmer: false },
-            { freq: 659.25, offset: 0.055, duration: 0.2, gain: 0.2, shimmer: true },
-          ]
-        : [
-            { freq: 523.25, offset: 0.0, duration: 0.16, gain: 0.18, shimmer: false },
-            { freq: 392.0, offset: 0.055, duration: 0.2, gain: 0.16, shimmer: false },
-          ],
-      0.22
-    );
-  });
+  playBufferedSound(active ? "toggleOn" : "toggleOff");
 }
 
 /**
- * Luminous rising major chord bloom (E4 -> B4 -> E5 -> G#5) when Live Call connects.
+ * Instant, loud, silky rising major chord bloom when Live Call connects.
  */
-export function playCallStartSound(preferredCtx?: AudioContext | null): void {
+export function playCallStartSound(_preferredCtx?: AudioContext | null): void {
   if (!isLiveCallSoundsEnabled()) return;
-  scheduleOnRunningContext(preferredCtx, (ctx) => {
-    renderWarmChime(
-      ctx,
-      [
-        { freq: 329.63, offset: 0.0, duration: 0.56, gain: 0.34, shimmer: true }, // E4
-        { freq: 493.88, offset: 0.06, duration: 0.62, gain: 0.28, shimmer: true }, // B4
-        { freq: 659.25, offset: 0.12, duration: 0.68, gain: 0.32, shimmer: true }, // E5
-        { freq: 830.61, offset: 0.18, duration: 0.78, gain: 0.22, shimmer: true }, // G#5
-      ],
-      0.34
-    );
-  });
+  playBufferedSound("start");
 }
 
 /**
- * Calm descending settle (G#5 -> E5 -> B4 -> G4) when Live Call ends.
- * Always plays on the persistent shared context because the call output context closes on hangup.
+ * Instant, loud, silky descending settle when Live Call ends.
+ * Always plays on the persistent shared context so call teardown never stalls it.
  */
 export function playCallEndSound(): void {
   if (!isLiveCallSoundsEnabled()) return;
-  scheduleOnRunningContext(getSharedAudioContext(), (ctx) => {
-    renderWarmChime(
-      ctx,
-      [
-        { freq: 830.61, offset: 0.0, duration: 0.32, gain: 0.22, shimmer: false }, // G#5
-        { freq: 659.25, offset: 0.07, duration: 0.4, gain: 0.26, shimmer: true }, // E5
-        { freq: 493.88, offset: 0.14, duration: 0.48, gain: 0.28, shimmer: true }, // B4
-        { freq: 392.0, offset: 0.22, duration: 0.64, gain: 0.22, shimmer: false }, // G4
-      ],
-      0.3
-    );
-  });
+  playBufferedSound("end");
 }

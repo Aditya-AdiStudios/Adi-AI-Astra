@@ -18,6 +18,10 @@ import {
   sanitizeSafeFilename,
   sanitizeSvgContent,
 } from "../files/fileSecurityService.js";
+import {
+  reconcileBucketWithMetadata,
+  type BucketObjectEntry,
+} from "../../services/storageAuditCore.js";
 
 export function createSupabaseRoutes(): Router {
   const router = Router();
@@ -769,7 +773,77 @@ export function createSupabaseRoutes(): Router {
     }
   });
 
-  router.get("/api/supabase/bridge/storage-stats", async (req: any, res: any) => {
+  const listAllUserBucketObjects = async (
+    admin: any,
+    bucket: string,
+    userId: string
+  ): Promise<{ objects: BucketObjectEntry[]; complete: boolean; error: string | null }> => {
+    const objects: BucketObjectEntry[] = [];
+    const queue: string[] = [userId];
+    const visitedPrefixes = new Set<string>();
+    const PAGE_SIZE = 1000;
+    const MAX_OBJECTS = 20000;
+    let complete = true;
+
+    try {
+      while (queue.length > 0) {
+        const prefix = queue.shift()!;
+        if (visitedPrefixes.has(prefix)) continue;
+        visitedPrefixes.add(prefix);
+
+        let offset = 0;
+        while (true) {
+          const { data, error } = await admin.storage.from(bucket).list(prefix, {
+            limit: PAGE_SIZE,
+            offset,
+            sortBy: { column: "name", order: "asc" },
+          });
+
+          if (error) {
+            return { objects, complete: false, error: error.message || "Bucket listing failed." };
+          }
+          if (!Array.isArray(data) || data.length === 0) break;
+
+          for (const item of data) {
+            const name = typeof item?.name === "string" ? item.name.trim() : "";
+            if (!name || name === ".emptyFolderPlaceholder") continue;
+            const fullPath = `${prefix}/${name}`;
+            // Supabase Storage returns id === null and/or metadata === null for virtual folders
+            const isFolder = item.id === null || item.metadata === null;
+            if (isFolder) {
+              queue.push(fullPath);
+            } else {
+              const size = Math.max(
+                0,
+                Number(item.metadata?.size ?? item.metadata?.contentLength ?? 0) || 0
+              );
+              objects.push({
+                path: fullPath,
+                size,
+                updatedAt: item.updated_at || item.created_at || null,
+              });
+              if (objects.length >= MAX_OBJECTS) {
+                complete = false;
+                return { objects, complete, error: `Bucket listing capped at ${MAX_OBJECTS} objects.` };
+              }
+            }
+          }
+
+          if (data.length < PAGE_SIZE) break;
+          offset += PAGE_SIZE;
+        }
+      }
+      return { objects, complete, error: null };
+    } catch (err: any) {
+      return {
+        objects,
+        complete: false,
+        error: err?.message || "Unexpected error while listing storage bucket.",
+      };
+    }
+  };
+
+  router.get("/api/supabase/bridge/storage-stats", verifyFirebaseUser, async (req: any, res: any) => {
     try {
       const admin = await getSupabaseAdmin();
       if (!admin) {
@@ -781,47 +855,52 @@ export function createSupabaseRoutes(): Router {
         });
       }
 
-      let userId: string = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
-      const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith("Bearer ")) {
-        try {
-          const token = authHeader.split("Bearer ")[1]?.trim();
-          const decoded = await authAdmin.verifyIdToken(token);
-          if (decoded?.uid) userId = decoded.uid;
-        } catch (authErr: any) {
-          return res.status(401).json({
-            success: false,
-            error: "Invalid or expired Firebase authentication token.",
-            code: "unauthorized",
-            details: authErr?.message,
-          });
-        }
-      }
-
+      // Derive userId exclusively from the cryptographically verified Firebase ID token.
+      // Never trust a userId query parameter or request body field.
+      const userId: string = req.verifiedUserId;
       if (!userId) {
         return res.status(401).json({
           success: false,
           error: "Authentication required to read cloud storage usage.",
-          code: "missing_user",
+          code: "unauthorized",
         });
       }
 
-      const { data: mediaRows, error: mediaErr } = await admin
-        .from("media_assets")
-        .select("file_size, media_type, storage_path, metadata, session_id")
-        .eq("user_id", userId);
+      // Paginate media_assets so large collections (>1000 rows) are never silently truncated
+      const PAGE_SIZE = 1000;
+      const MAX_META_ROWS = 20000;
+      const mediaRows: any[] = [];
+      let mediaTruncated = false;
+      for (let from = 0; from < MAX_META_ROWS; from += PAGE_SIZE) {
+        const { data: page, error: mediaErr } = await admin
+          .from("media_assets")
+          .select("file_size, media_type, storage_path, metadata, session_id")
+          .eq("user_id", userId)
+          .range(from, from + PAGE_SIZE - 1);
 
-      if (mediaErr) {
-        return res.status(500).json({
-          success: false,
-          error: `Failed to query media_assets: ${mediaErr.message}`,
-          code: mediaErr.code || "media_query_failed",
-          cloudAccountingSource: "media_assets_metadata",
-        });
+        if (mediaErr) {
+          return res.status(500).json({
+            success: false,
+            error: `Failed to query media_assets: ${mediaErr.message}`,
+            code: mediaErr.code || "media_query_failed",
+            cloudAccountingSource: "unavailable",
+          });
+        }
+        if (!Array.isArray(page) || page.length === 0) break;
+        mediaRows.push(...page);
+        if (page.length < PAGE_SIZE) break;
+        if (from + PAGE_SIZE >= MAX_META_ROWS) {
+          mediaTruncated = true;
+        }
       }
 
-      let cloudMediaBytes = 0;
-      let cloudMediaCount = 0;
+      // Perform real server-side recursive listing of physical objects in adi-media/${userId}/
+      const bucketListing = await listAllUserBucketObjects(admin, "adi-media", userId);
+      const bucketVerified = bucketListing.error === null && bucketListing.complete;
+      const reconciliation = reconcileBucketWithMetadata(bucketListing.objects, mediaRows);
+
+      let metadataBytes = 0;
+      let metadataCount = 0;
       let chatMediaBytes = 0;
       let chatMediaCount = 0;
       let threeDMediaBytes = 0;
@@ -840,9 +919,8 @@ export function createSupabaseRoutes(): Router {
         other: { count: 0, bytes: 0 },
       };
 
-      const rows = Array.isArray(mediaRows) ? mediaRows : [];
       const seenPaths = new Set<string>();
-      for (const row of rows) {
+      for (const row of mediaRows) {
         const storagePathKey =
           typeof row.storage_path === "string" && row.storage_path.trim()
             ? row.storage_path.trim()
@@ -856,8 +934,8 @@ export function createSupabaseRoutes(): Router {
         }
 
         const size = Math.max(0, Number(row.file_size) || 0);
-        cloudMediaCount++;
-        cloudMediaBytes += size;
+        metadataCount++;
+        metadataBytes += size;
 
         const mediaType = typeof row.media_type === "string" ? row.media_type.toLowerCase() : "";
         const source =
@@ -900,27 +978,53 @@ export function createSupabaseRoutes(): Router {
         }
       }
 
+      // Separate PostgreSQL row estimates from Storage object usage
       let databaseMessageCount = 0;
+      let databaseSessionCount = 0;
       let dbCountError: string | null = null;
-      const { count: msgCount, error: msgErr } = await admin
-        .from("messages")
-        .select("*", { count: "exact", head: true })
-        .eq("user_id", userId);
+      const [{ count: msgCount, error: msgErr }, { count: sessCount, error: sessErr }] = await Promise.all([
+        admin.from("messages").select("*", { count: "exact", head: true }).eq("user_id", userId),
+        admin.from("chat_sessions").select("*", { count: "exact", head: true }).eq("user_id", userId),
+      ]);
 
       if (msgErr) {
         dbCountError = msgErr.message;
       } else if (typeof msgCount === "number") {
         databaseMessageCount = msgCount;
       }
+      if (!dbCountError && sessErr) {
+        dbCountError = sessErr.message;
+      } else if (typeof sessCount === "number") {
+        databaseSessionCount = sessCount;
+      }
 
-      const estimatedDbBytes = databaseMessageCount * 600;
+      const estimatedDbBytes = databaseMessageCount * 600 + databaseSessionCount * 250;
+
+      // Never report metadata totals as verified physical bucket usage.
+      const cloudAccountingSource = bucketVerified
+        ? "supabase_bucket_reconciled"
+        : bucketListing.objects.length > 0
+        ? "supabase_bucket_partial"
+        : "media_assets_metadata_only";
+
+      const hasBucketData = bucketVerified || bucketListing.objects.length > 0;
+      const cloudMediaBytes = hasBucketData ? reconciliation.actualBucketBytes : metadataBytes;
+      const cloudMediaCount = hasBucketData ? reconciliation.actualBucketObjectCount : metadataCount;
 
       return res.json({
         success: true,
-        cloudAccountingSource: "media_assets_metadata",
+        cloudAccountingSource,
+        bucketVerified,
+        bucketListingComplete: bucketListing.complete,
+        bucketListingError: bucketListing.error,
+        mediaRowsTruncated: mediaTruncated,
         verifiedAt: Date.now(),
         cloudMediaBytes,
         cloudMediaCount,
+        actualBucketBytes: hasBucketData ? reconciliation.actualBucketBytes : null,
+        actualBucketObjectCount: hasBucketData ? reconciliation.actualBucketObjectCount : null,
+        metadataBytes,
+        metadataCount,
         chatMediaBytes,
         chatMediaCount,
         threeDMediaBytes,
@@ -931,7 +1035,18 @@ export function createSupabaseRoutes(): Router {
         generatedMediaCount,
         byType,
         duplicateRowsSkipped,
+        reconciliation: {
+          missingMetadataCount: hasBucketData ? reconciliation.missingMetadataCount : null,
+          missingMetadataPaths: hasBucketData ? reconciliation.missingMetadataPaths : [],
+          orphanedObjectCount: hasBucketData ? reconciliation.orphanedObjectCount : null,
+          orphanedObjectPaths: hasBucketData ? reconciliation.orphanedObjectPaths : [],
+          deletedObjectCount: hasBucketData ? reconciliation.deletedObjectCount : null,
+          deletedObjectPaths: hasBucketData ? reconciliation.deletedObjectPaths : [],
+          sizeMismatchCount: hasBucketData ? reconciliation.sizeMismatchCount : null,
+          sizeDeltaBytes: hasBucketData ? reconciliation.sizeDeltaBytes : null,
+        },
         databaseMessageCount,
+        databaseSessionCount,
         estimatedDbBytes,
         estimatedDbBytesIsEstimate: true,
         dbCountError,

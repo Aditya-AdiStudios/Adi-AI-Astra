@@ -22,12 +22,31 @@ export interface CloudMediaByType {
   other: { count: number; bytes: number };
 }
 
+export interface CloudBucketReconciliation {
+  missingMetadataCount: number | null;
+  missingMetadataPaths: string[];
+  orphanedObjectCount: number | null;
+  orphanedObjectPaths: string[];
+  deletedObjectCount: number | null;
+  deletedObjectPaths: string[];
+  sizeMismatchCount: number | null;
+  sizeDeltaBytes: number | null;
+}
+
 export interface StorageStats {
   cloudApiOk: boolean;
   cloudError: string | null;
   cloudAccountingSource: string;
+  bucketVerified: boolean;
+  bucketListingComplete: boolean;
+  bucketListingError: string | null;
+  mediaRowsTruncated: boolean;
   cloudVerifiedAt: number | null;
   cloudMediaBytes: number;
+  actualBucketBytes: number | null;
+  actualBucketObjectCount: number | null;
+  metadataBytes: number;
+  metadataCount: number;
   displayedUsedBytes: number;
   cloudMediaQuotaBytes: number;
   cloudMediaPercent: number;
@@ -45,7 +64,9 @@ export interface StorageStats {
   generatedMediaCount: number;
   cloudByType: CloudMediaByType;
   duplicateRowsSkipped: number;
+  reconciliation: CloudBucketReconciliation;
   databaseMessageCount: number;
+  databaseSessionCount: number;
   estimatedDbBytes: number;
   estimatedDbBytesIsEstimate: boolean;
   localCacheBytes: number;
@@ -68,6 +89,17 @@ export interface StorageStats {
   status: "healthy" | "warning" | "critical";
   isSupabaseConnected: boolean;
 }
+
+const EMPTY_RECONCILIATION: CloudBucketReconciliation = {
+  missingMetadataCount: null,
+  missingMetadataPaths: [],
+  orphanedObjectCount: null,
+  orphanedObjectPaths: [],
+  deletedObjectCount: null,
+  deletedObjectPaths: [],
+  sizeMismatchCount: null,
+  sizeDeltaBytes: null,
+};
 
 const EMPTY_BY_TYPE: CloudMediaByType = {
   image: { count: 0, bytes: 0 },
@@ -362,8 +394,16 @@ export async function fetchStorageStats(
   let cloudApiOk = false;
   let cloudError: string | null = null;
   let cloudAccountingSource = "unavailable";
+  let bucketVerified = false;
+  let bucketListingComplete = false;
+  let bucketListingError: string | null = null;
+  let mediaRowsTruncated = false;
   let cloudVerifiedAt: number | null = null;
   let cloudMediaBytes = 0;
+  let actualBucketBytes: number | null = null;
+  let actualBucketObjectCount: number | null = null;
+  let metadataBytes = 0;
+  let metadataCount = 0;
   let cloudMediaCount = 0;
   let chatMediaBytes = 0;
   let chatMediaCount = 0;
@@ -381,66 +421,98 @@ export async function fetchStorageStats(
     other: { count: 0, bytes: 0 },
   };
   let duplicateRowsSkipped = 0;
+  let reconciliation: CloudBucketReconciliation = { ...EMPTY_RECONCILIATION };
   let databaseMessageCount = 0;
+  let databaseSessionCount = 0;
   let estimatedDbBytes = 0;
   let quotaBytes = GLOBAL_SUPABASE_BUCKET_LIMIT_BYTES;
   const isSupabase = isSupabaseConfigured();
 
   if (userId) {
     try {
-      let token = "";
-      try {
-        const { auth } = await import("./firebase");
-        if (auth?.currentUser && !auth.currentUser.isAnonymous) {
-          token = await auth.currentUser.getIdToken();
-        }
-      } catch {}
-      if (!token) {
-        try {
-          token = localStorage.getItem("adi_firebase_token") || "";
-        } catch {}
+      const { auth, ensureFirebaseAuth } = await import("./firebase");
+      let currentUser = auth?.currentUser;
+      if (!currentUser || currentUser.isAnonymous) {
+        currentUser = await ensureFirebaseAuth().catch(() => null);
       }
 
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (token) headers["Authorization"] = `Bearer ${token}`;
-
-      const res = await apiFetch(`/api/supabase/bridge/storage-stats?userId=${encodeURIComponent(userId)}`, {
-        headers,
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.success) {
-        cloudApiOk = true;
-        cloudAccountingSource = String(data.cloudAccountingSource || "media_assets_metadata");
-        cloudVerifiedAt = Number(data.verifiedAt) || Date.now();
-        cloudMediaBytes = Math.max(0, Number(data.cloudMediaBytes) || 0);
-        cloudMediaCount = Math.max(0, Number(data.cloudMediaCount) || 0);
-        chatMediaBytes = Math.max(0, Number(data.chatMediaBytes ?? cloudMediaBytes) || 0);
-        chatMediaCount = Math.max(0, Number(data.chatMediaCount ?? cloudMediaCount) || 0);
-        threeDMediaBytes = Math.max(0, Number(data.threeDMediaBytes) || 0);
-        threeDMediaCount = Math.max(0, Number(data.threeDMediaCount) || 0);
-        uploadedMediaBytes = Math.max(0, Number(data.uploadedMediaBytes) || 0);
-        uploadedMediaCount = Math.max(0, Number(data.uploadedMediaCount) || 0);
-        generatedMediaBytes = Math.max(0, Number(data.generatedMediaBytes) || 0);
-        generatedMediaCount = Math.max(0, Number(data.generatedMediaCount) || 0);
-        if (data.byType && typeof data.byType === "object") {
-          cloudByType = {
-            image: { count: Number(data.byType.image?.count) || 0, bytes: Number(data.byType.image?.bytes) || 0 },
-            video: { count: Number(data.byType.video?.count) || 0, bytes: Number(data.byType.video?.bytes) || 0 },
-            audio: { count: Number(data.byType.audio?.count) || 0, bytes: Number(data.byType.audio?.bytes) || 0 },
-            threeD: { count: Number(data.byType.threeD?.count) || 0, bytes: Number(data.byType.threeD?.bytes) || 0 },
-            other: { count: Number(data.byType.other?.count) || 0, bytes: Number(data.byType.other?.bytes) || 0 },
-          };
-        }
-        duplicateRowsSkipped = Math.max(0, Number(data.duplicateRowsSkipped) || 0);
-        databaseMessageCount = Math.max(0, Number(data.databaseMessageCount) || 0);
-        estimatedDbBytes = Math.max(0, Number(data.estimatedDbBytes) || 0);
-        const serverQuota = Number(data.globalBucketQuotaBytes);
-        if (Number.isFinite(serverQuota) && serverQuota > 0) {
-          quotaBytes = serverQuota;
-        }
-      } else {
+      if (!currentUser || currentUser.isAnonymous || typeof currentUser.getIdToken !== "function") {
         cloudApiOk = false;
-        cloudError = String(data?.error || `Cloud storage API returned HTTP ${res.status}`);
+        cloudError = "Active Firebase Auth session required to view Supabase Cloud storage usage.";
+      } else {
+        const requestWithToken = async (forceRefresh: boolean) => {
+          const token = await currentUser!.getIdToken(forceRefresh);
+          if (!token) throw new Error("Unable to acquire Firebase ID token.");
+          return apiFetch("/api/supabase/bridge/storage-stats", {
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+          });
+        };
+
+        let res = await requestWithToken(false);
+        if (res.status === 401) {
+          // Handle expired token cleanly by retrying once with forced refresh
+          res = await requestWithToken(true);
+        }
+
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.success) {
+          cloudApiOk = true;
+          cloudAccountingSource = String(data.cloudAccountingSource || "media_assets_metadata_only");
+          bucketVerified = Boolean(data.bucketVerified);
+          bucketListingComplete = Boolean(data.bucketListingComplete);
+          bucketListingError = data.bucketListingError ? String(data.bucketListingError) : null;
+          mediaRowsTruncated = Boolean(data.mediaRowsTruncated);
+          cloudVerifiedAt = Number(data.verifiedAt) || Date.now();
+          cloudMediaBytes = Math.max(0, Number(data.cloudMediaBytes) || 0);
+          actualBucketBytes = typeof data.actualBucketBytes === "number" ? Math.max(0, data.actualBucketBytes) : null;
+          actualBucketObjectCount = typeof data.actualBucketObjectCount === "number" ? Math.max(0, data.actualBucketObjectCount) : null;
+          metadataBytes = Math.max(0, Number(data.metadataBytes ?? cloudMediaBytes) || 0);
+          metadataCount = Math.max(0, Number(data.metadataCount ?? cloudMediaCount) || 0);
+          cloudMediaCount = Math.max(0, Number(data.cloudMediaCount) || 0);
+          chatMediaBytes = Math.max(0, Number(data.chatMediaBytes ?? cloudMediaBytes) || 0);
+          chatMediaCount = Math.max(0, Number(data.chatMediaCount ?? cloudMediaCount) || 0);
+          threeDMediaBytes = Math.max(0, Number(data.threeDMediaBytes) || 0);
+          threeDMediaCount = Math.max(0, Number(data.threeDMediaCount) || 0);
+          uploadedMediaBytes = Math.max(0, Number(data.uploadedMediaBytes) || 0);
+          uploadedMediaCount = Math.max(0, Number(data.uploadedMediaCount) || 0);
+          generatedMediaBytes = Math.max(0, Number(data.generatedMediaBytes) || 0);
+          generatedMediaCount = Math.max(0, Number(data.generatedMediaCount) || 0);
+          if (data.byType && typeof data.byType === "object") {
+            cloudByType = {
+              image: { count: Number(data.byType.image?.count) || 0, bytes: Number(data.byType.image?.bytes) || 0 },
+              video: { count: Number(data.byType.video?.count) || 0, bytes: Number(data.byType.video?.bytes) || 0 },
+              audio: { count: Number(data.byType.audio?.count) || 0, bytes: Number(data.byType.audio?.bytes) || 0 },
+              threeD: { count: Number(data.byType.threeD?.count) || 0, bytes: Number(data.byType.threeD?.bytes) || 0 },
+              other: { count: Number(data.byType.other?.count) || 0, bytes: Number(data.byType.other?.bytes) || 0 },
+            };
+          }
+          duplicateRowsSkipped = Math.max(0, Number(data.duplicateRowsSkipped) || 0);
+          if (data.reconciliation && typeof data.reconciliation === "object") {
+            reconciliation = {
+              missingMetadataCount: typeof data.reconciliation.missingMetadataCount === "number" ? data.reconciliation.missingMetadataCount : null,
+              missingMetadataPaths: Array.isArray(data.reconciliation.missingMetadataPaths) ? data.reconciliation.missingMetadataPaths : [],
+              orphanedObjectCount: typeof data.reconciliation.orphanedObjectCount === "number" ? data.reconciliation.orphanedObjectCount : null,
+              orphanedObjectPaths: Array.isArray(data.reconciliation.orphanedObjectPaths) ? data.reconciliation.orphanedObjectPaths : [],
+              deletedObjectCount: typeof data.reconciliation.deletedObjectCount === "number" ? data.reconciliation.deletedObjectCount : null,
+              deletedObjectPaths: Array.isArray(data.reconciliation.deletedObjectPaths) ? data.reconciliation.deletedObjectPaths : [],
+              sizeMismatchCount: typeof data.reconciliation.sizeMismatchCount === "number" ? data.reconciliation.sizeMismatchCount : null,
+              sizeDeltaBytes: typeof data.reconciliation.sizeDeltaBytes === "number" ? data.reconciliation.sizeDeltaBytes : null,
+            };
+          }
+          databaseMessageCount = Math.max(0, Number(data.databaseMessageCount) || 0);
+          databaseSessionCount = Math.max(0, Number(data.databaseSessionCount) || 0);
+          estimatedDbBytes = Math.max(0, Number(data.estimatedDbBytes) || 0);
+          const serverQuota = Number(data.globalBucketQuotaBytes);
+          if (Number.isFinite(serverQuota) && serverQuota > 0) {
+            quotaBytes = serverQuota;
+          }
+        } else {
+          cloudApiOk = false;
+          cloudError = String(data?.error || `Cloud storage API returned HTTP ${res.status}`);
+        }
       }
     } catch (err: any) {
       cloudApiOk = false;
@@ -508,8 +580,16 @@ export async function fetchStorageStats(
     cloudApiOk,
     cloudError,
     cloudAccountingSource,
+    bucketVerified,
+    bucketListingComplete,
+    bucketListingError,
+    mediaRowsTruncated,
     cloudVerifiedAt,
     cloudMediaBytes,
+    actualBucketBytes,
+    actualBucketObjectCount,
+    metadataBytes,
+    metadataCount,
     displayedUsedBytes,
     cloudMediaQuotaBytes: quotaBytes,
     cloudMediaPercent: roundedPercent,
@@ -527,7 +607,9 @@ export async function fetchStorageStats(
     generatedMediaCount,
     cloudByType,
     duplicateRowsSkipped,
+    reconciliation,
     databaseMessageCount,
+    databaseSessionCount,
     estimatedDbBytes,
     estimatedDbBytesIsEstimate: true,
     localCacheBytes,
@@ -557,8 +639,16 @@ export function useStorageStats(userId?: string, enabled: boolean = true) {
     cloudApiOk: false,
     cloudError: null,
     cloudAccountingSource: "unavailable",
+    bucketVerified: false,
+    bucketListingComplete: false,
+    bucketListingError: null,
+    mediaRowsTruncated: false,
     cloudVerifiedAt: null,
     cloudMediaBytes: 0,
+    actualBucketBytes: null,
+    actualBucketObjectCount: null,
+    metadataBytes: 0,
+    metadataCount: 0,
     displayedUsedBytes: 0,
     cloudMediaQuotaBytes: GLOBAL_SUPABASE_BUCKET_LIMIT_BYTES,
     cloudMediaPercent: 0,
@@ -576,7 +666,9 @@ export function useStorageStats(userId?: string, enabled: boolean = true) {
     generatedMediaCount: 0,
     cloudByType: EMPTY_BY_TYPE,
     duplicateRowsSkipped: 0,
+    reconciliation: EMPTY_RECONCILIATION,
     databaseMessageCount: 0,
+    databaseSessionCount: 0,
     estimatedDbBytes: 0,
     estimatedDbBytesIsEstimate: true,
     localCacheBytes: 0,

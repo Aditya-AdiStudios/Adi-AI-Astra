@@ -80,7 +80,12 @@ export const getLocalUser = (): LocalUserProfile | null => {
     const raw = localStorage.getItem("adi_local_user");
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    parsed.getIdToken = async () => localStorage.getItem("firebaseToken") || "local-token";
+    parsed.getIdToken = async () => {
+      if (auth?.currentUser && !auth.currentUser.isAnonymous && typeof auth.currentUser.getIdToken === "function") {
+        return auth.currentUser.getIdToken();
+      }
+      return "";
+    };
     return parsed;
   } catch {
     return null;
@@ -512,9 +517,13 @@ import {
   deleteSessionFromIndexedDB,
   isSessionStarted
 } from "./indexedDBCache";
+import {
+  mergeSessionPair,
+  type LightweightSessionIndexEntry,
+} from "./storageAuditCore";
 
-// Local storage helpers for sessions
-export const getLocalSessionsKey = (userId?: string) => userId ? `adi_sessions_${userId}` : 'adi_sessions_guest';
+// Local storage helper for lightweight session index (full messages live canonically in IndexedDB)
+export const getLocalSessionsKey = (userId?: string) => userId ? `adi_session_index_${userId}` : 'adi_session_index_guest';
 
 let _lastLocalSerialized = "";
 let _pendingIdleSaveHandle: number | null = null;
@@ -571,26 +580,24 @@ export const saveSessionsLocally = (
   const writeLightweightLocal = () => {
     try {
       const startedSessions = nonTempSessions.filter(isSessionStarted);
-      const lightweight = startedSessions.slice(0, 40).map((s) => ({
-        ...s,
-        messages: s.messages.map((m) => ({
-          ...m,
-          attachments: userId ? m.attachments?.filter(a => !a.startsWith("data:") && !a.startsWith("blob:")) : undefined,
-          generatedImages: userId ? m.generatedImages?.filter(img => !img.startsWith("data:") && !img.startsWith("blob:")) : undefined,
-          generatedVideos: userId ? m.generatedVideos?.filter(v => !v.startsWith("data:") && !v.startsWith("blob:")) : undefined,
-          generatedAudios: userId ? m.generatedAudios?.filter(a => !a.startsWith("data:") && !a.startsWith("blob:")) : undefined,
-          originalImageForEdit: userId && m.originalImageForEdit && !m.originalImageForEdit.startsWith("data:") && !m.originalImageForEdit.startsWith("blob:") ? m.originalImageForEdit : undefined,
-          mediaItems: userId ? m.mediaItems : undefined,
-        }))
+      // Store ONLY a compact metadata index under ONE canonical key per user.
+      // Full conversation messages & media refs live canonically in IndexedDB (`sessions` store).
+      const index: LightweightSessionIndexEntry[] = startedSessions.slice(0, 100).map((s) => ({
+        id: s.id,
+        title: s.title || "Conversation",
+        createdAt: s.createdAt instanceof Date ? s.createdAt.getTime() : new Date(s.createdAt || Date.now()).getTime(),
+        updatedAt: s.updatedAt ? (s.updatedAt instanceof Date ? s.updatedAt.getTime() : new Date(s.updatedAt).getTime()) : Date.now(),
+        messageCount: s.messages?.length || 0,
+        isPinned: Boolean(s.isPinned),
+        isArchived: Boolean(s.isArchived),
       }));
-      const serialized = JSON.stringify(lightweight);
+      const serialized = JSON.stringify(index);
       if (serialized === _lastLocalSerialized) return;
       _lastLocalSerialized = serialized;
-      const primaryKey = userId ? `adi_sessions_${userId}` : "adi_guest_sessions";
-      localStorage.setItem(primaryKey, serialized);
-      localStorage.setItem("adi_latest_sessions", serialized);
+      const indexKey = getLocalSessionsKey(userId);
+      localStorage.setItem(indexKey, serialized);
     } catch (e) {
-      // Quota reached on localStorage is fine because IndexedDB has the full copy
+      // Quota reached on localStorage is fine because IndexedDB has the canonical copy
     }
   };
 
@@ -624,14 +631,16 @@ export const saveSessionsLocally = (
 export const loadSessionsLocally = (userId?: string): ChatSession[] => {
   if (typeof window === "undefined") return [];
   try {
-    const effectiveUid = userId || localStorage.getItem("adi_current_user_uid");
-    const raw = (effectiveUid ? localStorage.getItem(`adi_sessions_${effectiveUid}`) : null)
-      || localStorage.getItem("adi_latest_sessions")
-      || localStorage.getItem("adi_guest_sessions");
+    const effectiveUid = userId || localStorage.getItem("adi_current_user_uid") || undefined;
+    // Prefer legacy full snapshot ONLY for one-time migration/instant bootstrap before IndexedDB resolves
+    const legacyRaw =
+      (effectiveUid ? localStorage.getItem(`adi_sessions_${effectiveUid}`) : null) ||
+      localStorage.getItem("adi_latest_sessions") ||
+      localStorage.getItem("adi_guest_sessions");
 
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
+    if (legacyRaw) {
+      const parsed = JSON.parse(legacyRaw);
+      if (Array.isArray(parsed) && parsed.length > 0 && Array.isArray(parsed[0]?.messages)) {
         return parsed
           .map((s: any) => ({
             ...s,
@@ -654,12 +663,48 @@ export const loadSessionsLocally = (userId?: string): ChatSession[] => {
   return [];
 };
 
-export const saveSessionToFirebase = async (userId: string, session: ChatSession) => {
+/**
+ * Safely removes redundant legacy localStorage full-conversation snapshots ONLY after
+ * verifying that every session ID is present in IndexedDB.
+ */
+export const pruneRedundantLocalSnapshots = async (userId?: string): Promise<number> => {
+  if (typeof window === "undefined") return 0;
+  let removed = 0;
+  try {
+    const idbSessions = await loadSessionsFromIndexedDB(userId);
+    const idbIds = new Set(idbSessions.map((s) => s.id));
+    const candidateKeys = [
+      "adi_latest_sessions",
+      ...(userId ? [`adi_sessions_${userId}`] : []),
+      "adi_guest_sessions",
+    ];
+    for (const key of candidateKeys) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const allPresentInIdb = parsed
+        .filter((s: any) => s?.id && isSessionStarted(s) && !s.isTemporary)
+        .every((s: any) => idbIds.has(s.id));
+      if (allPresentInIdb && (idbIds.size > 0 || parsed.length === 0)) {
+        localStorage.removeItem(key);
+        removed++;
+      }
+    }
+  } catch {}
+  return removed;
+};
+
+export const saveSessionToFirebase = async (
+  userId: string,
+  session: ChatSession,
+  _options?: { skipIfSynced?: boolean }
+): Promise<boolean> => {
     const path = `users/${userId}/sessions`;
     
     // Only save started conversations (never save empty "New Chat" sessions)
     if (!isSessionStarted(session)) {
-      return;
+      return false;
     }
 
     // Always persist to IndexedDB cache immediately (persists all images & full context)
@@ -670,16 +715,16 @@ export const saveSessionToFirebase = async (userId: string, session: ChatSession
     }
 
     if (isQuotaExhausted) {
-      return;
+      return false;
     }
 
     // Only attempt Firestore write if authenticated user matches
     if (!auth.currentUser || auth.currentUser.uid !== userId) {
-      return;
+      return false;
     }
 
     try {
-        // Automatically migrate any inline base64 media to Firebase Storage references
+        // Automatically migrate any inline base64 media to Storage references
         let sessionToSave = session;
         try {
           const { migrateSessionMedia } = await import("./mediaStorage");
@@ -696,7 +741,7 @@ export const saveSessionToFirebase = async (userId: string, session: ChatSession
             title: sessionToSave.title,
             userId,
             createdAt: sessionToSave.createdAt instanceof Date ? sessionToSave.createdAt.getTime() : (sessionToSave.createdAt || Date.now()),
-            updatedAt: Date.now()
+            updatedAt: sessionToSave.updatedAt instanceof Date ? sessionToSave.updatedAt.getTime() : Date.now()
         };
 
         // All media (images, videos, audio, attachments) are now stored as Storage URLs and metadata,
@@ -708,13 +753,15 @@ export const saveSessionToFirebase = async (userId: string, session: ChatSession
         }
 
         await setDoc(doc(db, path, sessionToSave.id), payload);
+        return true;
     } catch (error: any) {
         if (error?.code === 'resource-exhausted' || (error?.message && (error.message.includes('Quota') || error.message.includes('quota')))) {
             isQuotaExhausted = true;
             console.warn("Firestore write quota exceeded; sessions are safely cached in IndexedDB.");
-            return;
+            return false;
         }
         console.warn(`[Firebase] Session cached in IndexedDB; Firestore sync pending/skipped: ${error?.message || error}`);
+        return false;
     }
 }
 
@@ -741,51 +788,15 @@ export const loadSessionsFromFirebase = async (userId: string): Promise<ChatSess
             } as ChatSession);
         });
 
-        // If remote has sessions, merge intelligently with local IndexedDB (preserving local full images)
+        // If remote has sessions, merge intelligently with local IndexedDB via stable message IDs
         if (remoteSessions.length > 0) {
           const sessionMap = new Map<string, ChatSession>();
-          // Put remote first
           for (const s of remoteSessions) {
             sessionMap.set(s.id, s);
           }
-          // Merge local: if local session has images or more messages, keep the local high-res version
           for (const s of localSessions) {
             const remote = sessionMap.get(s.id);
-            if (!remote) {
-              sessionMap.set(s.id, s);
-            } else {
-              // Merge messages by ID to keep all generated images and attachments from local IndexedDB
-              const localMsgMap = new Map((s.messages || []).map(m => [m.id, m]));
-              const remoteMsgMap = new Map((remote.messages || []).map(m => [m.id, m]));
-              const allMsgIds: string[] = [];
-              // Preserve message ordering: remote first, then any extra local
-              (remote.messages || []).forEach(m => { if (!allMsgIds.includes(m.id)) allMsgIds.push(m.id); });
-              (s.messages || []).forEach(m => { if (!allMsgIds.includes(m.id)) allMsgIds.push(m.id); });
-
-              const mergedMessages: Message[] = allMsgIds.map((msgId) => {
-                const base = localMsgMap.get(msgId) || remoteMsgMap.get(msgId)!;
-                const localMsg = localMsgMap.get(msgId);
-                const remoteMsg = remoteMsgMap.get(msgId);
-                return {
-                  ...base,
-                  ...(remoteMsg || {}),
-                  ...(localMsg || {}),
-                  id: msgId,
-                  generatedImages: (localMsg?.generatedImages && localMsg.generatedImages.length > 0) ? localMsg.generatedImages : remoteMsg?.generatedImages,
-                  generatedVideos: (localMsg?.generatedVideos && localMsg.generatedVideos.length > 0) ? localMsg.generatedVideos : remoteMsg?.generatedVideos,
-                  generatedAudios: (localMsg?.generatedAudios && localMsg.generatedAudios.length > 0) ? localMsg.generatedAudios : remoteMsg?.generatedAudios,
-                  attachments: (localMsg?.attachments && localMsg.attachments.length > 0) ? localMsg.attachments : remoteMsg?.attachments,
-                  mediaItems: (localMsg?.mediaItems && localMsg.mediaItems.length > 0) ? localMsg.mediaItems : remoteMsg?.mediaItems,
-                  originalImageForEdit: localMsg?.originalImageForEdit || remoteMsg?.originalImageForEdit,
-                } as Message;
-              });
-
-              sessionMap.set(s.id, {
-                ...remote,
-                ...s,
-                messages: mergedMessages,
-              });
-            }
+            sessionMap.set(s.id, remote ? mergeSessionPair(s, remote) : s);
           }
           const merged = Array.from(sessionMap.values())
             .filter(isSessionStarted)
@@ -798,13 +809,7 @@ export const loadSessionsFromFirebase = async (userId: string): Promise<ChatSess
           return merged;
         }
 
-        // If remote has 0 sessions but local has sessions, sync local to remote in background
-        if (localSessions.length > 0) {
-          for (const s of localSessions) {
-            saveSessionToFirebase(userId, s).catch(() => {});
-          }
-        }
-        
+        // Supabase is primary permanent storage; do NOT auto-mirror all local sessions into Firestore on read.
         return localSessions;
     } catch (error: any) {
         console.warn("[Firebase] Loading from Firestore failed, preserving IndexedDB sessions:", error?.message || error);

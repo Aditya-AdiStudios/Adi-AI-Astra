@@ -1074,7 +1074,11 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                         B. Supabase Cloud (Separate)
                       </span>
                       <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-pink-500/20">
-                        {stats.cloudApiOk ? "Verified" : "Unavailable"}
+                        {!stats.cloudApiOk
+                          ? "Unavailable"
+                          : stats.bucketVerified
+                          ? "Bucket Verified"
+                          : "Metadata Only"}
                       </span>
                     </div>
                     {!stats.cloudApiOk ? (
@@ -1085,9 +1089,17 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                     ) : (
                       <>
                         <div className="text-[10px] flex justify-between">
-                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Bucket Used (adi-media metadata):</span>
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>
+                            {stats.actualBucketBytes !== null ? "Physical Bucket (adi-media):" : "Metadata Total (Unverified):"}
+                          </span>
                           <span className="font-bold tabular-nums">{formatFileSize(stats.cloudMediaBytes)} / {formatFileSize(stats.cloudMediaQuotaBytes)}</span>
                         </div>
+                        {stats.actualBucketBytes !== null && (
+                          <div className="text-[10px] flex justify-between">
+                            <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>media_assets Metadata ({stats.metadataCount}):</span>
+                            <span className="font-semibold tabular-nums">{formatFileSize(stats.metadataBytes)}</span>
+                          </div>
+                        )}
                         <div className="text-[10px] flex justify-between">
                           <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Images / Videos / Audio:</span>
                           <span className="font-semibold tabular-nums">
@@ -1109,9 +1121,26 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                         <div className="text-[10px] flex justify-between">
                           <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>PostgreSQL Text (Est.):</span>
                           <span className="font-semibold tabular-nums">
-                            {formatFileSize(stats.estimatedDbBytes)} ({stats.databaseMessageCount} msgs)
+                            {formatFileSize(stats.estimatedDbBytes)} ({stats.databaseSessionCount} chats, {stats.databaseMessageCount} msgs)
                           </span>
                         </div>
+                        {stats.actualBucketBytes !== null && (
+                          <div className="text-[10px] flex justify-between">
+                            <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Orphaned / Missing DB / Deleted:</span>
+                            <span className={`font-semibold tabular-nums ${
+                              (stats.reconciliation.orphanedObjectCount || 0) > 0 || (stats.reconciliation.deletedObjectCount || 0) > 0
+                                ? "text-amber-400"
+                                : ""
+                            }`}>
+                              {stats.reconciliation.orphanedObjectCount ?? 0} / {stats.reconciliation.missingMetadataCount ?? 0} / {stats.reconciliation.deletedObjectCount ?? 0}
+                            </span>
+                          </div>
+                        )}
+                        {stats.bucketListingError && (
+                          <div className="text-[10px] text-amber-400">
+                            Bucket scan note: {stats.bucketListingError}
+                          </div>
+                        )}
                         {stats.duplicateRowsSkipped > 0 && (
                           <div className="text-[10px] flex justify-between text-amber-400">
                             <span>Duplicate media_assets skipped:</span>
