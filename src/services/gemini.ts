@@ -1325,18 +1325,24 @@ ${formattedHistory}
              attach.startsWith("local-att:")
            ) {
                try {
-                 const { getMediaBase64ForGemini } = await import("./mediaStorage");
-                 const res = await getMediaBase64ForGemini(attach, {
-                   fileName: meta?.fileName,
-                   mimeType: meta?.mimeType,
-                   attachmentId: meta?.fileId || meta?.mediaId,
-                   storagePath: meta?.storagePath,
-                 });
-                 const normMime = normalizeMimeType(res?.mimeType || "");
-                 if (res && isValidNonEmptyBase64(res.data) && isTitleSafeInlineMime(normMime)) {
-                   parts.push({
-                     inlineData: { mimeType: normMime, data: res.data }
-                   });
+                 const { resolveVerifiedAttachment } = await import("./mediaStorage");
+                 const res = await resolveVerifiedAttachment(
+                   attach,
+                   {
+                     fileName: meta?.fileName,
+                     mimeType: meta?.mimeType,
+                     attachmentId: meta?.fileId || meta?.mediaId,
+                     storagePath: meta?.storagePath,
+                   },
+                   { provider: "title", enforceProviderMime: true }
+                 );
+                 if (res.ok) {
+                   const normMime = normalizeMimeType(res.mimeType || "");
+                   if (isValidNonEmptyBase64(res.data) && isTitleSafeInlineMime(normMime)) {
+                     parts.push({
+                       inlineData: { mimeType: normMime, data: res.data }
+                     });
+                   }
                  }
                } catch {}
            }
@@ -2707,7 +2713,7 @@ export async function chatWithAdi(
   };
 
   if (uniqueAttTasks.length > 0) {
-    const { getMediaBase64ForGemini } = await import("./mediaStorage");
+    const { resolveVerifiedAttachment } = await import("./mediaStorage");
     await Promise.all(
       uniqueAttTasks.map(async ({ att, mediaMeta, fileName }) => {
         const initialMime = inferMimeFromUrlOrMeta(att, mediaMeta?.mimeType || "", mediaMeta);
@@ -2753,12 +2759,19 @@ export async function chatWithAdi(
         );
 
         try {
-          const res = await getMediaBase64ForGemini(att, {
-            fileName,
-            mimeType: initialMime,
-            attachmentId: mediaMeta?.fileId || mediaMeta?.mediaId,
-            storagePath: mediaMeta?.storagePath,
-          });
+          const resolvedAtt = await resolveVerifiedAttachment(
+            att,
+            {
+              fileName,
+              mimeType: initialMime,
+              attachmentId: mediaMeta?.fileId || mediaMeta?.mediaId,
+              storagePath: mediaMeta?.storagePath,
+            },
+            { provider: "generic" }
+          );
+          const res = resolvedAtt.ok
+            ? { mimeType: resolvedAtt.mimeType, data: resolvedAtt.data }
+            : null;
           if (res && isValidNonEmptyBase64(res.data)) {
             const normalizedMime = inferMimeFromUrlOrMeta(att, res.mimeType, mediaMeta);
             const resolvedCat = getAttachmentCategory(normalizedMime, fileName, mediaMeta?.type);
@@ -2920,9 +2933,13 @@ export async function chatWithAdi(
               });
             }
           } else {
+            const failReason = resolvedAtt.ok === false
+              ? resolvedAtt.reason
+              : "Attachment data was empty or unavailable";
+            const failCode = resolvedAtt.ok === false ? resolvedAtt.code : "empty_or_unavailable";
             failedAttachmentsMap.set(att, {
               fileName: fileName || "Attachment",
-              reason: "Attachment data was empty or unavailable",
+              reason: failReason,
             });
             logAttachmentEvent(
               {
@@ -2931,7 +2948,7 @@ export async function chatWithAdi(
                 mimeType: initialMime,
                 originalSize: initialSize,
                 extractionStage: "failed",
-                failureReason: "empty_or_unavailable",
+                failureReason: failCode,
                 aiProvider: activeEngine,
               },
               "warn"
@@ -2941,7 +2958,7 @@ export async function chatWithAdi(
               handlerExecuted: true,
               hasResult: true,
               resultSummary: 'Could not read attachment',
-              error: 'Attachment data was empty or unavailable',
+              error: failReason,
             });
           }
         } catch (attErr: any) {
@@ -2993,12 +3010,16 @@ export async function chatWithAdi(
 
   if (isAskingAboutAdiStudios) {
     try {
-      const { getMediaBase64ForGemini } = await import("./mediaStorage");
-      const logoData = await getMediaBase64ForGemini("/Adi Studios logo.png");
-      if (logoData) {
+      const { resolveVerifiedAttachment } = await import("./mediaStorage");
+      const logoRes = await resolveVerifiedAttachment(
+        "/Adi Studios logo.png",
+        { fileName: "Adi Studios logo.png", mimeType: "image/png" },
+        { provider: "gemini", enforceProviderMime: true }
+      );
+      if (logoRes.ok) {
         resolvedAttachmentsMap.set("__adi_studios_logo__", {
-          mimeType: logoData.mimeType || "image/png",
-          data: logoData.data,
+          mimeType: logoRes.mimeType || "image/png",
+          data: logoRes.data,
           fileName: "Adi Studios logo.png",
         });
       }
@@ -3023,12 +3044,16 @@ export async function chatWithAdi(
 
   if (isAskingAboutUniversalIntelligence) {
     try {
-      const { getMediaBase64ForGemini } = await import("./mediaStorage");
-      const uiLogoData = await getMediaBase64ForGemini("/UI logo.png");
-      if (uiLogoData) {
+      const { resolveVerifiedAttachment } = await import("./mediaStorage");
+      const uiLogoRes = await resolveVerifiedAttachment(
+        "/UI logo.png",
+        { fileName: "UI logo.png", mimeType: "image/png" },
+        { provider: "gemini", enforceProviderMime: true }
+      );
+      if (uiLogoRes.ok) {
         resolvedAttachmentsMap.set("__universal_intelligence_logo__", {
-          mimeType: uiLogoData.mimeType || "image/png",
-          data: uiLogoData.data,
+          mimeType: uiLogoRes.mimeType || "image/png",
+          data: uiLogoRes.data,
           fileName: "UI logo.png",
         });
       }
@@ -3101,9 +3126,13 @@ export async function chatWithAdi(
       }
     } else {
       try {
-        const { getMediaBase64ForGemini } = await import("./mediaStorage");
-        const mediaRes = await getMediaBase64ForGemini(candidateRef);
-        if (mediaRes && mediaRes.data) {
+        const { resolveVerifiedAttachment } = await import("./mediaStorage");
+        const mediaRes = await resolveVerifiedAttachment(
+          candidateRef,
+          { mimeType },
+          { provider: "gemini", enforceProviderMime: true }
+        );
+        if (mediaRes.ok) {
           mimeType = mediaRes.mimeType || mimeType;
           base64 = mediaRes.data;
         }
@@ -3377,7 +3406,7 @@ export async function chatWithAdi(
     onUpdate: onSkillEvent,
     promptExcerpt: (lastUserMsg || "").replace(/\s+/g, " ").trim().slice(0, 120),
   });
-  const skillContextPrompt = buildSkillOrchestrationPrompt(skillRoutingPlan);
+  const skillContextPrompt = buildSkillOrchestrationPrompt(skillRoutingPlan, lastUserMsg || "");
   if (skillTracker.hasSkills()) {
     skillTracker.markSelected();
     skillTracker.markLoading();
@@ -4635,20 +4664,27 @@ export async function chatWithAdi(
             ? ThinkingLevel.HIGH
             : (isSimpleTask ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW);
         } else if (family === "flux") {
-          // Strict Flux isolation: 2.8 Flux -> 2.5 Flux -> 2.2 Flux (never cross into Lite/Pro)
+          // Strict Flux isolation: 2.8 Flux (Hydrogen) -> 2.5 Flux (3.8 Flash) -> 2.2 Flux (3 Flash Preview) -> gemma-4-26b-a4b-it fallback
           resolvedModels = familyModels;
           temp = 0.7;
-          // Prioritize snappy Flux latency by default (LOW thinking); reserve MEDIUM for complex tasks and HIGH for Deep Thinking
+          // 2.8 Flux: LOW/MEDIUM normally, HIGH for coding work, XHIGH for Deep Thinking
           thinkingLvlEnum = isDeepSelected
+            ? ThinkingLevel.XHIGH
+            : autoDecision.signals.isCoding
             ? ThinkingLevel.HIGH
-            : (isHardTask ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW);
+            : isSimpleTask
+            ? ThinkingLevel.LOW
+            : ThinkingLevel.MEDIUM;
         } else {
-          // Strict Pro isolation: 3.5 Pro -> 3.1 Pro (never cross into Lite/Flux)
+          // Strict Pro isolation: 3.5 Pro (Helium) -> 3.1 Pro (Hydrogen) -> gemma-4-31b-it fallback
           resolvedModels = familyModels;
           temp = 0.8;
+          // 3.5 Pro & 3.1 Pro: MEDIUM/HIGH normally, XHIGH for Deep Thinking
           thinkingLvlEnum = isDeepSelected
-            ? ThinkingLevel.HIGH
-            : (isSimpleTask ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH);
+            ? ThinkingLevel.XHIGH
+            : isSimpleTask
+            ? ThinkingLevel.MEDIUM
+            : ThinkingLevel.HIGH;
         }
         return { resolvedModels, temp, thinkingLvlEnum };
       }
@@ -4666,17 +4702,17 @@ export async function chatWithAdi(
           ? (isSimpleTask ? ThinkingLevel.HIGH : ThinkingLevel.XHIGH)
           : (isHardTask ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW);
       } else if (currentModelType === "pro") {
-        resolvedModels = ["gemini-3-flash-preview", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+        resolvedModels = ["gemini-helium", "gemini-4-hydrogen", "gemini-3-flash-preview", "gemma-4-31b-it"];
         temp = 0.85;
         thinkingLvlEnum = isDeepSelected
-          ? ThinkingLevel.HIGH
-          : (isSimpleTask ? ThinkingLevel.LOW : isHardTask ? ThinkingLevel.HIGH : ThinkingLevel.MEDIUM);
+          ? ThinkingLevel.XHIGH
+          : (isSimpleTask ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH);
       } else if (currentModelType === "codex" || adiType === "codex") {
-        resolvedModels = ["gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+        resolvedModels = ["gemini-helium", "gemini-4-hydrogen", "gemini-3-flash-preview"];
         temp = 0.45;
         thinkingLvlEnum = isDeepSelected
-          ? ThinkingLevel.HIGH
-          : (isHardTask ? ThinkingLevel.HIGH : isSimpleTask ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM);
+          ? ThinkingLevel.XHIGH
+          : ThinkingLevel.HIGH;
       }
 
       return { resolvedModels, temp, thinkingLvlEnum };
@@ -5104,19 +5140,21 @@ export async function chatWithAdi(
         for (; attempt < targetModels.length && !streamEstablished; attempt++) {
             targetModel = targetModels[attempt];
             actualModelUsed = targetModel;
-            const isGemini4 = targetModel.includes("gemini-4");
-            
-            const supportsThinking = isGemini4 || targetModel.includes("pro-preview") || targetModel.includes("flash");
+            const isHeliumOrGemini4 = targetModel.includes("gemini-4") || targetModel === "gemini-helium";
+            const isGemmaModel = targetModel.startsWith("gemma-");
+
+            const supportsThinking =
+              !isGemmaModel &&
+              (isHeliumOrGemini4 || targetModel.includes("pro-preview") || targetModel.includes("flash"));
             const isProFallbackToHydrogen = modelType === "pro" && attempt > 0 && targetModel.includes("gemini-4-hydrogen");
             let currentThinkingLvl: ThinkingLevel | undefined = initialThinking;
 
             if (!supportsThinking) {
               currentThinkingLvl = undefined;
-            } else if (isProFallbackToHydrogen) {
-              // Adi Pro fallback -> highest supported thinking level
+            } else if (isProFallbackToHydrogen && actualThinkingUsed === "deep") {
               currentThinkingLvl = ThinkingLevel.XHIGH;
             } else if (actualThinkingUsed === "deep") {
-              if (targetModel.includes("gemini-4-hydrogen")) {
+              if (targetModel.includes("gemini-4-hydrogen") || targetModel === "gemini-helium") {
                 currentThinkingLvl = ThinkingLevel.XHIGH;
               } else if (activeEngine !== "adi_ai" && (modelType === "flash" || modelType === "flux")) {
                 currentThinkingLvl = isSimpleTask ? ThinkingLevel.MEDIUM : ThinkingLevel.HIGH;
@@ -5124,7 +5162,11 @@ export async function chatWithAdi(
                 currentThinkingLvl = ThinkingLevel.HIGH;
               }
             } else {
-              if (currentThinkingLvl === ThinkingLevel.XHIGH && !targetModel.includes("gemini-4-hydrogen")) {
+              if (
+                currentThinkingLvl === ThinkingLevel.XHIGH &&
+                !targetModel.includes("gemini-4-hydrogen") &&
+                targetModel !== "gemini-helium"
+              ) {
                 currentThinkingLvl = ThinkingLevel.HIGH;
               }
             }
@@ -5133,37 +5175,49 @@ export async function chatWithAdi(
               // On mid-stream continuation, resume quickly with LOW thinking instead of pausing mid-response
               currentThinkingLvl = ThinkingLevel.LOW;
             }
+
+            const attemptConfig: any = { ...configOptions };
             if (currentThinkingLvl) {
-               configOptions.thinkingConfig = { thinkingLevel: currentThinkingLvl };
+               attemptConfig.thinkingConfig = { thinkingLevel: currentThinkingLvl };
             } else {
-               delete configOptions.thinkingConfig;
+               delete attemptConfig.thinkingConfig;
             }
 
             if (activeEngine === "adi_ai" && (astraFamily === "flux" || astraFamily === "pro")) {
-              configOptions.rescueThinkingLevel =
+              attemptConfig.rescueThinkingLevel =
                 actualThinkingUsed === "deep"
-                  ? "HIGH"
-                  : (astraFamily === "pro" || isHardTask)
+                  ? "XHIGH"
+                  : (astraFamily === "pro" || autoDecision.signals.isCoding || isHardTask)
                     ? "HIGH"
                     : "MEDIUM";
             } else {
-              delete configOptions.rescueThinkingLevel;
+              delete attemptConfig.rescueThinkingLevel;
             }
 
-            configOptions.maxOutputTokens = 65536;
-            if (isGemini4) {
-              delete configOptions.temperature;
-              delete configOptions.topP;
-              delete configOptions.topK;
-              delete configOptions.candidateCount;
+            attemptConfig.maxOutputTokens = 65536;
+            if (isHeliumOrGemini4) {
+              delete attemptConfig.temperature;
+              delete attemptConfig.topP;
+              delete attemptConfig.topK;
+              delete attemptConfig.candidateCount;
             } else {
-              configOptions.temperature = temperature;
-              configOptions.topP = 0.9;
+              attemptConfig.temperature = temperature;
+              attemptConfig.topP = 0.9;
+            }
+
+            if (isGemmaModel && Array.isArray(attemptConfig.tools)) {
+              attemptConfig.tools = attemptConfig.tools.filter(
+                (t: any) => !t?.googleSearch && !t?.urlContext && !t?.googleMaps
+              );
+              if (attemptConfig.tools.length === 0) {
+                delete attemptConfig.tools;
+                delete attemptConfig.toolConfig;
+              }
             }
 
             const hasAttachments = trimmedMessages.some(m => m.attachments && m.attachments.length > 0);
             const isDeepMode = currentThinkingLvl === ThinkingLevel.HIGH || currentThinkingLvl === ThinkingLevel.XHIGH;
-            // Server already performs fast per-model failover (9.5s intermediate, 18s+ final candidate); keep client timeout safely above it.
+            // Server already performs fast per-model failover; keep client timeout safely above it.
             const baseTimeout = isDeepMode
               ? 75000
               : (shouldSearchWeb ? 48000 : (targetModel.includes("flash") ? 45000 : 52000));
@@ -5180,7 +5234,7 @@ export async function chatWithAdi(
                   targetModels: targetModels.slice(attempt),
                   strictFamilyOnly: activeEngine === "adi_ai" && modelType !== "codex" && adiType !== "codex",
                   contents: currentContentsArray,
-                  config: configOptions,
+                  config: attemptConfig,
                   signal: abortSignal,
                 });
 
@@ -5254,7 +5308,7 @@ export async function chatWithAdi(
         } else if (streamEstablished && attempt > 0) {
           const getAdiName = (mId: string) => {
             const m = (mId || "").toLowerCase();
-            if (m.includes("pro-preview") || m.includes("3.1-pro") || m === "pro") return "Pro";
+            if (m.includes("helium") || m.includes("pro-preview") || m.includes("3.1-pro") || m === "pro") return "Pro";
             if (m.includes("gemini-4") || m.includes("3.8-flash") || m.includes("3.7-flash") || m === "standard" || m === "plus") return "Flux";
             if (m.includes("3.1-flash-lite") || m.includes("3.5-flash-lite") || m.includes("flash-latest") || m === "flash" || m === "lite") return "Lite";
             if (m.includes("codex")) return "Codex";
@@ -6717,20 +6771,26 @@ export async function chatWithAdi(
                 console.warn(`[Adi AI] Running emergency generation with ${emModel} (keepSearch=${keepSearch})...`);
                 const emergencyAi = getAI();
                 const emConfig: any = { systemInstruction: dynamicInstruction };
-                if (!emModel.includes("gemini-4")) {
+                const isEmHeliumOrG4 = emModel.includes("gemini-4") || emModel === "gemini-helium";
+                const isEmGemma = emModel.startsWith("gemma-");
+                if (!isEmHeliumOrG4) {
                   emConfig.temperature = 0.7;
                 }
-                if (emModel === "gemini-3.1-flash-lite") {
-                  emConfig.thinkingConfig = {
-                    thinkingLevel:
-                      actualThinkingUsed === "deep" || astraFamily === "pro" || isHardTask
-                        ? "HIGH"
-                        : "MEDIUM",
-                  };
-                } else if (emModel.includes("gemini-4-hydrogen") && actualThinkingUsed === "deep") {
-                  emConfig.thinkingConfig = { thinkingLevel: "XHIGH" };
+                if (!isEmGemma) {
+                  if (emModel === "gemini-3.1-flash-lite") {
+                    emConfig.thinkingConfig = {
+                      thinkingLevel:
+                        actualThinkingUsed === "deep" || astraFamily === "pro" || isHardTask
+                          ? "HIGH"
+                          : "MEDIUM",
+                    };
+                  } else if (isEmHeliumOrG4 && actualThinkingUsed === "deep") {
+                    emConfig.thinkingConfig = { thinkingLevel: "XHIGH" };
+                  } else if (isEmHeliumOrG4 && (astraFamily === "pro" || autoDecision.signals.isCoding)) {
+                    emConfig.thinkingConfig = { thinkingLevel: "HIGH" };
+                  }
                 }
-                if (keepSearch) {
+                if (keepSearch && !isEmGemma) {
                   emConfig.tools = [{ googleSearch: {} }];
                 }
                 const emMeta = formatModelCallMeta(emModel, activeEngine, true);
@@ -7442,22 +7502,28 @@ export async function chatWithAdi(
               console.warn(`[Adi AI] Outer catch recovery with ${emModel} (keepSearch=${keepSearch})...`);
               const fallbackAi = getAI();
               const emCfg: any = {};
-              if (emModel === "gemini-3.1-flash-lite") {
-                const isOuterHardTask =
-                  autoDecision.signals.isReasoning ||
-                  autoDecision.signals.isCoding ||
-                  autoDecision.signals.is3D ||
-                  lastMsg.length > 260;
-                emCfg.thinkingConfig = {
-                  thinkingLevel:
-                    actualThinkingUsed === "deep" || astraFamily === "pro" || isOuterHardTask
-                      ? "HIGH"
-                      : "MEDIUM",
-                };
-              } else if (emModel.includes("gemini-4-hydrogen") && actualThinkingUsed === "deep") {
-                emCfg.thinkingConfig = { thinkingLevel: "XHIGH" };
+              const isOuterHeliumOrG4 = emModel.includes("gemini-4") || emModel === "gemini-helium";
+              const isOuterGemma = emModel.startsWith("gemma-");
+              if (!isOuterGemma) {
+                if (emModel === "gemini-3.1-flash-lite") {
+                  const isOuterHardTask =
+                    autoDecision.signals.isReasoning ||
+                    autoDecision.signals.isCoding ||
+                    autoDecision.signals.is3D ||
+                    lastMsg.length > 260;
+                  emCfg.thinkingConfig = {
+                    thinkingLevel:
+                      actualThinkingUsed === "deep" || astraFamily === "pro" || isOuterHardTask
+                        ? "HIGH"
+                        : "MEDIUM",
+                  };
+                } else if (isOuterHeliumOrG4 && actualThinkingUsed === "deep") {
+                  emCfg.thinkingConfig = { thinkingLevel: "XHIGH" };
+                } else if (isOuterHeliumOrG4 && (astraFamily === "pro" || autoDecision.signals.isCoding)) {
+                  emCfg.thinkingConfig = { thinkingLevel: "HIGH" };
+                }
               }
-              if (keepSearch) emCfg.tools = [{ googleSearch: {} }];
+              if (keepSearch && !isOuterGemma) emCfg.tools = [{ googleSearch: {} }];
               const outerMeta = formatModelCallMeta(emModel, activeEngine, true);
               const outerModelEvId = activityManager.addEvent(
                 "MODEL_CALL",

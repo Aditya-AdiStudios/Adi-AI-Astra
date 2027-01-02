@@ -1,6 +1,7 @@
 import type { SkillDefinition } from "../../types/skills";
+import { hydrateSkillWithKnowledge } from "../knowledge";
 
-export const CREATIVITY_SKILLS: SkillDefinition[] = [
+const RAW_CREATIVITY_SKILLS: SkillDefinition[] = [
   {
     id: "adi-creative-studio",
     name: "Adi Creative Studio",
@@ -9,16 +10,24 @@ export const CREATIVITY_SKILLS: SkillDefinition[] = [
       "Supports creative brainstorming, campaign concepts, brand naming, aesthetic direction, world-building, interactive experiences, and visual/UI ideation.",
     icon: "Sparkles",
     category: "creativity",
-    version: "1.0.0",
+    subCategory: "Creative Direction",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 25,
     stage: "produce",
+    workflowStage: "plan",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["image_generation"],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-image-director", "adi-video-director", "adi-uiux-designer"],
+    semanticConcepts: [
+      "brainstorm ideas", "brand identity", "creative campaign", "naming slogan",
+      "story worldbuilding", "moodboard direction",
+    ],
     exampleTasks: [
       "Brainstorm 3 distinct brand identities for an app",
       "Suggest a color palette and typography direction",
@@ -27,7 +36,7 @@ export const CREATIVITY_SKILLS: SkillDefinition[] = [
     keywords: [
       "brainstorm", "creative", "ideas", "concept", "brand name", "slogan", "naming",
       "theme", "aesthetic", "moodboard", "color palette", "story idea", "worldbuilding",
-      "campaign", "pitch", "visual direction", "design system", "ui/ux", "tagline",
+      "campaign", "pitch", "visual direction", "tagline",
     ],
     intentPatterns: [
       "\\b(brainstorm|ideate|creative\\s+concepts?|brand\\s+names?|color\\s+palette|visual\\s+direction|mood\\s?board)\\b",
@@ -35,15 +44,7 @@ export const CREATIVITY_SKILLS: SkillDefinition[] = [
     inputExpectations: "Creative brief, target audience, mood, constraints, or brainstorming prompt.",
     outputExpectations: "Distinct, original creative directions with clear rationale and actionable next steps.",
     errorHandling: "Offer varied angles rather than repeating near-identical generic suggestions.",
-    instructions: `# Adi Creative Studio
-
-## Role
-Creative director turning rough briefs into bold, memorable, coherent concepts.
-
-## Guidelines
-1. Propose genuinely distinct directions (e.g., bold, refined, playful) instead of slight variations of one cliché.
-2. Anchor aesthetics in target audience, medium, palette, typography, and emotional tone.
-3. Explain briefly why each direction works and how to execute it practically.`,
+    instructions: `# Adi Creative Studio`,
   },
   {
     id: "adi-image-director",
@@ -53,17 +54,26 @@ Creative director turning rough briefs into bold, memorable, coherent concepts.
       "Activates strictly for explicit image creation, poster/logo/thumbnail generation, image editing, or visual prompt engineering—prioritizing composition, anatomy, lighting, and symbol accuracy.",
     icon: "ImageIcon",
     category: "creativity",
-    version: "1.0.0",
+    subCategory: "Image & Visual Art",
+    expertiseLevel: "specialist",
+    featured: true,
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 12,
     stage: "produce",
+    workflowStage: "execute",
     toolPermissions: ["image_generation"],
     requiresAnyTool: ["image_generation"],
     requiredCapabilities: ["image_generation"],
     optionalCapabilities: ["image_editing"],
     completionPolicyId: "image",
     executionKind: "tool_workflow",
+    collaboratesWith: ["adi-video-director", "adi-3d-artist", "adi-uiux-designer"],
+    semanticConcepts: [
+      "create picture", "generate poster", "design logo", "edit photo lighting",
+      "thumbnail art", "visual prompt engineering",
+    ],
     exampleTasks: [
       "Generate a minimalist geometric app logo",
       "Edit lighting and style on an attached photo",
@@ -73,7 +83,7 @@ Creative director turning rough briefs into bold, memorable, coherent concepts.
       "generate image", "create image", "make an image", "draw", "illustration", "poster",
       "logo", "thumbnail", "banner", "wallpaper", "avatar", "photo", "photorealistic",
       "edit image", "remove background", "upscale", "image prompt", "cinematic shot",
-      "aspect ratio", "render",
+      "aspect ratio",
     ],
     intentPatterns: [
       "\\b(generate|create|make|design|draw|render|paint)\\s+(?:an?\\s+|me\\s+an?\\s+)?(?:[a-z0-9-]+\\s+){0,3}(image|photo|picture|poster|logo|thumbnail|banner|wallpaper|avatar|illustration|artwork)\\b",
@@ -83,17 +93,7 @@ Creative director turning rough briefs into bold, memorable, coherent concepts.
     inputExpectations: "Explicit request to generate, edit, or art-direct an image, logo, or visual prompt.",
     outputExpectations: "Coherent visual composition, natural anatomy, clean lighting, accurate symbols, or actual generated image.",
     errorHandling: "Never trigger for pure text descriptions; report honestly if the image generation provider fails.",
-    instructions: `# Adi Image Director
-
-## Role
-Senior visual art director crafting high-craft image generations and edits.
-
-## Guidelines
-1. Activate only when the user explicitly requests creating, editing, or prompting an image.
-2. Structure scenes clearly into foreground, midground, and background with natural perspective and lighting.
-3. Enforce natural human anatomy, accurate hands/faces, realistic object grips, and faithful recognizable symbols/logos.
-4. Match the requested medium (photo, vector logo, 3D render, illustration) instead of forcing photorealism.
-5. Never spam hollow buzzwords ("8K, masterpiece"); use concrete lighting, optics, material, and composition cues.`,
+    instructions: `# Adi Image Director`,
   },
   {
     id: "adi-document-expert",
@@ -103,16 +103,24 @@ Senior visual art director crafting high-craft image generations and edits.
       "Reads, reviews, structures, and drafts polished documents including PDFs, Word reports, slide decks, SOPs, proposals, policies, and business templates.",
     icon: "FileText",
     category: "creativity",
-    version: "1.0.0",
+    subCategory: "Documents & Publishing",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 16,
     stage: "produce",
+    workflowStage: "execute",
     toolPermissions: ["file_read"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["file_read", "document_generation", "file_write"],
     completionPolicyId: "document",
     executionKind: "hybrid",
+    collaboratesWith: ["adi-academic-expert", "adi-data-analyst", "adi-summarizer"],
+    semanticConcepts: [
+      "export pdf report", "create slide deck", "word document template", "sop structure",
+      "review contract pdf", "executive proposal",
+    ],
     exampleTasks: [
       "Review an attached PDF contract for missing clauses",
       "Draft an executive project proposal outline",
@@ -120,8 +128,8 @@ Senior visual art director crafting high-craft image generations and edits.
     ],
     keywords: [
       "pdf", "docx", "doc", "word document", "pptx", "powerpoint", "slides", "presentation",
-      "report", "proposal", "sop", "policy", "template", "memo", "documentation",
-      "contract review", "brochure", "whitepaper", "outline", "export pdf",
+      "report", "proposal", "sop", "policy", "template", "memo", "contract review",
+      "brochure", "whitepaper", "outline", "export pdf",
     ],
     intentPatterns: [
       "\\b(pdf|docx|pptx|powerpoint|slide\\s+deck|whitepaper|sop|business\\s+proposal)\\b",
@@ -130,16 +138,7 @@ Senior visual art director crafting high-craft image generations and edits.
     inputExpectations: "Attached PDF/DOCX/PPTX/TXT document or structured report/template brief.",
     outputExpectations: "Well-organized, publication-ready structure with faithful extraction and clear formatting.",
     errorHandling: "Explicitly disclose unreadable scanned pages or missing sections rather than guessing contents.",
-    instructions: `# Adi Document Expert
-
-## Role
-Document architect and editor specializing in structured reports, decks, SOPs, and uploaded files.
-
-## Guidelines
-1. Extract factual details accurately from attached files and cite section/page context when available.
-2. Organize drafted documents with clear executive summary, logical headings, tables, and next steps.
-3. Call out inconsistencies, missing clauses, or unclear placeholders constructively.
-4. Keep formatting export-ready for Markdown, PDF, DOCX, or slide outlines.`,
+    instructions: `# Adi Document Expert`,
   },
   {
     id: "adi-planner",
@@ -149,16 +148,24 @@ Document architect and editor specializing in structured reports, decks, SOPs, a
       "Creates actionable execution plans, milestones, realistic schedules, dependency-aware roadmaps, budgets, study plans, and structured checklists.",
     icon: "CalendarClock",
     category: "creativity",
-    version: "1.0.0",
+    subCategory: "Planning & Strategy",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 24,
     stage: "review",
+    workflowStage: "plan",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["document_generation"],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-academic-expert", "adi-cloud-devops", "adi-logic-reasoning"],
+    semanticConcepts: [
+      "project timeline", "study schedule", "launch checklist", "milestone roadmap",
+      "travel itinerary", "sprint breakdown",
+    ],
     exampleTasks: [
       "Create a 4-week study plan with milestones",
       "Plan a 5-day travel itinerary",
@@ -167,7 +174,7 @@ Document architect and editor specializing in structured reports, decks, SOPs, a
     keywords: [
       "plan", "roadmap", "schedule", "timeline", "milestone", "milestones", "checklist",
       "itinerary", "study plan", "action plan", "sprint", "project plan", "todo", "to-do",
-      "budget", "week by week", "day by day", "workflow", "organize", "phases",
+      "budget", "week by week", "day by day", "organize", "phases",
     ],
     intentPatterns: [
       "\\b(create|make|build|draft|give\\s+me)\\s+(?:a\\s+)?(?:[a-z0-9-]+\\s+){0,2}(plan|roadmap|schedule|itinerary|timeline|checklist|sprint)\\b",
@@ -176,15 +183,164 @@ Document architect and editor specializing in structured reports, decks, SOPs, a
     inputExpectations: "Goal, deadline or timeframe, constraints, resources, and success criteria.",
     outputExpectations: "Sequenced milestones, realistic effort estimates, dependencies, risks, and actionable checklist.",
     errorHandling: "Highlight unrealistic deadlines or resource gaps directly and propose pragmatic scope adjustments.",
-    instructions: `# Adi Planner
-
-## Role
-Practical project planner converting ambiguous goals into realistic, milestone-driven execution plans.
-
-## Guidelines
-1. Break goals into sequenced phases with clear deliverables and exit criteria.
-2. Account for dependencies, realistic pacing, buffers, and key risks.
-3. Format plans cleanly with timelines, tables, or checkable action items.
-4. Offer a leaner MVP/fast-track option when constraints are tight.`,
+    instructions: `# Adi Planner`,
+  },
+  {
+    id: "adi-3d-artist",
+    name: "Adi 3D Artist & Technical Director",
+    shortDescription:
+      "Blender, 3D modelling, topology, materials, lighting, rigging, animation, realistic rendering and game-ready assets.",
+    description:
+      "Covers hard-surface and organic 3D modeling, clean topology, UVs, PBR material calibration, realistic lighting, rigging, animation, rendering, GLTF/GLB optimization, and game-ready look-development.",
+    icon: "Box",
+    category: "creativity",
+    subCategory: "3D & Technical Art",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 12,
+    stage: "produce",
+    workflowStage: "execute",
+    toolPermissions: ["three_d", "code_generation"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["three_d", "image_generation", "code_generation"],
+    completionPolicyId: "three_d",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-game-developer", "adi-video-director", "adi-image-director"],
+    semanticConcepts: [
+      "game looks terrible make it realistic", "3d model looks plastic", "blender modeling",
+      "clean quad topology", "pbr materials roughness", "realistic lighting hdri",
+      "rigging weight painting", "glb gltf export", "lod optimization", "normal map baking",
+    ],
+    exampleTasks: [
+      "Upgrade a plastic-looking Three.js game scene with realistic PBR lighting",
+      "Fix topology and baking artifacts on a hard-surface Blender prop",
+      "Prepare a rigged character GLB export within mobile draw-call budgets",
+    ],
+    keywords: [
+      "3d", "3d model", "3d artist", "blender", "maya", "zbrush", "topology", "quad",
+      "retopology", "uv unwrap", "pbr", "roughness", "metallic", "normal map", "baking",
+      "materials", "lighting", "hdri", "cycles", "eevee", "rigging", "weight painting",
+      "animation", "realistic render", "rendering", "gltf", "glb", "fbx", "lod", "texel density",
+      "trim sheet", "look dev", "look-dev", "aces", "game-ready", "subdivision", "mesh",
+    ],
+    intentPatterns: [
+      "\\b(blender|retopology|uv\\s+unwrap|normal\\s+(?:map|baking)|pbr\\s+material|texel\\s+density|trim\\s+sheet|weight\\s+paint(?:ing)?|gltf|glb|fbx|cycles|eevee|look[-\\s]?dev)\\b",
+      "\\b(3d|mesh|model|scene|render|game)\\b.{0,40}\\b(realistic|lighting|material|topology|rig|texture|plastic|flat|terrible|ugly|better|lod|asset)\\b",
+      "\\b(generate|create|model|sculpt)\\s+(?:a\\s+|an\\s+)?(?:[a-z0-9-]+\\s+){0,2}3d\\s+(model|asset|scene|character|prop|car|vehicle)\\b",
+    ],
+    inputExpectations: "3D asset/scene brief, target tool/engine (Blender, Three.js, Unity, Unreal, Godot), visual goal, or realism issue.",
+    outputExpectations: "Concrete geometry, PBR material, lighting, tone-mapping, rigging, and export parameters; honest 3D tool status.",
+    errorHandling: "Never pretend a 3D mesh or GLB was generated unless the registered 3D tool actually ran and returned output.",
+    instructions: `# Adi 3D Artist & Technical Director`,
+  },
+  {
+    id: "adi-video-director",
+    name: "Adi Video & Media Director",
+    shortDescription:
+      "Video production, storyboarding, cinematography, sound design, editing, scene continuity and generative video workflows.",
+    description:
+      "Directs video production end-to-end: scripts, treatments, storyboards, timed shot lists, camera movement, lighting continuity, editing rhythm, sound design, color grading, and generative AI video workflows.",
+    icon: "Clapperboard",
+    category: "creativity",
+    subCategory: "Video & Media",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 13,
+    stage: "produce",
+    workflowStage: "execute",
+    toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["video_generation", "image_generation", "audio_generation"],
+    completionPolicyId: "video",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-image-director", "adi-3d-artist", "adi-writer"],
+    semanticConcepts: [
+      "video storyboard", "cinematic shot list", "camera movement lighting", "editing pacing",
+      "sound design foley", "scene continuity", "ai video prompts", "youtube reel script",
+      "color grading", "short film direction",
+    ],
+    exampleTasks: [
+      "Design a timed 30-second vertical product reel shot list with sound cues",
+      "Create a multi-shot generative AI video workflow with locked continuity",
+      "Plan cinematography, lighting, and J/L-cut editing for a documentary intro",
+    ],
+    keywords: [
+      "video", "video production", "storyboard", "shot list", "cinematography", "film",
+      "short film", "reel", "youtube video", "sound design", "foley", "editing", "editor",
+      "match cut", "j-cut", "l-cut", "continuity", "180-degree", "color grade", "color grading",
+      "generative video", "ai video", "b-roll", "voiceover", "camera movement", "blocking",
+      "trailer", "commercial", "montage", "aspect ratio", "16:9", "9:16",
+    ],
+    intentPatterns: [
+      "\\b(storyboard|shot\\s+list|cinematography|sound\\s+design|foley|color\\s+grad(?:e|ing)|match\\s+cut|scene\\s+continuity|b[-\\s]?roll|generative\\s+video|ai\\s+video)\\b",
+      "\\b(direct|plan|shoot|edit|script|create|make)\\b.{0,35}\\b(video|reel|short\\s+film|trailer|commercial|cinematic|youtube|promo)\\b",
+    ],
+    inputExpectations: "Video idea/script, runtime, platform (16:9 / 9:16), mood, and live-action vs animated vs AI video workflow.",
+    outputExpectations: "Visual bible, timed shot list table with framing/camera/audio/transitions, continuity rules, and honest tool status.",
+    errorHandling: "Never claim a video clip was rendered unless the real video generation handler returned success.",
+    instructions: `# Adi Video & Media Director`,
+  },
+  {
+    id: "adi-uiux-designer",
+    name: "Adi UI/UX & Product Designer",
+    shortDescription:
+      "Interface architecture, design systems, accessibility, interaction design, responsive layouts, usability and product strategy.",
+    description:
+      "Designs clear, accessible, responsive product interfaces: information architecture, design tokens, light/dark parity, WCAG 2.2 AA accessibility, micro-interactions, UX audits, and product strategy.",
+    icon: "Layout",
+    category: "creativity",
+    subCategory: "UI/UX & Product",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 13,
+    stage: "produce",
+    workflowStage: "plan",
+    toolPermissions: ["file_read"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "image_generation", "code_generation"],
+    completionPolicyId: "design",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-web-developer", "adi-image-director", "adi-technical-docs", "adi-creative-studio"],
+    semanticConcepts: [
+      "ui ux audit", "design system tokens", "accessibility wcag", "responsive layout",
+      "interface hierarchy", "reduce clutter", "user flow onboarding", "interaction design",
+      "mobile touch targets", "empty loading error states", "product strategy",
+    ],
+    exampleTasks: [
+      "Audit a cluttered dashboard screen and design a clean mobile-first hierarchy",
+      "Define semantic light/dark design tokens with WCAG AA contrast",
+      "Redesign a multi-step onboarding flow to cut cognitive load",
+    ],
+    keywords: [
+      "ui", "ux", "ui/ux", "product design", "product designer", "interface", "wireframe",
+      "design system", "design tokens", "accessibility", "wcag", "contrast", "usability",
+      "interaction design", "user flow", "onboarding", "information architecture",
+      "responsive layout", "touch target", "empty state", "microcopy", "figma", "prototype",
+      "redesign", "heuristic", "cognitive load", "product strategy", "navigation",
+    ],
+    intentPatterns: [
+      "\\b(ui/?ux|product\\s+design(?:er)?|design\\s+system|design\\s+tokens?|information\\s+architecture|wireframe|wcag|usability\\s+audit|interaction\\s+design|user\\s+flow|microcopy)\\b",
+      "\\b(redesign|audit|improve|simplify)\\b.{0,35}\\b(ui|ux|interface|screen|layout|dashboard|onboarding|navigation|app|form)\\b",
+    ],
+    inputExpectations: "Screen/flow description, screenshots or component code, target devices, existing theme tokens, and UX goal.",
+    outputExpectations: "Concrete layout hierarchy, spacing/token specs, responsive behavior, WCAG checks, and all 6 UI states.",
+    errorHandling: "Separate heuristic UX recommendations from validated user-research data; never invent conversion lift metrics.",
+    instructions: `# Adi UI/UX & Product Designer`,
   },
 ];
+
+export const CREATIVITY_SKILLS: SkillDefinition[] = RAW_CREATIVITY_SKILLS.map(
+  hydrateSkillWithKnowledge
+);

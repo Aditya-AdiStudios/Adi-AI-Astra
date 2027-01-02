@@ -12,6 +12,21 @@ import {
   DEFAULT_IMAGE_QUALITY,
   DEFAULT_TARGET_MAX_BYTES,
 } from "./mediaHash";
+import {
+  DEFAULT_MEDIA_CACHE_LIMITS,
+  classifyMediaKind,
+  computeBrowserStorageBreakdown,
+  isCacheRecordProtected,
+  isObsoleteCacheName,
+  sanitizeLimitsConfig,
+  selectEvictionCandidates,
+  type MediaCacheLimitsConfig,
+  type MediaKind,
+  type MediaSyncStatus,
+} from "./storageAuditCore";
+
+export type { MediaCacheLimitsConfig, MediaKind, MediaSyncStatus };
+export { DEFAULT_MEDIA_CACHE_LIMITS };
 
 const DB_NAME = "adi_ai_chat_cache_v2";
 const DB_VERSION = 3;
@@ -19,16 +34,18 @@ const SESSIONS_STORE = "sessions";
 const IMAGES_STORE = "images_cache";
 const MEDIA_STORE = "media_cache";
 
-export const MAX_MEDIA_CACHE_ENTRIES = 100;
-export const MAX_MEDIA_CACHE_BYTES = 50 * 1024 * 1024; // 50 MB
-export const DEFAULT_CACHE_MAX_AGE_DAYS = 14;
+export const MAX_MEDIA_CACHE_ENTRIES = DEFAULT_MEDIA_CACHE_LIMITS.maxEntries;
+export const MAX_MEDIA_CACHE_BYTES = DEFAULT_MEDIA_CACHE_LIMITS.maxBytes;
+export const DEFAULT_CACHE_MAX_AGE_DAYS = DEFAULT_MEDIA_CACHE_LIMITS.tempMaxAgeDays;
 export const STORAGE_MIGRATION_FLAG = "adi_storage_dedup_migrated_v2";
+export const MEDIA_CACHE_LIMITS_KEY = "adi_media_cache_limits_v1";
 
 export interface MediaCacheRecord {
   mediaId: string; // canonical `sha256:<hex>` key
   blob: Blob;
   thumbnailBlob?: Blob | null;
   mimeType: string;
+  mediaKind?: MediaKind;
   size: number;
   width?: number;
   height?: number;
@@ -37,23 +54,82 @@ export interface MediaCacheRecord {
   prompt?: string;
   cachedAt: number;
   lastAccessedAt: number;
+  syncStatus?: MediaSyncStatus;
+  lastError?: string;
+  temporary?: boolean;
+  expiresAt?: number;
 }
 
 export interface StoreAuditEntry {
+  dbName?: string;
   store: string;
   count: number;
   bytes: number;
   mb: number;
+  blobBytes?: number;
+  thumbnailBytes?: number;
+  base64Bytes?: number;
+  isEstimate?: boolean;
+}
+
+export interface DatabaseAuditEntry {
+  name: string;
+  version?: number;
+  stores: StoreAuditEntry[];
+  totalBytes: number;
+  isEstimate: boolean;
+  error?: string;
+}
+
+export interface CacheBucketAuditEntry {
+  name: string;
+  count: number;
+  bytes: number;
+  mb: number;
+  opaqueCount: number;
+  isEstimate: boolean;
+  isObsolete: boolean;
+}
+
+export interface StorageHealthReport {
+  duplicateRecords: number;
+  orphanedRecords: number;
+  unsyncedRecords: number;
+  failedUploadRecords: number;
+  localOnlyRecords: number;
+  expiredTempRecords: number;
+  legacyRecords: number;
+  obsoleteCachesCount: number;
+  migrationErrors: string[];
+  quotaErrors: string[];
+  overByteLimit: boolean;
+  overEntryLimit: boolean;
+  cacheLimits: MediaCacheLimitsConfig;
 }
 
 export interface StorageAuditReport {
+  auditedAt: number;
   dbName: string;
+  databases: DatabaseAuditEntry[];
   stores: StoreAuditEntry[];
   indexedDbTotalBytes: number;
-  caches: { name: string; count: number; bytes: number; mb: number }[];
+  appIdbTotalBytes: number;
+  otherIdbTotalBytes: number;
+  sessionsStoreBytes: number;
+  mediaBlobBytes: number;
+  mediaThumbnailBytes: number;
+  imagesStoreBytes: number;
+  caches: CacheBucketAuditEntry[];
   cacheStorageTotalBytes: number;
+  localStorageBytes: number;
+  measuredTotalBytes: number;
+  otherEstimatedBytes: number;
+  effectiveBrowserTotalBytes: number;
+  totalIsEstimate: boolean;
   browserEstimateUsageBytes: number;
   browserEstimateQuotaBytes: number;
+  percentOfQuota: number;
+  health: StorageHealthReport;
 }
 
 export interface CacheCleanupResult {
@@ -65,12 +141,81 @@ export interface CacheCleanupResult {
   legacyImagesRemoved: number;
   cacheStorageEntriesRemoved: number;
   cacheStorageFreedBytes: number;
+  obsoleteCachesRemoved: number;
+  protectedSkippedCount: number;
+  migrationErrors: string[];
   beforeBytes: number;
   afterBytes: number;
+  beforeBrowserBytes: number;
+  afterBrowserBytes: number;
+  totalBrowserFreedBytes: number;
 }
 
 let dbInstance: IDBDatabase | null = null;
 let initPromise: Promise<IDBDatabase> | null = null;
+let lastAuditReport: StorageAuditReport | null = null;
+const MAX_TRACKED_ERRORS = 20;
+const trackedMigrationErrors: string[] = [];
+const trackedQuotaErrors: string[] = [];
+
+function recordTrackedError(target: string[], message: string): void {
+  const clean = String(message || "Unknown storage error").slice(0, 240);
+  if (target[target.length - 1] === clean) return;
+  target.push(clean);
+  if (target.length > MAX_TRACKED_ERRORS) {
+    target.shift();
+  }
+}
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: number; message?: string };
+  return (
+    e.name === "QuotaExceededError" ||
+    e.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    e.code === 22 ||
+    e.code === 1014 ||
+    /quota\s*exceeded/i.test(String(e.message || ""))
+  );
+}
+
+export function getMediaCacheLimits(): MediaCacheLimitsConfig {
+  if (typeof window === "undefined") return DEFAULT_MEDIA_CACHE_LIMITS;
+  try {
+    const raw = localStorage.getItem(MEDIA_CACHE_LIMITS_KEY);
+    if (!raw) return DEFAULT_MEDIA_CACHE_LIMITS;
+    return sanitizeLimitsConfig(JSON.parse(raw));
+  } catch {
+    return DEFAULT_MEDIA_CACHE_LIMITS;
+  }
+}
+
+export function setMediaCacheLimits(partial: Partial<MediaCacheLimitsConfig>): MediaCacheLimitsConfig {
+  const current = getMediaCacheLimits();
+  const merged = sanitizeLimitsConfig({
+    ...current,
+    ...partial,
+    perType: {
+      image: { ...current.perType.image, ...(partial.perType?.image || {}) },
+      video: { ...current.perType.video, ...(partial.perType?.video || {}) },
+      audio: { ...current.perType.audio, ...(partial.perType?.audio || {}) },
+    },
+  });
+  try {
+    if (typeof window !== "undefined") {
+      localStorage.setItem(MEDIA_CACHE_LIMITS_KEY, JSON.stringify(merged));
+    }
+  } catch {}
+  return merged;
+}
+
+export function getLastBrowserStorageAudit(): StorageAuditReport | null {
+  return lastAuditReport;
+}
+
+export function invalidateBrowserStorageAuditCache(): void {
+  lastAuditReport = null;
+}
 
 // Bounded in-memory objectURL cache so repeated lookups never leak or flicker
 const MAX_OBJ_URL_CACHE = 160;
@@ -247,13 +392,21 @@ function getMediaRecordSize(rec: Partial<MediaCacheRecord> | any): number {
 /**
  * Computes accurate UTF-8/Blob byte totals across a single object store.
  */
-async function measureObjectStore(db: IDBDatabase, storeName: string): Promise<StoreAuditEntry> {
+async function measureObjectStore(
+  db: IDBDatabase,
+  storeName: string,
+  dbNameLabel?: string
+): Promise<StoreAuditEntry> {
   if (!db.objectStoreNames.contains(storeName)) {
-    return { store: storeName, count: 0, bytes: 0, mb: 0 };
+    return { dbName: dbNameLabel || db.name, store: storeName, count: 0, bytes: 0, mb: 0, isEstimate: false };
   }
   return new Promise((resolve) => {
     let count = 0;
     let bytes = 0;
+    let blobBytes = 0;
+    let thumbnailBytes = 0;
+    let base64Bytes = 0;
+    let isEstimate = false;
     try {
       const tx = db.transaction(storeName, "readonly");
       const store = tx.objectStore(storeName);
@@ -262,74 +415,265 @@ async function measureObjectStore(db: IDBDatabase, storeName: string): Promise<S
         const cursor = (e.target as IDBRequest<IDBCursorWithValue | null>).result;
         if (cursor) {
           count++;
+          const val = cursor.value;
           if (storeName === MEDIA_STORE) {
-            bytes += getMediaRecordSize(cursor.value);
+            if (val?.blob instanceof Blob) {
+              blobBytes += val.blob.size;
+              bytes += val.blob.size;
+            }
+            if (val?.thumbnailBlob instanceof Blob) {
+              thumbnailBytes += val.thumbnailBlob.size;
+              bytes += val.thumbnailBlob.size;
+            }
+            if (typeof val?.dataUrl === "string") {
+              base64Bytes += val.dataUrl.length;
+              bytes += val.dataUrl.length;
+              isEstimate = true;
+            }
+            if (typeof val?.downloadURL === "string" && val.downloadURL.startsWith("data:")) {
+              base64Bytes += val.downloadURL.length;
+              bytes += val.downloadURL.length;
+              isEstimate = true;
+            }
           } else if (storeName === IMAGES_STORE) {
-            const val = cursor.value;
-            if (val?.blob instanceof Blob) bytes += val.blob.size;
-            if (typeof val?.dataUrl === "string") bytes += val.dataUrl.length;
+            if (val?.blob instanceof Blob) {
+              blobBytes += val.blob.size;
+              bytes += val.blob.size;
+            }
+            if (typeof val?.dataUrl === "string") {
+              base64Bytes += val.dataUrl.length;
+              bytes += val.dataUrl.length;
+              isEstimate = true;
+            }
           } else {
-            bytes += estimateRecordBytes(cursor.value);
+            isEstimate = true;
+            bytes += estimateRecordBytes(val);
           }
           cursor.continue();
         } else {
           resolve({
+            dbName: dbNameLabel || db.name,
             store: storeName,
             count,
             bytes,
             mb: Number((bytes / (1024 * 1024)).toFixed(2)),
+            blobBytes,
+            thumbnailBytes,
+            base64Bytes,
+            isEstimate,
           });
         }
       };
-      req.onerror = () => resolve({ store: storeName, count, bytes, mb: Number((bytes / (1024 * 1024)).toFixed(2)) });
+      req.onerror = () =>
+        resolve({
+          dbName: dbNameLabel || db.name,
+          store: storeName,
+          count,
+          bytes,
+          mb: Number((bytes / (1024 * 1024)).toFixed(2)),
+          blobBytes,
+          thumbnailBytes,
+          base64Bytes,
+          isEstimate: true,
+        });
     } catch {
-      resolve({ store: storeName, count: 0, bytes: 0, mb: 0 });
+      resolve({ dbName: dbNameLabel || db.name, store: storeName, count: 0, bytes: 0, mb: 0, isEstimate: true });
+    }
+  });
+}
+
+function measureLocalStorageBytes(): number {
+  if (typeof window === "undefined") return 0;
+  try {
+    let total = 0;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      const v = localStorage.getItem(k) || "";
+      total += (k.length + v.length) * 2;
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+async function openExternalDatabaseReadOnly(name: string): Promise<IDBDatabase | null> {
+  if (typeof window === "undefined" || !window.indexedDB) return null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(db);
+    };
+    try {
+      const req = indexedDB.open(name);
+      req.onsuccess = () => finish(req.result);
+      req.onerror = () => finish(null);
+      req.onblocked = () => finish(null);
+      setTimeout(() => finish(null), 1500);
+    } catch {
+      finish(null);
     }
   });
 }
 
 /**
- * Returns total bytes currently stored in the local IndexedDB `media_cache` + `images_cache` stores.
+ * Returns total bytes currently stored in local IndexedDB stores
+ * (`media_cache` split into blobs + thumbnails, `images_cache`, and `sessions`).
  */
-export async function getIndexedDbMediaUsage(): Promise<{ bytes: number; count: number; mediaStoreBytes: number; imagesStoreBytes: number; sessionsStoreBytes: number }> {
+export async function getIndexedDbMediaUsage(): Promise<{
+  bytes: number;
+  count: number;
+  mediaStoreBytes: number;
+  mediaBlobBytes: number;
+  mediaThumbnailBytes: number;
+  imagesStoreBytes: number;
+  sessionsStoreBytes: number;
+  totalIdbBytes: number;
+}> {
   try {
     const db = await getDB();
     const [media, images, sessions] = await Promise.all([
-      measureObjectStore(db, MEDIA_STORE),
-      measureObjectStore(db, IMAGES_STORE),
-      measureObjectStore(db, SESSIONS_STORE),
+      measureObjectStore(db, MEDIA_STORE, DB_NAME),
+      measureObjectStore(db, IMAGES_STORE, DB_NAME),
+      measureObjectStore(db, SESSIONS_STORE, DB_NAME),
     ]);
     return {
       bytes: media.bytes + images.bytes,
       count: media.count + images.count,
       mediaStoreBytes: media.bytes,
+      mediaBlobBytes: media.blobBytes || 0,
+      mediaThumbnailBytes: media.thumbnailBytes || 0,
       imagesStoreBytes: images.bytes,
       sessionsStoreBytes: sessions.bytes,
+      totalIdbBytes: media.bytes + images.bytes + sessions.bytes,
     };
   } catch {
-    return { bytes: 0, count: 0, mediaStoreBytes: 0, imagesStoreBytes: 0, sessionsStoreBytes: 0 };
+    return {
+      bytes: 0,
+      count: 0,
+      mediaStoreBytes: 0,
+      mediaBlobBytes: 0,
+      mediaThumbnailBytes: 0,
+      imagesStoreBytes: 0,
+      sessionsStoreBytes: 0,
+      totalIdbBytes: 0,
+    };
   }
 }
 
 /**
- * TASK 1 — Dev-only console audit listing every IndexedDB store in `adi_ai_chat_cache_v2`
- * (record counts + byte sizes) and every Cache Storage bucket size.
+ * Full browser storage audit (enabled in production on-demand, optionally throttled).
+ * Measures ALL IndexedDB databases/stores, ALL Cache Storage buckets, localStorage,
+ * navigator.storage.estimate(), and computes a complete Storage Health report.
  */
-export async function auditBrowserStorage(label = "Storage Audit"): Promise<StorageAuditReport | null> {
-  if (!import.meta.env.DEV || typeof window === "undefined") {
+export async function auditBrowserStorage(
+  label = "Storage Audit",
+  options?: { maxAgeMs?: number; logToConsole?: boolean }
+): Promise<StorageAuditReport | null> {
+  if (typeof window === "undefined") {
     return null;
   }
 
-  const db = await getDB();
-  const storeNames = Array.from(db.objectStoreNames);
-  const stores: StoreAuditEntry[] = [];
-  for (const name of storeNames) {
-    stores.push(await measureObjectStore(db, name));
+  const maxAgeMs = options?.maxAgeMs ?? 0;
+  if (maxAgeMs > 0 && lastAuditReport && Date.now() - lastAuditReport.auditedAt < maxAgeMs) {
+    return lastAuditReport;
   }
-  const indexedDbTotalBytes = stores.reduce((sum, s) => sum + s.bytes, 0);
 
-  const cacheEntries: { name: string; count: number; bytes: number; mb: number }[] = [];
+  const limits = getMediaCacheLimits();
+  const databases: DatabaseAuditEntry[] = [];
+  const appStores: StoreAuditEntry[] = [];
+  let appIdbTotalBytes = 0;
+  let otherIdbTotalBytes = 0;
+  let sessionsStoreBytes = 0;
+  let mediaBlobBytes = 0;
+  let mediaThumbnailBytes = 0;
+  let imagesStoreBytes = 0;
+  let legacyRecords = 0;
+
+  let primaryDb: IDBDatabase | null = null;
+  try {
+    primaryDb = await getDB();
+    const storeNames = Array.from(primaryDb.objectStoreNames);
+    for (const name of storeNames) {
+      const entry = await measureObjectStore(primaryDb, name, DB_NAME);
+      appStores.push(entry);
+      if (name === SESSIONS_STORE) sessionsStoreBytes = entry.bytes;
+      if (name === MEDIA_STORE) {
+        mediaBlobBytes = entry.blobBytes || 0;
+        mediaThumbnailBytes = entry.thumbnailBytes || 0;
+      }
+      if (name === IMAGES_STORE) {
+        imagesStoreBytes = entry.bytes;
+        legacyRecords = entry.count;
+      }
+    }
+    appIdbTotalBytes = appStores.reduce((sum, s) => sum + s.bytes, 0);
+    databases.push({
+      name: DB_NAME,
+      version: primaryDb.version,
+      stores: appStores,
+      totalBytes: appIdbTotalBytes,
+      isEstimate: appStores.some((s) => s.isEstimate),
+    });
+  } catch (err: any) {
+    databases.push({
+      name: DB_NAME,
+      stores: [],
+      totalBytes: 0,
+      isEstimate: true,
+      error: err?.message || "Failed to open primary IndexedDB",
+    });
+  }
+
+  if (typeof indexedDB !== "undefined" && typeof indexedDB.databases === "function") {
+    try {
+      const dbInfos = await indexedDB.databases();
+      for (const info of dbInfos) {
+        const dbName = info?.name;
+        if (!dbName || dbName === DB_NAME) continue;
+        const extDb = await openExternalDatabaseReadOnly(dbName);
+        if (!extDb) {
+          databases.push({
+            name: dbName,
+            version: info.version,
+            stores: [],
+            totalBytes: 0,
+            isEstimate: true,
+            error: "Unable to open read-only",
+          });
+          continue;
+        }
+        try {
+          const extStores: StoreAuditEntry[] = [];
+          for (const sName of Array.from(extDb.objectStoreNames)) {
+            extStores.push(await measureObjectStore(extDb, sName, dbName));
+          }
+          const extBytes = extStores.reduce((sum, s) => sum + s.bytes, 0);
+          otherIdbTotalBytes += extBytes;
+          databases.push({
+            name: dbName,
+            version: extDb.version,
+            stores: extStores,
+            totalBytes: extBytes,
+            isEstimate: true,
+          });
+        } finally {
+          try {
+            extDb.close();
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  const indexedDbTotalBytes = appIdbTotalBytes + otherIdbTotalBytes;
+
+  const cacheEntries: CacheBucketAuditEntry[] = [];
   let cacheStorageTotalBytes = 0;
+  let obsoleteCachesCount = 0;
 
   if (typeof caches !== "undefined") {
     try {
@@ -338,29 +682,46 @@ export async function auditBrowserStorage(label = "Storage Audit"): Promise<Stor
         const cache = await caches.open(name);
         const requests = await cache.keys();
         let bytes = 0;
+        let opaqueCount = 0;
+        let isEstimate = false;
         for (const req of requests) {
           try {
             const resp = await cache.match(req);
             if (!resp) continue;
+            if (resp.type === "opaque") {
+              opaqueCount++;
+              isEstimate = true;
+              continue;
+            }
             const lenHeader = resp.headers.get("content-length");
             if (lenHeader && Number(lenHeader) > 0) {
               bytes += Number(lenHeader);
             } else {
+              isEstimate = true;
               const b = await resp.clone().blob();
               bytes += b.size;
             }
-          } catch {}
+          } catch {
+            isEstimate = true;
+          }
         }
+        const isObsolete = isObsoleteCacheName(name);
+        if (isObsolete) obsoleteCachesCount++;
         cacheStorageTotalBytes += bytes;
         cacheEntries.push({
           name,
           count: requests.length,
           bytes,
           mb: Number((bytes / (1024 * 1024)).toFixed(2)),
+          opaqueCount,
+          isEstimate,
+          isObsolete,
         });
       }
     } catch {}
   }
+
+  const localStorageBytes = measureLocalStorageBytes();
 
   let browserEstimateUsageBytes = 0;
   let browserEstimateQuotaBytes = 0;
@@ -372,26 +733,111 @@ export async function auditBrowserStorage(label = "Storage Audit"): Promise<Stor
     } catch {}
   }
 
-  const report: StorageAuditReport = {
-    dbName: DB_NAME,
-    stores,
+  const breakdown = computeBrowserStorageBreakdown({
     indexedDbTotalBytes,
-    caches: cacheEntries,
     cacheStorageTotalBytes,
+    localStorageBytes,
     browserEstimateUsageBytes,
     browserEstimateQuotaBytes,
+  });
+
+  let duplicateRecords = 0;
+  let orphanedRecords = 0;
+  let unsyncedRecords = 0;
+  let failedUploadRecords = 0;
+  let localOnlyRecords = 0;
+  let expiredTempRecords = 0;
+  let mediaTotalBytes = 0;
+  let mediaTotalCount = 0;
+
+  if (primaryDb) {
+    try {
+      const [records, refs] = await Promise.all([
+        getAllMediaRecords(primaryDb),
+        collectReferencedMediaKeys(primaryDb),
+      ]);
+      mediaTotalCount = records.length;
+      const now = Date.now();
+      const maxTempAgeMs = limits.tempMaxAgeDays * 24 * 60 * 60 * 1000;
+      const seenFingerprints = new Set<string>();
+      for (const rec of records) {
+        const size = getMediaRecordSize(rec);
+        mediaTotalBytes += size;
+        const fingerprint = `${rec.blob?.size || 0}:${rec.mimeType || ""}:${rec.width || 0}x${rec.height || 0}`;
+        if (!rec.mediaId.startsWith("sha256:") || seenFingerprints.has(rec.mediaId)) {
+          duplicateRecords++;
+        } else if (rec.blob instanceof Blob && rec.blob.size > 0 && seenFingerprints.has(`fp:${fingerprint}`)) {
+          duplicateRecords++;
+        }
+        seenFingerprints.add(rec.mediaId);
+        seenFingerprints.add(`fp:${fingerprint}`);
+
+        const referenced = isMediaRecordReferenced(rec, refs);
+        if (rec.syncStatus === "unsynced") unsyncedRecords++;
+        else if (rec.syncStatus === "failed") failedUploadRecords++;
+        else if (rec.syncStatus === "local_only") localOnlyRecords++;
+
+        const isExpired =
+          (typeof rec.expiresAt === "number" && rec.expiresAt > 0 && rec.expiresAt <= now) ||
+          (Boolean(rec.temporary) && (rec.lastAccessedAt || rec.cachedAt || 0) < now - maxTempAgeMs);
+        if (isExpired && !referenced) expiredTempRecords++;
+
+        if (!referenced && !rec.temporary && rec.syncStatus !== "unsynced" && rec.syncStatus !== "failed") {
+          orphanedRecords++;
+        }
+      }
+    } catch {}
+  }
+
+  const report: StorageAuditReport = {
+    auditedAt: Date.now(),
+    dbName: DB_NAME,
+    databases,
+    stores: appStores,
+    indexedDbTotalBytes,
+    appIdbTotalBytes,
+    otherIdbTotalBytes,
+    sessionsStoreBytes,
+    mediaBlobBytes,
+    mediaThumbnailBytes,
+    imagesStoreBytes,
+    caches: cacheEntries,
+    cacheStorageTotalBytes,
+    localStorageBytes,
+    measuredTotalBytes: breakdown.measuredTotalBytes,
+    otherEstimatedBytes: breakdown.otherEstimatedBytes,
+    effectiveBrowserTotalBytes: breakdown.effectiveBrowserTotalBytes,
+    totalIsEstimate: breakdown.totalIsEstimate,
+    browserEstimateUsageBytes,
+    browserEstimateQuotaBytes,
+    percentOfQuota: breakdown.percentOfQuota,
+    health: {
+      duplicateRecords,
+      orphanedRecords,
+      unsyncedRecords,
+      failedUploadRecords,
+      localOnlyRecords,
+      expiredTempRecords,
+      legacyRecords,
+      obsoleteCachesCount,
+      migrationErrors: [...trackedMigrationErrors],
+      quotaErrors: [...trackedQuotaErrors],
+      overByteLimit: mediaTotalBytes > limits.maxBytes,
+      overEntryLimit: mediaTotalCount > limits.maxEntries,
+      cacheLimits: limits,
+    },
   };
 
-  console.groupCollapsed(
-    `[AdiStorageAudit] ${label} — IDB: ${(indexedDbTotalBytes / (1024 * 1024)).toFixed(2)} MB | CacheStorage: ${(cacheStorageTotalBytes / (1024 * 1024)).toFixed(2)} MB | Estimate: ${(browserEstimateUsageBytes / (1024 * 1024)).toFixed(2)} MB`
-  );
-  console.table(stores);
-  if (cacheEntries.length > 0) {
-    console.table(cacheEntries);
-  } else {
-    console.log("Cache Storage: (empty)");
+  lastAuditReport = report;
+
+  if (options?.logToConsole ?? import.meta.env.DEV) {
+    console.groupCollapsed(
+      `[AdiStorageAudit] ${label} — IDB: ${(indexedDbTotalBytes / (1024 * 1024)).toFixed(2)} MB | CacheStorage: ${(cacheStorageTotalBytes / (1024 * 1024)).toFixed(2)} MB | Estimate: ${(browserEstimateUsageBytes / (1024 * 1024)).toFixed(2)} MB`
+    );
+    console.table(appStores);
+    if (cacheEntries.length > 0) console.table(cacheEntries);
+    console.groupEnd();
   }
-  console.groupEnd();
 
   return report;
 }
@@ -403,7 +849,17 @@ export async function auditBrowserStorage(label = "Storage Audit"): Promise<Stor
 export async function storeDataUrlInMediaCache(
   dataUrl: string,
   options: { alias?: string; prompt?: string; skipDownscale?: boolean } = {}
-): Promise<{ mediaId: string; ref: string; reused: boolean; size: number; mimeType: string; width?: number; height?: number }> {
+): Promise<{
+  mediaId: string;
+  ref: string;
+  reused: boolean;
+  size: number;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  error?: string;
+  quotaExceeded?: boolean;
+}> {
   const rawBlob = dataUrlToBlobFast(dataUrl);
   const isImage = rawBlob.type.startsWith("image/") && !rawBlob.type.includes("svg");
   let activeBlob = rawBlob;
@@ -457,6 +913,11 @@ export async function cacheMediaBlobDeduped(
     height?: number;
     thumbnailBlob?: Blob | null;
     skipEviction?: boolean;
+    mediaKind?: MediaKind;
+    syncStatus?: MediaSyncStatus;
+    lastError?: string;
+    temporary?: boolean;
+    expiresAt?: number;
   } = {}
 ): Promise<{
   mediaId: string;
@@ -466,11 +927,16 @@ export async function cacheMediaBlobDeduped(
   mimeType: string;
   width?: number;
   height?: number;
+  error?: string;
+  quotaExceeded?: boolean;
 }> {
   const safeMime = options.mimeType || blob.type || "application/octet-stream";
+  const resolvedKind: MediaKind = options.mediaKind || classifyMediaKind(safeMime);
   const mediaId = await computeContentHashKey(blob);
   const cleanDownloadUrl = sanitizeDownloadUrlForStore(options.downloadURL);
   const now = Date.now();
+  let error: string | undefined;
+  let quotaExceeded = false;
 
   try {
     const db = await getDB();
@@ -489,15 +955,20 @@ export async function cacheMediaBlobDeduped(
       const mergedAliases = addAliasToRecord(existing.aliases, options.alias);
       const nextUrl = cleanDownloadUrl || sanitizeDownloadUrlForStore(existing.downloadURL);
       const nextPrompt = existing.prompt || options.prompt;
+      const nextSyncStatus: MediaSyncStatus | undefined =
+        options.syncStatus || (cleanDownloadUrl ? "synced" : existing.syncStatus);
+      const nextError = options.syncStatus === "synced" ? undefined : options.lastError ?? existing.lastError;
       const needsMetaUpdate =
         mergedAliases.length !== (existing.aliases?.length || 0) ||
         nextUrl !== (existing.downloadURL || "") ||
         nextPrompt !== existing.prompt ||
+        nextSyncStatus !== existing.syncStatus ||
+        nextError !== existing.lastError ||
         (!existing.thumbnailBlob && options.thumbnailBlob instanceof Blob) ||
         now - (existing.lastAccessedAt || 0) > 60_000;
 
       if (needsMetaUpdate) {
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
           try {
             const tx = db.transaction(MEDIA_STORE, "readwrite");
             const store = tx.objectStore(MEDIA_STORE);
@@ -506,6 +977,11 @@ export async function cacheMediaBlobDeduped(
               aliases: mergedAliases,
               downloadURL: nextUrl,
               prompt: nextPrompt,
+              mediaKind: existing.mediaKind || resolvedKind,
+              syncStatus: nextSyncStatus,
+              lastError: nextError,
+              temporary: options.temporary ?? existing.temporary,
+              expiresAt: options.expiresAt ?? existing.expiresAt,
               thumbnailBlob: existing.thumbnailBlob || options.thumbnailBlob || null,
               lastAccessedAt: now,
               size: existing.blob.size,
@@ -514,11 +990,12 @@ export async function cacheMediaBlobDeduped(
             };
             const req = store.put(updated);
             req.onsuccess = () => resolve();
-            req.onerror = () => resolve();
-          } catch {
-            resolve();
+            req.onerror = () => reject(req.error);
+          } catch (e) {
+            reject(e);
           }
         });
+        invalidateBrowserStorageAuditCache();
       }
 
       return {
@@ -532,7 +1009,6 @@ export async function cacheMediaBlobDeduped(
       };
     }
 
-    // Generate compact 256px WebP/JPEG thumbnail for images (~15 KB)
     let thumbBlob: Blob | null = options.thumbnailBlob ?? null;
     if (!thumbBlob && safeMime.startsWith("image/") && !safeMime.includes("svg")) {
       thumbBlob = await createThumbnailBlob(blob);
@@ -543,6 +1019,7 @@ export async function cacheMediaBlobDeduped(
       blob,
       thumbnailBlob: thumbBlob,
       mimeType: safeMime,
+      mediaKind: resolvedKind,
       size: blob.size,
       width: options.width,
       height: options.height,
@@ -551,6 +1028,10 @@ export async function cacheMediaBlobDeduped(
       prompt: options.prompt,
       cachedAt: now,
       lastAccessedAt: now,
+      syncStatus: options.syncStatus || (cleanDownloadUrl ? "synced" : "local_only"),
+      lastError: options.lastError,
+      temporary: options.temporary,
+      expiresAt: options.expiresAt,
     };
 
     await new Promise<void>((resolve, reject) => {
@@ -559,11 +1040,19 @@ export async function cacheMediaBlobDeduped(
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
+    invalidateBrowserStorageAuditCache();
 
     if (!options.skipEviction) {
       enforceMediaCacheLimit().catch(() => {});
     }
-  } catch (err) {
+  } catch (err: any) {
+    quotaExceeded = isQuotaExceededError(err);
+    error = err?.message || String(err);
+    if (quotaExceeded) {
+      recordTrackedError(trackedQuotaErrors, `Browser storage quota exceeded while caching ${mediaId.slice(0, 18)}`);
+    } else {
+      recordTrackedError(trackedMigrationErrors, `Cache write failed (${mediaId.slice(0, 18)}): ${error}`);
+    }
     console.warn("[IndexedDB] Media blob dedup cache error:", err);
   }
 
@@ -575,13 +1064,63 @@ export async function cacheMediaBlobDeduped(
     mimeType: safeMime,
     width: options.width,
     height: options.height,
+    error,
+    quotaExceeded,
   };
+}
+
+/**
+ * Updates sync status metadata (and optional remote URL / error) for an existing `media_cache` record.
+ */
+export async function markMediaSyncStatus(
+  idOrRef: string,
+  syncStatus: MediaSyncStatus,
+  options?: { downloadURL?: string; lastError?: string }
+): Promise<boolean> {
+  if (!idOrRef) return false;
+  const cleanKey = extractMediaId(idOrRef);
+  try {
+    const db = await getDB();
+    return await new Promise<boolean>((resolve) => {
+      try {
+        const tx = db.transaction(MEDIA_STORE, "readwrite");
+        const store = tx.objectStore(MEDIA_STORE);
+        const req = store.get(cleanKey);
+        req.onsuccess = () => {
+          const rec = req.result as MediaCacheRecord | undefined;
+          if (!rec) {
+            resolve(false);
+            return;
+          }
+          const cleanUrl = sanitizeDownloadUrlForStore(options?.downloadURL);
+          const updated: MediaCacheRecord = {
+            ...rec,
+            syncStatus,
+            downloadURL: cleanUrl || rec.downloadURL,
+            lastError: syncStatus === "synced" ? undefined : options?.lastError ?? rec.lastError,
+            lastAccessedAt: Date.now(),
+          };
+          const putReq = store.put(updated);
+          putReq.onsuccess = () => {
+            invalidateBrowserStorageAuditCache();
+            resolve(true);
+          };
+          putReq.onerror = () => resolve(false);
+        };
+        req.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Replaces any inline base64 data URLs inside a session's messages with compact
  * `idb-media:sha256:<hex>` references, storing each unique binary Blob ONCE in `media_cache`.
- * Never throws or drops a reference if conversion fails.
+ * On failure, preserves the original data URL and records the migration error instead of losing data.
  */
 async function externalizeSessionInlineMedia(session: ChatSession): Promise<ChatSession> {
   if (!session.messages || session.messages.length === 0) return session;
@@ -591,12 +1130,22 @@ async function externalizeSessionInlineMedia(session: ChatSession): Promise<Chat
     if (!val || !isInlineMediaDataUrl(val)) return val;
     try {
       const stored = await storeDataUrlInMediaCache(val, { alias: aliasPrefix });
-      if (stored.ref) {
-        changed = true;
-        return stored.ref;
+      if (stored.error || !stored.ref) {
+        recordTrackedError(
+          trackedMigrationErrors,
+          `Preserved inline media (${aliasPrefix}): ${stored.error || "cache write failed"}`
+        );
+        return val;
       }
-    } catch {}
-    return val;
+      changed = true;
+      return stored.ref;
+    } catch (err: any) {
+      recordTrackedError(
+        trackedMigrationErrors,
+        `Preserved inline media (${aliasPrefix}): ${err?.message || String(err)}`
+      );
+      return val;
+    }
   };
 
   const nextMessages: Message[] = [];
@@ -844,7 +1393,12 @@ export async function saveSessionToIndexedDB(session: ChatSession, userId?: stri
         putReq.onerror = () => reject(putReq.error);
       };
     });
-  } catch (err) {
+  } catch (err: any) {
+    if (isQuotaExceededError(err)) {
+      recordTrackedError(trackedQuotaErrors, `Quota exceeded saving session ${session.id}`);
+    } else {
+      recordTrackedError(trackedMigrationErrors, `Session IDB save failed (${session.id}): ${err?.message || String(err)}`);
+    }
     console.warn("[IndexedDB] Falling back to localStorage for single session:", err);
     try {
       const key = `adi_session_${userId || "local"}_${session.id}`;
@@ -858,7 +1412,11 @@ export async function saveSessionToIndexedDB(session: ChatSession, userId?: stri
         originalImageForEdit: isInlineMediaDataUrl(m.originalImageForEdit) ? undefined : m.originalImageForEdit,
       }));
       localStorage.setItem(key, JSON.stringify(lite));
-    } catch {}
+    } catch (lsErr: any) {
+      if (isQuotaExceededError(lsErr)) {
+        recordTrackedError(trackedQuotaErrors, `localStorage quota exceeded saving session ${session.id}`);
+      }
+    }
   }
 }
 
@@ -1300,58 +1858,64 @@ async function getAllMediaRecords(db: IDBDatabase): Promise<MediaCacheRecord[]> 
  * evicting oldest-first and NEVER evicting an item referenced by a saved session.
  */
 export async function enforceMediaCacheLimit(
-  maxEntries: number = MAX_MEDIA_CACHE_ENTRIES,
-  maxBytes: number = MAX_MEDIA_CACHE_BYTES
-): Promise<{ deletedCount: number; freedBytes: number }> {
+  maxEntries?: number,
+  maxBytes?: number
+): Promise<{ deletedCount: number; freedBytes: number; protectedSkippedCount: number; expiredRemoved: number }> {
   let deletedCount = 0;
   let freedBytes = 0;
+  let protectedSkippedCount = 0;
+  let expiredRemoved = 0;
 
   try {
+    const baseLimits = getMediaCacheLimits();
+    const effectiveLimits: MediaCacheLimitsConfig = sanitizeLimitsConfig({
+      ...baseLimits,
+      maxEntries: maxEntries ?? baseLimits.maxEntries,
+      maxBytes: maxBytes ?? baseLimits.maxBytes,
+    });
     const db = await getDB();
     const [records, refs] = await Promise.all([
       getAllMediaRecords(db),
       collectReferencedMediaKeys(db),
     ]);
 
-    let totalBytes = records.reduce((sum, r) => sum + getMediaRecordSize(r), 0);
-    let totalCount = records.length;
+    const evictable = records.map((rec) => ({
+      mediaId: rec.mediaId,
+      size: getMediaRecordSize(rec),
+      mediaKind: rec.mediaKind || classifyMediaKind(rec.mimeType || rec.blob?.type),
+      syncStatus: rec.syncStatus,
+      downloadURL: rec.downloadURL,
+      temporary: rec.temporary,
+      expiresAt: rec.expiresAt,
+      lastAccessedAt: rec.lastAccessedAt || rec.cachedAt || 0,
+      cachedAt: rec.cachedAt || 0,
+      isReferenced: isMediaRecordReferenced(rec, refs),
+    }));
 
-    if (totalCount <= maxEntries && totalBytes <= maxBytes) {
-      return { deletedCount: 0, freedBytes: 0 };
-    }
+    const selection = selectEvictionCandidates(evictable, effectiveLimits, Date.now());
+    protectedSkippedCount = selection.protectedSkipped;
+    expiredRemoved = selection.expiredRemoved;
 
-    // Oldest accessed first
-    const evictCandidates = records
-      .filter((r) => !isMediaRecordReferenced(r, refs))
-      .sort((a, b) => (a.lastAccessedAt || a.cachedAt || 0) - (b.lastAccessedAt || b.cachedAt || 0));
-
-    const toDelete: MediaCacheRecord[] = [];
-    for (const rec of evictCandidates) {
-      if (totalCount <= maxEntries && totalBytes <= maxBytes) break;
-      toDelete.push(rec);
-      totalCount--;
-      totalBytes -= getMediaRecordSize(rec);
-    }
-
-    if (toDelete.length > 0) {
+    if (selection.toDelete.length > 0) {
       await new Promise<void>((resolve) => {
         const tx = db.transaction(MEDIA_STORE, "readwrite");
         const store = tx.objectStore(MEDIA_STORE);
-        for (const rec of toDelete) {
-          store.delete(rec.mediaId);
-          revokeCachedObjectUrls(rec.mediaId);
+        for (const item of selection.toDelete) {
+          store.delete(item.mediaId);
+          revokeCachedObjectUrls(item.mediaId);
           deletedCount++;
-          freedBytes += getMediaRecordSize(rec);
+          freedBytes += item.size;
         }
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       });
+      invalidateBrowserStorageAuditCache();
     }
   } catch (err) {
     console.warn("[IndexedDB] Eviction limit notice:", err);
   }
 
-  return { deletedCount, freedBytes };
+  return { deletedCount, freedBytes, protectedSkippedCount, expiredRemoved };
 }
 
 /**
@@ -1509,9 +2073,13 @@ async function migrateLegacyImagesStore(
             deleteIds.push(row.id);
             deleted++;
             freedBytes += Math.max(0, rowBytes - (stored.reused ? 0 : stored.size));
+          } else {
+            recordTrackedError(trackedMigrationErrors, `Legacy image ${row.id} kept (verification failed)`);
           }
         }
-      } catch {}
+      } catch (err: any) {
+        recordTrackedError(trackedMigrationErrors, `Legacy image ${row.id} migration failed: ${err?.message || String(err)}`);
+      }
     } else if (row.blob instanceof Blob) {
       try {
         const stored = await cacheMediaBlobDeduped(row.blob, {
@@ -1520,13 +2088,17 @@ async function migrateLegacyImagesStore(
           mimeType: row.blob.type || "image/webp",
           skipEviction: true,
         });
-        if (stored.mediaId) {
+        if (stored.mediaId && !stored.error) {
           migrated++;
           deleteIds.push(row.id);
           deleted++;
           freedBytes += Math.max(0, rowBytes - (stored.reused ? 0 : stored.size));
+        } else {
+          recordTrackedError(trackedMigrationErrors, `Legacy blob ${row.id} kept: ${stored.error || "write failed"}`);
         }
-      } catch {}
+      } catch (err: any) {
+        recordTrackedError(trackedMigrationErrors, `Legacy blob ${row.id} migration failed: ${err?.message || String(err)}`);
+      }
     } else if (options.dropUnreferenced || !dataUrl) {
       deleteIds.push(row.id);
       deleted++;
@@ -1552,74 +2124,94 @@ async function migrateLegacyImagesStore(
 }
 
 /**
- * Deletes redundant runtime Cache Storage entries (like `adi-images-cache`) while
- * preserving `workbox-precache-*` app shell & font caches so offline boot keeps working.
+ * Deletes obsolete/redundant runtime Cache Storage buckets (like `adi-images-cache`,
+ * `adi-media-cache`, old `adi-runtime-*`) while preserving active Workbox precache
+ * and font caches so offline boot keeps working.
  */
-async function clearRedundantCacheStorage(): Promise<{ entriesRemoved: number; freedBytes: number }> {
+async function clearRedundantCacheStorage(): Promise<{
+  entriesRemoved: number;
+  freedBytes: number;
+  cachesRemoved: number;
+}> {
   let entriesRemoved = 0;
   let freedBytes = 0;
-  if (typeof caches === "undefined") return { entriesRemoved, freedBytes };
+  let cachesRemoved = 0;
+  if (typeof caches === "undefined") return { entriesRemoved, freedBytes, cachesRemoved };
 
   try {
     const names = await caches.keys();
     for (const name of names) {
-      if (name.startsWith("workbox-precache")) continue;
-      if (name.includes("images-cache") || name.startsWith("adi-runtime-") || name === "adi-media-cache") {
-        const cache = await caches.open(name);
-        const keys = await cache.keys();
-        for (const req of keys) {
-          try {
-            const resp = await cache.match(req);
-            if (resp) {
-              const len = Number(resp.headers.get("content-length") || 0);
-              if (len > 0) freedBytes += len;
-              else freedBytes += (await resp.clone().blob()).size;
-            }
-          } catch {}
-          entriesRemoved++;
-        }
-        await caches.delete(name);
+      if (!isObsoleteCacheName(name)) continue;
+      const cache = await caches.open(name);
+      const keys = await cache.keys();
+      for (const req of keys) {
+        try {
+          const resp = await cache.match(req);
+          if (resp && resp.type !== "opaque") {
+            const len = Number(resp.headers.get("content-length") || 0);
+            if (len > 0) freedBytes += len;
+            else freedBytes += (await resp.clone().blob()).size;
+          }
+        } catch {}
+        entriesRemoved++;
       }
+      const deleted = await caches.delete(name);
+      if (deleted) cachesRemoved++;
     }
   } catch {}
 
-  return { entriesRemoved, freedBytes };
+  return { entriesRemoved, freedBytes, cachesRemoved };
 }
 
 /**
- * TASK 5 — Full "Clean Cache" implementation:
- * Removes duplicate records, unreferenced media, expired cache entries, legacy
- * `images_cache` duplicates, and redundant Cache Storage entries while NEVER
- * deleting any image referenced by a saved session.
+ * Full "Clean Cache" implementation:
+ * Removes duplicate records, unreferenced synced media, expired temporary entries,
+ * verified legacy `images_cache` copies, and obsolete Cache Storage buckets while
+ * NEVER deleting session-referenced, unsynced, failed-upload, or local-only media.
  */
 export async function runFullCacheCleanup(
   maxAgeDays: number = DEFAULT_CACHE_MAX_AGE_DAYS
 ): Promise<CacheCleanupResult> {
+  const beforeAudit = await auditBrowserStorage("Pre-Cleanup", { logToConsole: false });
   const before = await getIndexedDbMediaUsage();
   const db = await getDB();
   const refs = await collectReferencedMediaKeys(db);
 
-  // 1. Migrate & purge duplicate/unreferenced legacy `images_cache`
   const legacyRes = await migrateLegacyImagesStore(db, refs, { dropUnreferenced: true });
-
-  // 2. Deduplicate `media_cache` by content hash
   const dedupRes = await deduplicateMediaStoreInternal(db);
-
-  // 2b. Downscale any oversized image Blobs (>500 KB) still sitting in `media_cache`
   const downscaleRes = await downscaleOversizedMediaBlobs(db);
 
-  // 3. Remove unreferenced media & expired entries (> maxAgeDays, never referenced)
   const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
   const records = await getAllMediaRecords(db);
   let unreferencedRemoved = 0;
   let expiredRemoved = 0;
+  let protectedSkippedCount = 0;
   let prunedBytes = 0;
   const toDelete: string[] = [];
 
   for (const rec of records) {
-    if (isMediaRecordReferenced(rec, refs)) continue;
+    const referenced = isMediaRecordReferenced(rec, refs);
+    const protectedRec = isCacheRecordProtected({
+      mediaId: rec.mediaId,
+      size: getMediaRecordSize(rec),
+      mediaKind: rec.mediaKind || classifyMediaKind(rec.mimeType || rec.blob?.type),
+      syncStatus: rec.syncStatus,
+      downloadURL: rec.downloadURL,
+      temporary: rec.temporary,
+      expiresAt: rec.expiresAt,
+      lastAccessedAt: rec.lastAccessedAt || rec.cachedAt || 0,
+      cachedAt: rec.cachedAt || 0,
+      isReferenced: referenced,
+    });
+    if (protectedRec) {
+      protectedSkippedCount++;
+      continue;
+    }
     const ts = rec.lastAccessedAt || rec.cachedAt || 0;
-    if (ts < cutoff) {
+    const isExpired =
+      (typeof rec.expiresAt === "number" && rec.expiresAt > 0 && rec.expiresAt <= Date.now()) ||
+      ts < cutoff;
+    if (isExpired) {
       expiredRemoved++;
     } else {
       unreferencedRemoved++;
@@ -1643,30 +2235,45 @@ export async function runFullCacheCleanup(
     });
   }
 
-  // 4. Enforce 100 entries / 50 MB cap
   const evictRes = await enforceMediaCacheLimit();
-
-  // 5. Clear redundant Cache Storage entries (leaving workbox-precache intact)
   const swRes = await clearRedundantCacheStorage();
 
+  invalidateBrowserStorageAuditCache();
   const after = await getIndexedDbMediaUsage();
+  const afterAudit = await auditBrowserStorage("Post-Cleanup", { logToConsole: false });
+
   const idbFreed = Math.max(
     before.bytes - after.bytes,
     legacyRes.freedBytes + dedupRes.freedBytes + downscaleRes.freedBytes + prunedBytes + evictRes.freedBytes
   );
   const totalFreed = idbFreed + swRes.freedBytes;
+  const beforeBrowserBytes = beforeAudit?.effectiveBrowserTotalBytes ?? before.totalIdbBytes;
+  const afterBrowserBytes = afterAudit?.effectiveBrowserTotalBytes ?? after.totalIdbBytes;
+  const totalBrowserFreedBytes = Math.max(totalFreed, beforeBrowserBytes - afterBrowserBytes);
 
   return {
-    deletedCount: legacyRes.deleted + dedupRes.duplicatesRemoved + unreferencedRemoved + expiredRemoved + evictRes.deletedCount + swRes.entriesRemoved,
+    deletedCount:
+      legacyRes.deleted +
+      dedupRes.duplicatesRemoved +
+      unreferencedRemoved +
+      expiredRemoved +
+      evictRes.deletedCount +
+      swRes.entriesRemoved,
     freedBytes: totalFreed,
     duplicatesRemoved: dedupRes.duplicatesRemoved,
     unreferencedRemoved,
-    expiredRemoved,
+    expiredRemoved: expiredRemoved + evictRes.expiredRemoved,
     legacyImagesRemoved: legacyRes.deleted,
     cacheStorageEntriesRemoved: swRes.entriesRemoved,
     cacheStorageFreedBytes: swRes.freedBytes,
+    obsoleteCachesRemoved: swRes.cachesRemoved,
+    protectedSkippedCount,
+    migrationErrors: [...trackedMigrationErrors],
     beforeBytes: before.bytes,
     afterBytes: after.bytes,
+    beforeBrowserBytes,
+    afterBrowserBytes,
+    totalBrowserFreedBytes,
   };
 }
 

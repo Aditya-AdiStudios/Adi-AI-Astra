@@ -2,6 +2,7 @@ import React from "react";
 import { Eye, Pin, PinOff, Trash2 } from "lucide-react";
 import {
   SKILL_CATEGORY_LABELS,
+  SKILL_EXPERTISE_LABELS,
   type SkillDefinition,
 } from "../types/skills";
 import { SkillIcon } from "./skillIcons";
@@ -72,7 +73,7 @@ export const SkillCard: React.FC<SkillCardProps> = ({
             <div className="min-w-0">
               <div className={`text-sm font-bold truncate ${titleText}`}>{skill.name}</div>
               <div className={`text-[11px] truncate ${mutedText}`}>
-                {SKILL_CATEGORY_LABELS[skill.category]} · v{skill.version}
+                {skill.subCategory || SKILL_CATEGORY_LABELS[skill.category]} · v{skill.version}
               </div>
             </div>
           </div>
@@ -107,19 +108,35 @@ export const SkillCard: React.FC<SkillCardProps> = ({
           <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${sourceBadge.cls}`}>
             {sourceBadge.label}
           </span>
-          <span
-            className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
-              isEnabled
-                ? isDarkMode
-                  ? "bg-emerald-500/15 text-emerald-300"
-                  : "bg-emerald-100 text-emerald-700"
-                : isDarkMode
-                ? "bg-white/10 text-zinc-400"
-                : "bg-slate-200 text-slate-600"
-            }`}
-          >
-            {isEnabled ? "Enabled" : "Disabled"}
-          </span>
+          {skill.isNewV3 && (
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                isDarkMode
+                  ? "bg-gradient-to-r from-blue-500/20 to-pink-500/20 text-pink-200 border border-pink-400/25"
+                  : "bg-gradient-to-r from-blue-50 to-pink-50 text-pink-700 border border-pink-200"
+              }`}
+            >
+              New in 3.0
+            </span>
+          )}
+          {skill.expertiseLevel && (
+            <span
+              className={`text-[10px] font-medium px-2 py-0.5 rounded-md ${
+                isDarkMode ? "bg-white/5 text-zinc-300" : "bg-slate-100 text-slate-700"
+              }`}
+            >
+              {SKILL_EXPERTISE_LABELS[skill.expertiseLevel]}
+            </span>
+          )}
+          {!isEnabled && (
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                isDarkMode ? "bg-white/10 text-zinc-400" : "bg-slate-200 text-slate-600"
+              }`}
+            >
+              Disabled
+            </span>
+          )}
           {isPinned && (
             <span
               className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${

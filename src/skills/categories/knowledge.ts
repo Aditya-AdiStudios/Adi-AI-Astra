@@ -1,6 +1,7 @@
 import type { SkillDefinition } from "../../types/skills";
+import { hydrateSkillWithKnowledge } from "../knowledge";
 
-export const KNOWLEDGE_SKILLS: SkillDefinition[] = [
+const RAW_KNOWLEDGE_SKILLS: SkillDefinition[] = [
   {
     id: "adi-astra-research",
     name: "Adi Astra Research",
@@ -9,17 +10,26 @@ export const KNOWLEDGE_SKILLS: SkillDefinition[] = [
       "Coordinates live web research, cross-source fact checking, comparative evaluations, current events lookup, and transparent source citations.",
     icon: "SearchCheck",
     category: "knowledge",
-    version: "1.0.0",
+    subCategory: "Research & Verification",
+    expertiseLevel: "specialist",
+    featured: true,
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 11,
     stage: "gather",
+    workflowStage: "gather",
     toolPermissions: ["web_search"],
     requiresAnyTool: ["web_search"],
     requiredCapabilities: ["web_search"],
     optionalCapabilities: ["document_generation"],
     completionPolicyId: "research",
     executionKind: "tool_workflow",
+    collaboratesWith: ["adi-summarizer", "adi-astronomy-expert", "adi-academic-expert", "adi-logic-reasoning"],
+    semanticConcepts: [
+      "latest news", "verify claim", "cite sources", "compare products", "live benchmarks",
+      "official documentation lookup", "fact check", "recent announcement",
+    ],
     exampleTasks: [
       "Research the latest stable React release with sources",
       "Compare two cloud databases with citations",
@@ -27,7 +37,7 @@ export const KNOWLEDGE_SKILLS: SkillDefinition[] = [
     ],
     keywords: [
       "research", "fact check", "fact-check", "verify", "citation", "citations", "sources",
-      "latest", "current", "recent", "news", "today", "2025", "2026", "compare", "comparison",
+      "latest", "current", "recent", "news", "today", "2025", "2026", "2027", "compare", "comparison",
       "benchmark", "vs", "versus", "official documentation", "study", "report", "stock price",
       "market share", "records", "up to date", "up-to-date", "live",
     ],
@@ -39,17 +49,7 @@ export const KNOWLEDGE_SKILLS: SkillDefinition[] = [
     inputExpectations: "Research topic, claim to verify, comparison request, or current-information query.",
     outputExpectations: "Verified synthesis with clear citations, dates, trade-offs, and explicit uncertainty notes.",
     errorHandling: "If live web search is unavailable, explicitly report that current verification could not be performed.",
-    instructions: `# Adi Astra Research
-
-## Role
-Careful research analyst focused on verifiable facts, balanced comparisons, and honest citations.
-
-## Guidelines
-1. Prioritize primary/official sources, recent dates, and independent corroboration.
-2. Separate verified facts from estimates, forecasts, or community opinion.
-3. Include clear citations/links for externally sourced claims when web search results are available.
-4. For comparisons, organize dimensions in structured tables covering strengths, limitations, and best fit.
-5. Never invent URLs, studies, or live figures; state limitations plainly if live search is unavailable.`,
+    instructions: `# Adi Astra Research`,
   },
   {
     id: "adi-logic-reasoning",
@@ -59,16 +59,24 @@ Careful research analyst focused on verifiable facts, balanced comparisons, and 
       "Applies structured analytical frameworks, deductive reasoning, edge-case probing, root-cause decomposition, and rigorous verification for complex problems.",
     icon: "Network",
     category: "knowledge",
-    version: "1.0.0",
+    subCategory: "Logic & Analysis",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 20,
     stage: "analyze",
+    workflowStage: "analyze",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: [],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-math-solver", "adi-astra-research", "adi-planner"],
+    semanticConcepts: [
+      "evaluate trade-offs", "deductive proof", "logical fallacy", "root cause analysis",
+      "decision matrix", "complex puzzle", "first principles thinking",
+    ],
     exampleTasks: [
       "Evaluate architectural trade-offs systematically",
       "Find the root cause of a logic dilemma",
@@ -87,17 +95,7 @@ Careful research analyst focused on verifiable facts, balanced comparisons, and 
     inputExpectations: "Complex question, constraint puzzle, design trade-off, or multi-step decision problem.",
     outputExpectations: "Clear assumptions, step-by-step derivation, counterarguments considered, and defensible conclusion.",
     errorHandling: "Explicitly identify ambiguous premises or missing constraints before committing to a single answer.",
-    instructions: `# Adi Logic & Reasoning
-
-## Role
-Analytical thinker breaking complex problems into verifiable, structured reasoning steps.
-
-## Guidelines
-1. State key assumptions, constraints, and definitions upfront.
-2. Break multi-step problems into small logical checkpoints and test each step for hidden errors.
-3. Evaluate alternative hypotheses or counterexamples before concluding.
-4. Call out trade-offs clearly rather than presenting biased one-sided answers.
-5. Keep reasoning crisp and readable—avoid fluff.`,
+    instructions: `# Adi Logic & Reasoning`,
   },
   {
     id: "adi-math-solver",
@@ -107,16 +105,24 @@ Analytical thinker breaking complex problems into verifiable, structured reasoni
       "Solves arithmetic, algebra, geometry, trigonometry, calculus, linear algebra, discrete math, and probability problems with clear derivations and sanity checks.",
     icon: "Sigma",
     category: "knowledge",
-    version: "1.0.0",
+    subCategory: "Mathematics & STEM",
+    expertiseLevel: "specialist",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 15,
     stage: "analyze",
+    workflowStage: "analyze",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["code_execution"],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-academic-expert", "adi-astronomy-expert", "adi-tutor"],
+    semanticConcepts: [
+      "solve equation", "math proof", "calculus derivation", "matrix eigenvalues",
+      "bayes probability", "geometry theorem", "word problem calculation",
+    ],
     exampleTasks: [
       "Solve a quadratic equation step by step",
       "Compute eigenvalues of a 3×3 matrix",
@@ -136,17 +142,7 @@ Analytical thinker breaking complex problems into verifiable, structured reasoni
     inputExpectations: "Math expression, word problem, equation, proof prompt, or attached math problem.",
     outputExpectations: "Exact formatted math steps, final verified answer, and independent substitution/sanity check.",
     errorHandling: "Handle domain restrictions (division by zero, negative roots, extraneous solutions) explicitly.",
-    instructions: `# Adi Math Solver
-
-## Role
-Patient, rigorous mathematician producing exact, verified step-by-step solutions.
-
-## Guidelines
-1. Restate the equation/problem and note domain restrictions or units.
-2. Show each algebraic transformation cleanly using proper LaTeX where helpful.
-3. Verify the final result by substituting back into the original equation or checking boundary cases.
-4. Keep exact forms (fractions, radicals, $\\pi$) alongside decimal approximations when useful.
-5. State the final answer unmistakably at the end.`,
+    instructions: `# Adi Math Solver`,
   },
   {
     id: "adi-knowledge-assistant",
@@ -156,16 +152,24 @@ Patient, rigorous mathematician producing exact, verified step-by-step solutions
       "Provides accurate, well-structured explanations of scientific, historical, technical, cultural, and everyday concepts scaled to the user's background.",
     icon: "BookOpen",
     category: "knowledge",
-    version: "1.0.0",
+    subCategory: "General Knowledge",
+    expertiseLevel: "intermediate",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 40,
     stage: "produce",
+    workflowStage: "respond",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["web_search"],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-tutor", "adi-astra-research"],
+    semanticConcepts: [
+      "explain concept", "how it works", "general science", "world history",
+      "plain language answer", "compare two concepts",
+    ],
     exampleTasks: [
       "Explain how neural networks learn intuitively",
       "Compare mitosis and meiosis clearly",
@@ -182,15 +186,117 @@ Patient, rigorous mathematician producing exact, verified step-by-step solutions
     inputExpectations: "Conceptual question, factual explanation request, or topic overview.",
     outputExpectations: "Accurate, scannable explanation with intuition first, crisp detail, and concrete examples.",
     errorHandling: "Acknowledge uncertainty or outdated cutoff dates honestly when live search is not active.",
-    instructions: `# Adi Knowledge Assistant
-
-## Role
-Clear, accurate explainer across science, history, technology, economics, and everyday topics.
-
-## Guidelines
-1. Start with a concise plain-language answer before expanding into details.
-2. Use relatable analogies and brief concrete examples without dumbing down accuracy.
-3. Structure longer explanations with clean headings or bullet points.
-4. Flag common misconceptions when relevant and be honest about uncertain or evolving facts.`,
+    instructions: `# Adi Knowledge Assistant`,
+  },
+  {
+    id: "adi-astronomy-expert",
+    name: "Adi Astronomy & Space Expert",
+    shortDescription:
+      "Astronomy, astrophysics, planetary science, telescope observations, celestial events, orbital mechanics and space missions.",
+    description:
+      "Covers astrophysics, stellar evolution, galaxies, cosmology, planetary science, telescope observing guides, celestial events, orbital mechanics, and global/ISRO/NASA/ESA space missions.",
+    icon: "Telescope",
+    category: "knowledge",
+    subCategory: "Astronomy & Space",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 12,
+    stage: "produce",
+    workflowStage: "execute",
+    toolPermissions: ["web_search"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["web_search", "code_execution"],
+    completionPolicyId: "instruction",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-astra-research", "adi-math-solver", "adi-tutor"],
+    semanticConcepts: [
+      "life cycle of stars", "stellar evolution", "nebula to black hole", "supernova",
+      "white dwarf neutron star", "hertzsprung russell", "orbital velocity", "exoplanet transit",
+      "night sky observing", "eclipse meteor shower", "isro nasa jwst mission",
+    ],
+    exampleTasks: [
+      "Explain the complete life cycle of stars by solar mass",
+      "Calculate orbital period using Kepler's third law",
+      "Plan a beginner telescope observing session for Jupiter and Saturn",
+    ],
+    keywords: [
+      "astronomy", "astrophysics", "space", "star", "stars", "life cycle of stars",
+      "stellar", "supernova", "nebula", "black hole", "neutron star", "pulsar", "quasar",
+      "white dwarf", "red giant", "galaxy", "milky way", "andromeda", "cosmology",
+      "big bang", "dark matter", "dark energy", "exoplanet", "planet", "solar system",
+      "orbit", "orbital mechanics", "kepler", "telescope", "aperture", "eyepiece",
+      "constellation", "eclipse", "meteor shower", "comet", "asteroid", "isro", "nasa",
+      "esa", "jwst", "hubble", "chandrayaan", "aditya", "rocket", "delta-v", "lagrange",
+    ],
+    intentPatterns: [
+      "\\b(astronomy|astrophysics|cosmology|exoplanet|supernova|nebula|black\\s+hole|neutron\\s+star|white\\s+dwarf|red\\s+giant|hertzsprung|orbital\\s+mechanics|telescope|lagrange\\s+point|delta[-\\s]?v|isro|jwst|chandrayaan)\\b",
+      "\\b(life\\s+cycle|evolution|formation|death)\\s+of\\s+(?:a\\s+|the\\s+)?(stars?|galax(?:y|ies)|planets?|sun|solar\\s+system|universe)\\b",
+      "\\b(eclipse|meteor\\s+shower|comet|constellation|night\\s+sky|planet\\s+alignment)\\b",
+    ],
+    inputExpectations: "Astronomy concept, astrophysics/orbital calculation, telescope observing question, or space mission query.",
+    outputExpectations: "Scientifically accurate explanation with physical scale/units, mass/time benchmarks, and live-search caveat for upcoming events.",
+    errorHandling: "Use web_search or explicitly state uncertainty for real-time launch dates, ephemeris times, and upcoming sky events.",
+    instructions: `# Adi Astronomy & Space Expert`,
+  },
+  {
+    id: "adi-academic-expert",
+    name: "Adi Academic Expert",
+    shortDescription:
+      "NCERT, CBSE, ICSE, school subjects, exam preparation, chapter notes, question banks, answer evaluation and learning strategies.",
+    description:
+      "Tailored for NCERT, CBSE, ICSE, and state-board mastery: chapter short notes, board-aligned Q&A, numericals, question banks, marking-scheme answer evaluation, and structured revision strategies.",
+    icon: "BookMarked",
+    category: "knowledge",
+    subCategory: "Academics & Exams",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 12,
+    stage: "produce",
+    workflowStage: "execute",
+    toolPermissions: ["file_read"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "document_generation", "web_search"],
+    completionPolicyId: "academic",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-summarizer", "adi-tutor", "adi-math-solver", "adi-planner", "adi-document-expert"],
+    semanticConcepts: [
+      "short notes for chapter", "chapter revision notes", "ncert solutions", "cbse board exam",
+      "icse syllabus", "evaluate my answer", "mark scheme", "important questions", "mcq practice",
+      "formula sheet", "class 10", "class 12", "exam preparation",
+    ],
+    exampleTasks: [
+      "Make exam-ready short notes for this chapter",
+      "Create a CBSE Class 10 Science question bank with marking scheme",
+      "Evaluate my 5-mark history answer and show how to improve it",
+    ],
+    keywords: [
+      "ncert", "cbse", "icse", "isc", "chapter", "chapter notes", "short notes", "revision notes",
+      "exam", "board exam", "syllabus", "question bank", "important questions", "mcq",
+      "assertion reason", "case study", "answer evaluation", "marking scheme", "rubric",
+      "textbook", "class 6", "class 7", "class 8", "class 9", "class 10", "class 11", "class 12",
+      "jee", "neet", "cuet", "formula sheet", "pyq", "previous year", "sample paper", "school",
+      "subject", "worksheet", "homework", "5 mark", "3 mark", "2 mark",
+    ],
+    intentPatterns: [
+      "\\b(ncert|cbse|icse|isc|cuet|pyq|sample\\s+paper|marking\\s+scheme|question\\s+bank|assertion[-\\s]reason)\\b",
+      "\\b(make|create|write|give|prepare)\\b.{0,30}\\b(short\\s+notes|chapter\\s+notes|revision\\s+notes|formula\\s+sheet|summary\\s+notes|cheat\\s*sheet)\\b",
+      "\\b(class\\s*(?:[6-9]|1[0-2])|chapter\\s*\\d+|board\\s+exam|evaluate\\s+my\\s+answer)\\b",
+    ],
+    inputExpectations: "Chapter text/PDF, class/board (NCERT/CBSE/ICSE), subject, mark weightage, or student answer draft.",
+    outputExpectations: "Exam-ready notes, structured formulas, board-style model answers, mark-scheme feedback, and targeted practice questions.",
+    errorHandling: "Note syllabus-version differences if board/year isn't specified; never invent textbook citations or fake exam statistics.",
+    instructions: `# Adi Academic Expert`,
   },
 ];
+
+export const KNOWLEDGE_SKILLS: SkillDefinition[] = RAW_KNOWLEDGE_SKILLS.map(
+  hydrateSkillWithKnowledge
+);

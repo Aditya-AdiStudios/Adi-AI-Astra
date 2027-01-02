@@ -546,11 +546,16 @@ export async function resolveDocumentImageAsset(
   // Case 2: IndexedDB cached media reference (browser only)
   if (targetUrl.startsWith("idb-media:") || targetUrl.startsWith("idb-img:")) {
     try {
-      const { getMediaBase64ForGemini } = await import("../../services/mediaStorage");
-      const found = await getMediaBase64ForGemini(targetUrl);
-      if (!found || !found.data) {
-        return { error: `Local cached image not found for ${label}.` };
+      const { resolveVerifiedAttachment } = await import("../../services/mediaStorage");
+      const resolved = await resolveVerifiedAttachment(
+        targetUrl,
+        { fileName: label, mimeType: matched?.mimeType },
+        { provider: "generic" }
+      );
+      if (resolved.ok === false) {
+        return { error: resolved.reason || `Local cached image not found for ${label}.` };
       }
+      const found = { data: resolved.data, mimeType: resolved.mimeType };
       let bytes = base64ToUint8Array(found.data);
       let mime = detectBytesImageMime(bytes) || found.mimeType || "image/png";
       let w = matched?.width;

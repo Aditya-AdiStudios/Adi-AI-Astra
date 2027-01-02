@@ -250,7 +250,7 @@ export default defineConfig(({mode}) => {
                   maxAgeSeconds: 60 * 60 * 24 * 7,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
@@ -260,11 +260,11 @@ export default defineConfig(({mode}) => {
               options: {
                 cacheName: 'adi-static-assets',
                 expiration: {
-                  maxEntries: 120,
-                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                  maxEntries: 80,
+                  maxAgeSeconds: 60 * 60 * 24 * 21,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
@@ -281,11 +281,11 @@ export default defineConfig(({mode}) => {
               options: {
                 cacheName: 'adi-images-cache',
                 expiration: {
-                  maxEntries: 60,
-                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                  maxEntries: 40,
+                  maxAgeSeconds: 60 * 60 * 24 * 14,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },

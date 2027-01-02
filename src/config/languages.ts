@@ -19,8 +19,8 @@ export interface Language {
 }
 
 const DEFAULT_TEXT_MODELS = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gpt-4o", "gpt-4o-mini", "claude-3-5-sonnet"];
-const DEFAULT_STT_MODELS = ["browser-speech-recognition", "gemini-live", "whisper"];
-const DEFAULT_TTS_MODELS = ["gemini-3.8-flash-lite-tts", "gemini-live", "web-speech-synthesis"];
+const DEFAULT_STT_MODELS = ["gemini-transcribe-live-1", "gemini-transcribe-1", "browser-speech-recognition"];
+const DEFAULT_TTS_MODELS = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "cloud-tts-chirp3-hd", "web-speech-synthesis"];
 
 export const AUTO_LANGUAGE: Language = {
   id: "Auto Detect",

@@ -18,7 +18,6 @@ import { uploadMediaFile } from '../services/mediaStorage';
 import { ModelsCatalogSection } from './ModelsCatalogSection';
 import { SecurityPrivacyView } from './SecurityPrivacyView';
 import { ModelTrainingCard } from './ModelTrainingCard';
-import { SkillsSettingsCard } from './SkillsSettingsCard';
 import { CelebrationPreferencesSection } from './CelebrationPreferencesSection';
 import { RELEASE_METADATA, RELEASE_CHANGELOG, type ReleaseChangelogEntry } from '../shared/releaseInfo';
 
@@ -946,9 +945,6 @@ export default function ProfileMenu({
 
                 {/* Adaptive Personalization & Model Training */}
                 <ModelTrainingCard userId={user?.uid} isDarkMode={isDarkMode} />
-
-                {/* Adi Astra Skills System */}
-                <SkillsSettingsCard userId={user?.uid} isDarkMode={isDarkMode} />
               </motion.div>
             )}
 

@@ -372,23 +372,28 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
     setIsCleaning(true);
     try {
       const res = await cleanTemporaryMediaCache(14);
-      await refreshStats();
-      if (res.freedBytes > 0 || res.deletedCount > 0) {
-        const parts: string[] = [];
-        if (res.duplicatesRemoved > 0) parts.push(`${res.duplicatesRemoved} dupes`);
-        if (res.unreferencedRemoved > 0) parts.push(`${res.unreferencedRemoved} unused`);
-        if (res.expiredRemoved > 0) parts.push(`${res.expiredRemoved} expired`);
-        if (res.legacyImagesRemoved > 0) parts.push(`${res.legacyImagesRemoved} legacy`);
-        if (res.cacheStorageEntriesRemoved > 0) parts.push(`${res.cacheStorageEntriesRemoved} SW`);
-        const detail = parts.length > 0 ? ` (${parts.join(", ")})` : "";
-        setCleanupMessage(`Reclaimed ${formatFileSize(res.freedBytes)}${detail}`);
+      await refreshStats(true);
+      const beforeAfter = ` (${formatFileSize(res.beforeBytes)} → ${formatFileSize(res.afterBytes)})`;
+      const parts: string[] = [];
+      if (res.duplicatesRemoved > 0) parts.push(`${res.duplicatesRemoved} dupes`);
+      if (res.unreferencedRemoved > 0) parts.push(`${res.unreferencedRemoved} unused`);
+      if (res.expiredRemoved > 0) parts.push(`${res.expiredRemoved} expired`);
+      if (res.legacyImagesRemoved > 0) parts.push(`${res.legacyImagesRemoved} legacy`);
+      if (res.obsoleteCachesRemoved > 0) parts.push(`${res.obsoleteCachesRemoved} obsolete SW`);
+      else if (res.cacheStorageEntriesRemoved > 0) parts.push(`${res.cacheStorageEntriesRemoved} SW`);
+      if (res.protectedSkippedCount > 0) parts.push(`${res.protectedSkippedCount} kept`);
+      if (res.migrationErrors.length > 0) parts.push(`${res.migrationErrors.length} migration notice`);
+
+      if (res.totalBrowserFreedBytes > 0 || res.deletedCount > 0) {
+        const detail = parts.length > 0 ? ` · ${parts.join(", ")}` : "";
+        setCleanupMessage(`Reclaimed ${formatFileSize(res.totalBrowserFreedBytes)}${beforeAfter}${detail}`);
       } else {
-        setCleanupMessage("Cache is already clean — 0 duplicates found.");
+        setCleanupMessage(`Cache already clean${res.protectedSkippedCount > 0 ? ` (${res.protectedSkippedCount} protected kept)` : ""}`);
       }
-      setTimeout(() => setCleanupMessage(null), 4500);
-    } catch {
-      setCleanupMessage("Clean cache notice: already optimized.");
-      setTimeout(() => setCleanupMessage(null), 3000);
+      setTimeout(() => setCleanupMessage(null), 6000);
+    } catch (err: any) {
+      setCleanupMessage(`Clean cache error: ${err?.message || "unable to complete"}`);
+      setTimeout(() => setCleanupMessage(null), 4000);
     } finally {
       setIsCleaning(false);
     }
@@ -846,70 +851,87 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
           </div>
         </div>
 
-        {/* Supabase Storage Meter & 4 Engineering Tips Status Bar */}
+        {/* Separated Supabase Cloud & Browser Storage Status Bars */}
         <div
           className={`px-4 sm:px-6 py-2 border-b flex flex-wrap items-center justify-between gap-3 text-xs shrink-0 relative ${
             isDarkMode ? "bg-[#090b10] border-white/5" : "bg-white border-gray-100"
           }`}
         >
-          {/* Storage Quota Progress */}
-          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3 min-w-0 w-full sm:flex-1 sm:max-w-md">
-            <div className={`flex items-center gap-1.5 shrink-0 ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-              {stats.usingLocalFallback ? (
-                <HardDrive className="w-3.5 h-3.5 text-pink-500" />
-              ) : (
-                <Cloud className="w-3.5 h-3.5 text-pink-500" />
-              )}
-              <span className={`font-semibold text-[11px] ${isDarkMode ? "text-gray-200" : "text-gray-900"}`}>
-                {stats.usingLocalFallback ? "Local Media Cache:" : "Supabase Media Vault:"}
-              </span>
-            </div>
-
-            <div className="flex-1 min-w-0 flex flex-col gap-1">
+          <div className="flex flex-col md:flex-row md:items-center gap-2.5 md:gap-5 min-w-0 w-full xl:flex-1">
+            {/* Supabase Cloud Meter */}
+            <div className="flex-1 min-w-[200px] max-w-sm flex flex-col gap-1">
               <div className="flex items-center justify-between gap-2 text-[10px]">
-                <span className={`font-bold tabular-nums ${isDarkMode ? "text-gray-100" : "text-gray-900"}`}>
-                  {statsLoading && stats.displayedUsedBytes === 0
-                    ? "Calculating..."
-                    : `${formatFileSize(stats.displayedUsedBytes)} / ${formatFileSize(stats.cloudMediaQuotaBytes)}`}
+                <span className={`flex items-center gap-1 font-semibold ${isDarkMode ? "text-gray-200" : "text-gray-900"}`}>
+                  <Cloud className="w-3 h-3 text-pink-500" />
+                  Supabase Cloud:
                 </span>
-                <span className={`font-mono font-bold shrink-0 ${
-                  stats.status === "critical"
-                    ? isDarkMode ? "text-rose-400" : "text-rose-600"
-                    : stats.status === "warning"
-                    ? isDarkMode ? "text-amber-400" : "text-amber-600"
-                    : isDarkMode ? "text-emerald-400" : "text-emerald-700"
-                }`}>
-                  {stats.isOverQuota ? `${stats.rawPercent}% used (over quota)` : `${stats.cloudMediaPercent}% used`}
-                </span>
+                {stats.cloudApiOk ? (
+                  <span className={`font-bold tabular-nums ${isDarkMode ? "text-gray-100" : "text-gray-900"}`}>
+                    {formatFileSize(stats.cloudMediaBytes)} / {formatFileSize(stats.cloudMediaQuotaBytes)}{" "}
+                    <span className={`font-mono ${
+                      stats.status === "critical"
+                        ? isDarkMode ? "text-rose-400" : "text-rose-600"
+                        : stats.status === "warning"
+                        ? isDarkMode ? "text-amber-400" : "text-amber-600"
+                        : isDarkMode ? "text-emerald-400" : "text-emerald-700"
+                    }`}>
+                      ({stats.isOverQuota ? `${stats.rawPercent}%` : `${stats.cloudMediaPercent}%`})
+                    </span>
+                  </span>
+                ) : (
+                  <span className={`font-semibold ${isDarkMode ? "text-amber-400" : "text-amber-700"}`} title={stats.cloudError || "Cloud API unavailable"}>
+                    {statsLoading ? "Checking..." : "Unavailable"}
+                  </span>
+                )}
               </div>
               <div className={`w-full h-1.5 rounded-full overflow-hidden ${isDarkMode ? "bg-white/10" : "bg-gray-200"}`}>
                 <div
                   className={`h-full transition-all duration-300 rounded-full ${
-                    stats.status === "critical"
+                    !stats.cloudApiOk
+                      ? "bg-amber-500/40"
+                      : stats.status === "critical"
                       ? "bg-rose-500"
                       : stats.status === "warning"
                       ? "bg-amber-400"
                       : "bg-gradient-to-r from-pink-500 to-rose-500"
                   }`}
-                  style={{ width: `${stats.displayedUsedBytes > 0 ? Math.max(2, Math.min(100, stats.cloudMediaPercent)) : 0}%` }}
+                  style={{ width: `${stats.cloudApiOk && stats.cloudMediaBytes > 0 ? Math.max(2, Math.min(100, stats.cloudMediaPercent)) : 0}%` }}
                 />
               </div>
-              {!stats.usingLocalFallback && stats.cloudMediaCount > allGalleryItems.length && (
-                <button
-                  type="button"
-                  onClick={() => setShowStorageBreakdown(true)}
-                  className={`text-left text-[10px] leading-tight cursor-pointer hover:underline ${
-                    isDarkMode ? "text-gray-400" : "text-gray-600"
-                  }`}
-                >
-                  Includes {stats.threeDMediaCount > 0 ? `${stats.threeDMediaCount} 3D model${stats.threeDMediaCount === 1 ? "" : "s"} & ` : ""}
-                  {stats.cloudMediaCount} total cloud files ({allGalleryItems.length} shown here)
-                </button>
-              )}
+            </div>
+
+            {/* Browser Storage Meter (Estimate) */}
+            <div className="flex-1 min-w-[200px] max-w-sm flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-2 text-[10px]">
+                <span className={`flex items-center gap-1 font-semibold ${isDarkMode ? "text-gray-200" : "text-gray-900"}`}>
+                  <HardDrive className="w-3 h-3 text-indigo-400" />
+                  Browser Storage{stats.browserTotalIsEstimate ? " (est.)" : ""}:
+                </span>
+                <span className={`font-bold tabular-nums ${isDarkMode ? "text-gray-100" : "text-gray-900"}`}>
+                  {formatFileSize(stats.effectiveBrowserTotalBytes)}
+                  {stats.browserEstimateQuotaBytes > 0 ? ` / ${formatFileSize(stats.browserEstimateQuotaBytes)}` : ""}
+                </span>
+              </div>
+              <div className={`w-full h-1.5 rounded-full overflow-hidden ${isDarkMode ? "bg-white/10" : "bg-gray-200"}`}>
+                <div
+                  className="h-full transition-all duration-300 rounded-full bg-gradient-to-r from-indigo-500 to-sky-400"
+                  style={{
+                    width: `${
+                      stats.browserEstimateQuotaBytes > 0 && stats.effectiveBrowserTotalBytes > 0
+                        ? Math.max(2, Math.min(100, (stats.effectiveBrowserTotalBytes / stats.browserEstimateQuotaBytes) * 100))
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className={`text-[9px] flex items-center gap-2 ${isDarkMode ? "text-gray-400" : "text-gray-600"}`}>
+                <span>Media cache: {formatFileSize(stats.mediaStoreBytes)}</span>
+                <span>·</span>
+                <span>SW cache: {formatFileSize(stats.cacheStorageTotalBytes)}</span>
+              </div>
             </div>
           </div>
 
-          {/* Tips Badges & Actions */}
           <div className="flex items-center flex-wrap gap-2">
             {cleanupMessage && (
               <span className={`text-[11px] font-medium px-2.5 py-1 rounded-lg border ${
@@ -921,7 +943,6 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
               </span>
             )}
 
-            {/* Tip 1: Live WebP Optimization Indicator */}
             <div className="hidden sm:flex items-center gap-1 px-2.5 py-1 rounded-lg bg-pink-500/10 text-pink-500 border border-pink-500/20 text-[10px] font-bold">
               <Zap className="w-3 h-3" />
               <span>
@@ -931,13 +952,6 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
               </span>
             </div>
 
-            {/* Tip 2: DB Text Badge */}
-            <div className="hidden lg:flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-500/10 text-blue-500 border border-blue-500/20 text-[10px] font-bold">
-              <Database className="w-3 h-3" />
-              <span>DB Text: 0 MB Bucket</span>
-            </div>
-
-            {/* Clean Cache Button (Tip #3) */}
             <button
               onClick={handleCleanCache}
               disabled={isCleaning}
@@ -946,120 +960,225 @@ export const GalleryModal: React.FC<GalleryModalProps> = ({
                   ? "bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10"
                   : "bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-200"
               }`}
-              title="Prune cached temporary files and optimize local memory"
+              title="Deduplicate media, expire temporary cache, and clear obsolete SW caches while keeping unsynced & session media safe"
             >
               <RefreshCw className={`w-3 h-3 ${isCleaning ? "animate-spin text-pink-400" : ""}`} />
               <span>{isCleaning ? "Cleaning..." : "Clean Cache"}</span>
             </button>
 
-            {/* Storage Tips Details Button (Tip #4) */}
             <button
               onClick={() => setShowStorageBreakdown(!showStorageBreakdown)}
               className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-400 border border-indigo-500/30 text-[11px] font-bold transition-all cursor-pointer"
             >
               <Info className="w-3 h-3" />
-              <span>Storage Tips</span>
+              <span>Storage Diagnostics</span>
             </button>
           </div>
 
-          {/* Storage Breakdown Popover */}
           <AnimatePresence>
             {showStorageBreakdown && (
               <motion.div
                 initial={{ opacity: 0, y: -10, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: -10, scale: 0.98 }}
-                className={`absolute top-full left-4 sm:left-auto sm:right-6 mt-2 w-[calc(100%-2rem)] sm:w-96 rounded-2xl p-4 shadow-2xl z-50 border backdrop-blur-xl ${
-                  isDarkMode ? "bg-[#111420]/95 border-white/10 text-white" : "bg-white/95 border-gray-200 text-gray-900"
+                className={`absolute top-full left-4 sm:left-auto sm:right-6 mt-2 w-[calc(100%-2rem)] sm:w-[27rem] max-h-[75vh] overflow-y-auto custom-scrollbar rounded-2xl p-4 shadow-2xl z-50 border backdrop-blur-xl ${
+                  isDarkMode ? "bg-[#111420]/98 border-white/10 text-white" : "bg-white/98 border-gray-200 text-gray-900"
                 }`}
               >
                 <div className={`flex items-center justify-between pb-3 mb-3 border-b ${isDarkMode ? "border-white/10" : "border-gray-200"}`}>
-                  <div className="flex items-center gap-2">
-                    <HardDrive className="w-4 h-4 text-pink-500" />
-                    <h4 className="text-xs font-bold tracking-tight">Supabase Storage Engineering Tips</h4>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <HardDrive className="w-4 h-4 text-indigo-400" />
+                      <h4 className="text-xs font-bold tracking-tight">Storage Diagnostics</h4>
+                    </div>
+                    <p className={`text-[10px] mt-0.5 ${isDarkMode ? "text-gray-400" : "text-gray-500"}`}>
+                      Last audit: {stats.browserAudit?.auditedAt ? new Date(stats.browserAudit.auditedAt).toLocaleTimeString() : "Not run yet"}
+                    </p>
                   </div>
-                  <button
-                    onClick={() => setShowStorageBreakdown(false)}
-                    className={`p-1 rounded-lg ${isDarkMode ? "hover:bg-white/10 text-gray-400 hover:text-white" : "hover:bg-gray-100 text-gray-500 hover:text-gray-900"}`}
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void refreshStats(true)}
+                      disabled={statsLoading}
+                      className={`p-1.5 rounded-lg cursor-pointer ${isDarkMode ? "hover:bg-white/10 text-gray-300" : "hover:bg-gray-100 text-gray-700"}`}
+                      title="Re-run full storage audit"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${statsLoading ? "animate-spin" : ""}`} />
+                    </button>
+                    <button
+                      onClick={() => setShowStorageBreakdown(false)}
+                      className={`p-1.5 rounded-lg cursor-pointer ${isDarkMode ? "hover:bg-white/10 text-gray-400 hover:text-white" : "hover:bg-gray-100 text-gray-500 hover:text-gray-900"}`}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
-                <div className="space-y-2.5 text-[11px]">
-                  <div className="p-2.5 rounded-xl bg-pink-500/10 border border-pink-500/20">
-                    <div className="flex items-center gap-1.5 font-bold text-pink-500 mb-0.5">
-                      <Zap className="w-3.5 h-3.5" />
-                      <span>1. Client-Side WebP Compression</span>
+                <div className="space-y-3 text-[11px]">
+                  <div className={`p-2.5 rounded-xl border space-y-1 ${isDarkMode ? "bg-indigo-500/10 border-indigo-500/20" : "bg-indigo-50 border-indigo-200"}`}>
+                    <div className="flex items-center justify-between font-bold text-indigo-400 mb-1">
+                      <span className="flex items-center gap-1.5">
+                        <HardDrive className="w-3.5 h-3.5" />
+                        A. Browser Storage (Local)
+                      </span>
+                      <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-indigo-500/20">
+                        {stats.browserTotalIsEstimate ? "Estimate" : "Exact"}
+                      </span>
                     </div>
-                    <p className={`text-[10px] leading-relaxed ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                      All uploaded photos and AI-generated artwork are converted to high-efficiency WebP, cutting file sizes by 80–90% without visible quality degradation.
-                    </p>
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-blue-500/10 border border-blue-500/20">
-                    <div className="flex items-center gap-1.5 font-bold text-blue-500 mb-0.5">
-                      <Database className="w-3.5 h-3.5" />
-                      <span>2. Text & Code Database Isolation</span>
+                    <div className="text-[10px] flex justify-between">
+                      <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>media_cache Blobs (Exact):</span>
+                      <span className="font-semibold tabular-nums">{formatFileSize(stats.mediaBlobBytes)}</span>
                     </div>
-                    <p className={`text-[10px] leading-relaxed ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                      Code scripts, Markdown, and JSON data are stored separately from binary media, leaving 100% of the 1 GB bucket for media assets.
-                    </p>
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20">
-                    <div className="flex items-center gap-1.5 font-bold text-emerald-600 mb-0.5">
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>3. Local Cache & Egress Bandwidth Shield</span>
+                    <div className="text-[10px] flex justify-between">
+                      <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>media_cache Thumbnails (Exact):</span>
+                      <span className="font-semibold tabular-nums">{formatFileSize(stats.mediaThumbnailBytes)}</span>
                     </div>
-                    <p className={`text-[10px] leading-relaxed ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                      Recent images are deduplicated in IndexedDB by SHA-256 hash so repeat viewings consume zero download bandwidth.
-                    </p>
-                  </div>
-
-                  <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 space-y-1">
-                    <div className="flex items-center gap-1.5 font-bold text-amber-600 mb-0.5">
-                      <AlertCircle className="w-3.5 h-3.5" />
-                      <span>4. Live Usage Breakdown</span>
+                    <div className="text-[10px] flex justify-between">
+                      <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>sessions Store (Est.):</span>
+                      <span className="font-semibold tabular-nums">{formatFileSize(stats.sessionsStoreBytes)}</span>
                     </div>
-                    <div className={`text-[10px] flex justify-between pt-0.5 ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                      <span>Shown in Gallery:</span>
-                      <span className={`font-bold ${isDarkMode ? "text-white" : "text-gray-900"}`}>{allGalleryItems.length} items</span>
+                    <div className="text-[10px] flex justify-between">
+                      <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Legacy images_cache:</span>
+                      <span className="font-semibold tabular-nums">{formatFileSize(stats.imagesStoreBytes)}</span>
                     </div>
-                    <div className={`text-[10px] flex justify-between ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                      <span>Cloud Chat Media ({stats.chatMediaCount}):</span>
-                      <span className={`font-bold ${isDarkMode ? "text-white" : "text-gray-900"}`}>{formatFileSize(stats.chatMediaBytes)}</span>
+                    <div className="text-[10px] flex justify-between">
+                      <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>All IndexedDB Databases:</span>
+                      <span className="font-semibold tabular-nums">{formatFileSize(stats.browserAudit?.indexedDbTotalBytes ?? stats.totalIdbBytes)}</span>
                     </div>
-                    {stats.threeDMediaCount > 0 && (
-                      <div className={`text-[10px] flex justify-between ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                        <span>Cloud 3D Models ({stats.threeDMediaCount}):</span>
-                        <span className={`font-bold ${isDarkMode ? "text-white" : "text-gray-900"}`}>{formatFileSize(stats.threeDMediaBytes)}</span>
+                    <div className="text-[10px] flex justify-between">
+                      <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Cache Storage / SW Buckets:</span>
+                      <span className="font-semibold tabular-nums">{formatFileSize(stats.cacheStorageTotalBytes)}</span>
+                    </div>
+                    <div className="text-[10px] flex justify-between">
+                      <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>localStorage (Est.):</span>
+                      <span className="font-semibold tabular-nums">{formatFileSize(stats.localStorageBytes)}</span>
+                    </div>
+                    {stats.otherEstimatedBytes > 0 && (
+                      <div className="text-[10px] flex justify-between">
+                        <span className={isDarkMode ? "text-amber-300" : "text-amber-700"}>Other Browser Overhead (Est.):</span>
+                        <span className="font-semibold tabular-nums">{formatFileSize(stats.otherEstimatedBytes)}</span>
                       </div>
                     )}
-                    <div className={`text-[10px] flex justify-between ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                      <span>Local Cache ({stats.localCacheCount} records):</span>
-                      <span className={`font-bold ${isDarkMode ? "text-white" : "text-gray-900"}`}>{formatFileSize(stats.localCacheBytes)}</span>
+                    <div className={`text-[10px] flex justify-between border-t pt-1 mt-1 font-bold ${isDarkMode ? "border-white/10" : "border-indigo-200"}`}>
+                      <span>navigator.storage.estimate():</span>
+                      <span className="tabular-nums">
+                        {formatFileSize(stats.browserEstimateUsageBytes)} / {formatFileSize(stats.browserEstimateQuotaBytes)}
+                      </span>
                     </div>
-                    {stats.imagesStoreBytes > 0 && (
-                      <div className={`text-[10px] flex justify-between ${isDarkMode ? "text-gray-400" : "text-gray-600"}`}>
-                        <span>Legacy Base64 Cache:</span>
-                        <span className="font-semibold">{formatFileSize(stats.imagesStoreBytes)} (Clean Cache removes)</span>
+                  </div>
+
+                  <div className={`p-2.5 rounded-xl border space-y-1 ${isDarkMode ? "bg-pink-500/10 border-pink-500/20" : "bg-pink-50 border-pink-200"}`}>
+                    <div className="flex items-center justify-between font-bold text-pink-400 mb-1">
+                      <span className="flex items-center gap-1.5">
+                        <Cloud className="w-3.5 h-3.5" />
+                        B. Supabase Cloud (Separate)
+                      </span>
+                      <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-pink-500/20">
+                        {stats.cloudApiOk ? "Verified" : "Unavailable"}
+                      </span>
+                    </div>
+                    {!stats.cloudApiOk ? (
+                      <div className={`text-[10px] p-2 rounded-lg border ${isDarkMode ? "bg-amber-500/10 border-amber-500/30 text-amber-200" : "bg-amber-50 border-amber-200 text-amber-900"}`}>
+                        <div className="font-bold">Cloud stats unavailable</div>
+                        <div className="opacity-90 mt-0.5">{stats.cloudError || "Unable to reach Supabase storage API. Showing no fabricated zero."}</div>
                       </div>
+                    ) : (
+                      <>
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Bucket Used (adi-media metadata):</span>
+                          <span className="font-bold tabular-nums">{formatFileSize(stats.cloudMediaBytes)} / {formatFileSize(stats.cloudMediaQuotaBytes)}</span>
+                        </div>
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Images / Videos / Audio:</span>
+                          <span className="font-semibold tabular-nums">
+                            {stats.cloudByType.image.count} / {stats.cloudByType.video.count} / {stats.cloudByType.audio.count}
+                          </span>
+                        </div>
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Uploaded vs AI Generated:</span>
+                          <span className="font-semibold tabular-nums">
+                            {formatFileSize(stats.uploadedMediaBytes)} / {formatFileSize(stats.generatedMediaBytes)}
+                          </span>
+                        </div>
+                        {stats.threeDMediaCount > 0 && (
+                          <div className="text-[10px] flex justify-between">
+                            <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>3D Models ({stats.threeDMediaCount}):</span>
+                            <span className="font-semibold tabular-nums">{formatFileSize(stats.threeDMediaBytes)}</span>
+                          </div>
+                        )}
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>PostgreSQL Text (Est.):</span>
+                          <span className="font-semibold tabular-nums">
+                            {formatFileSize(stats.estimatedDbBytes)} ({stats.databaseMessageCount} msgs)
+                          </span>
+                        </div>
+                        {stats.duplicateRowsSkipped > 0 && (
+                          <div className="text-[10px] flex justify-between text-amber-400">
+                            <span>Duplicate media_assets skipped:</span>
+                            <span className="font-bold">{stats.duplicateRowsSkipped}</span>
+                          </div>
+                        )}
+                      </>
                     )}
-                    {stats.duplicateRowsSkipped > 0 && (
-                      <div className={`text-[10px] flex justify-between ${isDarkMode ? "text-gray-400" : "text-gray-600"}`}>
-                        <span>Duplicate rows ignored:</span>
-                        <span className="font-semibold">{stats.duplicateRowsSkipped}</span>
-                      </div>
+                  </div>
+
+                  <div className={`p-2.5 rounded-xl border space-y-1 ${isDarkMode ? "bg-emerald-500/10 border-emerald-500/20" : "bg-emerald-50 border-emerald-200"}`}>
+                    <div className="flex items-center justify-between font-bold text-emerald-400 mb-1">
+                      <span className="flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        C. Storage Health
+                      </span>
+                      <span className="text-[9px] uppercase tracking-wider">
+                        {stats.browserAudit?.health
+                          ? `${formatFileSize(stats.browserAudit.health.cacheLimits.maxBytes)} / ${stats.browserAudit.health.cacheLimits.maxEntries} cap`
+                          : "50 MB / 100 cap"}
+                      </span>
+                    </div>
+                    {stats.browserAudit?.health ? (
+                      <>
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Duplicates / Orphaned:</span>
+                          <span className="font-semibold tabular-nums">
+                            {stats.browserAudit.health.duplicateRecords} / {stats.browserAudit.health.orphanedRecords}
+                          </span>
+                        </div>
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Unsynced / Local-only (Protected):</span>
+                          <span className="font-semibold tabular-nums">
+                            {stats.browserAudit.health.unsyncedRecords} / {stats.browserAudit.health.localOnlyRecords}
+                          </span>
+                        </div>
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Failed Uploads / Expired Temp:</span>
+                          <span className="font-semibold tabular-nums">
+                            {stats.browserAudit.health.failedUploadRecords} / {stats.browserAudit.health.expiredTempRecords}
+                          </span>
+                        </div>
+                        <div className="text-[10px] flex justify-between">
+                          <span className={isDarkMode ? "text-gray-300" : "text-gray-700"}>Legacy Rows / Obsolete SW Caches:</span>
+                          <span className="font-semibold tabular-nums">
+                            {stats.browserAudit.health.legacyRecords} / {stats.browserAudit.health.obsoleteCachesCount}
+                          </span>
+                        </div>
+                        {(stats.browserAudit.health.overByteLimit || stats.browserAudit.health.overEntryLimit) && (
+                          <div className="text-[10px] text-amber-400 font-semibold pt-0.5">
+                            Cache exceeds configured limit — run Clean Cache to trim synced entries safely.
+                          </div>
+                        )}
+                        {stats.browserAudit.health.migrationErrors.length > 0 && (
+                          <div className="text-[10px] text-amber-400 pt-0.5">
+                            Migration notices ({stats.browserAudit.health.migrationErrors.length}): {stats.browserAudit.health.migrationErrors[0]}
+                          </div>
+                        )}
+                        {stats.browserAudit.health.quotaErrors.length > 0 && (
+                          <div className="text-[10px] text-rose-400 pt-0.5">
+                            Quota alerts ({stats.browserAudit.health.quotaErrors.length}): {stats.browserAudit.health.quotaErrors[0]}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="text-[10px] opacity-80">Click refresh to run a full storage health check.</div>
                     )}
-                    <div className={`text-[10px] flex justify-between border-t pt-1 ${isDarkMode ? "border-white/10 text-gray-300" : "border-amber-500/20 text-gray-700"}`}>
-                      <span>Local Cache Cap:</span>
-                      <span className={`font-bold ${isDarkMode ? "text-white" : "text-gray-900"}`}>50 MB / 100 items</span>
-                    </div>
-                    <div className={`text-[10px] flex justify-between ${isDarkMode ? "text-gray-300" : "text-gray-700"}`}>
-                      <span>Cloud Free Bucket:</span>
-                      <span className={`font-bold ${isDarkMode ? "text-white" : "text-gray-900"}`}>{formatFileSize(stats.cloudMediaQuotaBytes)}</span>
-                    </div>
                   </div>
                 </div>
               </motion.div>

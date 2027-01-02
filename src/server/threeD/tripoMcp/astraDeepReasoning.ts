@@ -8,16 +8,15 @@ import type { DeepReasoningBlueprint, DeepReasoningStage } from "./types.js";
  * Paid-only models are intentionally excluded unless already verified available on the attached key.
  */
 const DEEP_REASONING_MODELS = [
+  "gemini-helium",
   "gemini-4-hydrogen",
   "gemini-3-flash-preview",
-  "gemini-3.5-flash-lite",
 ];
 
 const FAST_REASONING_MODELS = [
   "gemini-helium",
-  "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
   "gemini-4-hydrogen",
+  "gemini-3-flash-preview",
 ];
 
 const MODEL_AVAILABILITY_TTL_MS = 5 * 60 * 1000;

@@ -10,9 +10,9 @@ import { promisify } from 'util';
 
 import { createBoundedCache } from '../core/boundedCache.js';
 import { getPersistentDataDir } from '../storage/persistentStore.js';
-import { inferMimeTypeFromRegistry, isTextBasedFormat } from '../../shared/fileFormatRegistry.js';
+import { detectDangerousBinarySignature, inferMimeTypeFromRegistry, isTextBasedFormat } from '../../shared/fileFormatRegistry.js';
 import { renderEpubBuffer, renderOdtBuffer, renderRtfContent, renderStyledDocxBuffer, renderStyledHtml, renderStyledPdfBuffer, renderSubtitles, type DocumentColorTheme, type DocumentTemplateKind } from './documentRenderer.js';
-import { inspectZipSafety, sanitizeSafeFilename } from './fileSecurityService.js';
+import { inspectZipSafety, MAX_UPLOAD_BYTES, sanitizeSafeFilename, sanitizeSvgContent } from './fileSecurityService.js';
 import { renderOdpBuffer, renderPresentationPdfBuffer, renderStyledPptxBuffer, type SlideSpec, type SlideThemeName } from './presentationEngine.js';
 import { parseXlsxForPreview, renderOdsBuffer, renderStyledXlsxBuffer, summarizeSheetStatistics, type SheetSpec } from './spreadsheetEngine.js';
 
@@ -34,6 +34,13 @@ export function getUserFilesRoot(): string {
   const root = custom ? path.resolve(custom) : path.resolve(getPersistentDataDir(), '.adi_user_files');
   fs.mkdirSync(root, { recursive: true });
   return root;
+}
+
+/**
+ * Returns true only when an explicit durable directory is configured (never ephemeral os.tmpdir()).
+ */
+export function isDurableVaultStorage(): boolean {
+  return Boolean((process.env.ADI_FILES_DIR || process.env.ADI_PERSISTENT_DATA_DIR || '').trim());
 }
 
 export type SupportedFileFormat =
@@ -227,6 +234,60 @@ export function saveUserFileBuffer(
   return record;
 }
 
+const MAX_CHUNK_BYTES = 10 * 1024 * 1024;
+const UPLOAD_SESSION_TTL_MS = 60 * 60 * 1000;
+const uploadSessionMutexes = new Map<string, Promise<any>>();
+
+interface UploadSessionManifest {
+  uploadId: string;
+  userId: string;
+  filename: string;
+  mimeType?: string;
+  expectedSize?: number;
+  expectedTotalChunks?: number;
+  expectedSha256?: string;
+  nextChunkIndex: number;
+  receivedChunks: number;
+  bytesWritten: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+function getUploadPaths(userId: string, safeUploadId: string, safeName: string) {
+  return {
+    partPath: resolveUserPath(userId, `.upload_${safeUploadId}_${safeName}.part`),
+    metaPath: resolveUserPath(userId, `.upload_${safeUploadId}_${safeName}.meta.json`),
+  };
+}
+
+function cleanupUploadArtifacts(partPath: string, metaPath: string): boolean {
+  let removed = false;
+  for (const p of [partPath, metaPath]) {
+    try {
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p);
+        removed = true;
+      }
+    } catch {}
+  }
+  return removed;
+}
+
+function loadUploadManifest(metaPath: string): UploadSessionManifest | null {
+  try {
+    if (fs.existsSync(metaPath)) {
+      return JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadSessionManifest;
+    }
+  } catch {}
+  return null;
+}
+
+function saveUploadManifest(metaPath: string, manifest: UploadSessionManifest): void {
+  const tmpPath = `${metaPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(manifest), 'utf8');
+  fs.renameSync(tmpPath, metaPath);
+}
+
 export function appendUploadChunk(
   userId: string,
   uploadId: string,
@@ -234,54 +295,168 @@ export function appendUploadChunk(
   chunk: Buffer,
   isFinal: boolean,
   mimeType?: string,
-  options?: { expectedSize?: number; chunkIndex?: number }
-): { uploadId: string; bytesWritten: number; record?: StoredFileRecord } {
-  const safeUploadId = uploadId.replace(/[^a-zA-Z0-9_-]/g, '');
+  options?: {
+    expectedSize?: number;
+    chunkIndex?: number;
+    totalChunks?: number;
+    expectedSha256?: string;
+    maxChunkBytes?: number;
+    maxTotalBytes?: number;
+  }
+): { uploadId: string; bytesWritten: number; nextChunkIndex: number; sha256?: string; storagePath?: string; record?: StoredFileRecord } {
+  const safeUploadId = String(uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
   if (!safeUploadId) throw new Error('Invalid uploadId');
-  const safeName = path.basename(filename || 'upload.bin').replace(/[^\w.\- ()]/g, '_');
-  const partPath = resolveUserPath(userId, `.upload_${safeUploadId}_${safeName}.part`);
+  const safeName = sanitizeSafeFilename(path.basename(filename || 'upload.bin'), 'upload.bin').replace(/[^\w.\- ()]/g, '_');
+  const { partPath, metaPath } = getUploadPaths(userId, safeUploadId, safeName);
+
+  const maxChunkBytes = options?.maxChunkBytes ?? MAX_CHUNK_BYTES;
+  const maxTotalBytes = options?.maxTotalBytes ?? MAX_UPLOAD_BYTES;
+  if (chunk.length > maxChunkBytes) {
+    cleanupUploadArtifacts(partPath, metaPath);
+    throw new Error(`Chunk size (${chunk.length} bytes) exceeds maximum chunk limit (${Math.round(maxChunkBytes / (1024 * 1024))} MB).`);
+  }
+
+  let manifest = loadUploadManifest(metaPath);
+  const now = Date.now();
+  if (manifest) {
+    if (manifest.userId !== userId) {
+      throw new Error('Forbidden: upload session belongs to a different user.');
+    }
+    if (now > manifest.expiresAt) {
+      cleanupUploadArtifacts(partPath, metaPath);
+      throw new Error(`Upload session "${safeUploadId}" has expired. Please restart the upload.`);
+    }
+  } else {
+    if (
+      typeof options?.expectedSize === 'number' &&
+      options.expectedSize > maxTotalBytes
+    ) {
+      throw new Error(`Upload "${safeName}" exceeds the ${Math.round(maxTotalBytes / (1024 * 1024))} MB limit.`);
+    }
+    manifest = {
+      uploadId: safeUploadId,
+      userId,
+      filename: safeName,
+      mimeType,
+      expectedSize: typeof options?.expectedSize === 'number' && options.expectedSize > 0 ? options.expectedSize : undefined,
+      expectedTotalChunks: typeof options?.totalChunks === 'number' && options.totalChunks > 0 ? Math.floor(options.totalChunks) : undefined,
+      expectedSha256: typeof options?.expectedSha256 === 'string' && /^[a-f0-9]{64}$/i.test(options.expectedSha256.trim())
+        ? options.expectedSha256.trim().toLowerCase()
+        : undefined,
+      nextChunkIndex: 0,
+      receivedChunks: 0,
+      bytesWritten: 0,
+      createdAt: now,
+      expiresAt: now + UPLOAD_SESSION_TTL_MS,
+    };
+  }
+
+  // Enforce sequential chunk ordering when chunkIndex is provided (reject duplicates & out-of-order chunks)
+  if (typeof options?.chunkIndex === 'number' && Number.isFinite(options.chunkIndex)) {
+    const idx = Math.floor(options.chunkIndex);
+    if (idx < manifest.nextChunkIndex) {
+      throw new Error(`Duplicate chunk rejected for "${safeName}" (received index ${idx}, expected ${manifest.nextChunkIndex}).`);
+    }
+    if (idx > manifest.nextChunkIndex) {
+      throw new Error(`Out-of-order chunk rejected for "${safeName}" (received index ${idx}, expected ${manifest.nextChunkIndex}).`);
+    }
+  }
+
+  if (manifest.bytesWritten + chunk.length > maxTotalBytes) {
+    cleanupUploadArtifacts(partPath, metaPath);
+    throw new Error(`Upload "${safeName}" exceeds the ${Math.round(maxTotalBytes / (1024 * 1024))} MB limit.`);
+  }
+
   if (chunk.length > 0) {
     // Reject disguised executable binaries on the very first chunk
-    if (!fs.existsSync(partPath) && chunk.length >= 4) {
-      const b0 = chunk[0], b1 = chunk[1], b2 = chunk[2], b3 = chunk[3];
-      const isPe = b0 === 0x4d && b1 === 0x5a;
-      const isElf = b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46;
-      const isMachO =
-        (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
-        (b0 === 0xce && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
-        (b0 === 0xcf && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
-        (b0 === 0xca && b1 === 0xfe && b2 === 0xba && b3 === 0xbe);
-      if (isPe || isElf || isMachO) {
-        throw new Error(`Upload rejected for "${safeName}": detected disguised executable binary.`);
+    if (manifest.bytesWritten === 0 && chunk.length >= 4) {
+      const danger = detectDangerousBinarySignature(chunk);
+      if (danger) {
+        cleanupUploadArtifacts(partPath, metaPath);
+        throw new Error(`Upload rejected for "${safeName}": detected disguised ${danger}.`);
       }
     }
     fs.appendFileSync(partPath, chunk);
+    manifest.bytesWritten += chunk.length;
   }
+
+  manifest.nextChunkIndex += 1;
+  manifest.receivedChunks += 1;
+  manifest.expiresAt = now + UPLOAD_SESSION_TTL_MS;
+  if (typeof options?.expectedSize === 'number' && options.expectedSize > 0 && !manifest.expectedSize) {
+    manifest.expectedSize = options.expectedSize;
+  }
+  if (typeof options?.totalChunks === 'number' && options.totalChunks > 0 && !manifest.expectedTotalChunks) {
+    manifest.expectedTotalChunks = Math.floor(options.totalChunks);
+  }
+  if (typeof options?.expectedSha256 === 'string' && /^[a-f0-9]{64}$/i.test(options.expectedSha256.trim()) && !manifest.expectedSha256) {
+    manifest.expectedSha256 = options.expectedSha256.trim().toLowerCase();
+  }
+
   const bytesWritten = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+  manifest.bytesWritten = bytesWritten;
 
   if (!isFinal) {
-    return { uploadId: safeUploadId, bytesWritten };
+    saveUploadManifest(metaPath, manifest);
+    return { uploadId: safeUploadId, bytesWritten, nextChunkIndex: manifest.nextChunkIndex };
+  }
+
+  // Finalize checks
+  if (manifest.expectedTotalChunks && manifest.receivedChunks !== manifest.expectedTotalChunks) {
+    cleanupUploadArtifacts(partPath, metaPath);
+    throw new Error(
+      `Missing chunks for "${safeName}" (received ${manifest.receivedChunks} of ${manifest.expectedTotalChunks} chunks).`
+    );
   }
 
   if (bytesWritten <= 0) {
-    if (fs.existsSync(partPath)) {
-      try { fs.unlinkSync(partPath); } catch {}
-    }
+    cleanupUploadArtifacts(partPath, metaPath);
     throw new Error(`Upload "${safeName}" finalized with 0 bytes.`);
   }
 
-  if (typeof options?.expectedSize === 'number' && options.expectedSize > 0 && bytesWritten !== options.expectedSize) {
-    if (fs.existsSync(partPath)) {
-      try { fs.unlinkSync(partPath); } catch {}
+  if (manifest.expectedSize && bytesWritten !== manifest.expectedSize) {
+    cleanupUploadArtifacts(partPath, metaPath);
+    throw new Error(
+      `Upload integrity check failed for "${safeName}" (received ${bytesWritten} bytes, expected ${manifest.expectedSize} bytes).`
+    );
+  }
+
+  // Verify final bytes: dangerous signature, SHA-256 hash, and strict SVG allowlist sanitization
+  let finalBytes = fs.readFileSync(partPath);
+  const finalDanger = detectDangerousBinarySignature(finalBytes);
+  if (finalDanger) {
+    cleanupUploadArtifacts(partPath, metaPath);
+    throw new Error(`Upload rejected for "${safeName}": detected disguised ${finalDanger}.`);
+  }
+
+  const actualSha256 = crypto.createHash('sha256').update(finalBytes).digest('hex');
+  if (manifest.expectedSha256 && actualSha256 !== manifest.expectedSha256) {
+    cleanupUploadArtifacts(partPath, metaPath);
+    throw new Error(`Upload integrity hash mismatch for "${safeName}". Please retry.`);
+  }
+
+  const mime = inferMimeType(safeName, mimeType || manifest.mimeType);
+  if (mime === 'image/svg+xml' || safeName.toLowerCase().endsWith('.svg')) {
+    try {
+      const sanitized = sanitizeSvgContent(finalBytes.toString('utf8'));
+      finalBytes = Buffer.from(sanitized, 'utf8');
+      fs.writeFileSync(partPath, finalBytes);
+    } catch (svgErr: any) {
+      cleanupUploadArtifacts(partPath, metaPath);
+      throw new Error(svgErr?.message || `SVG "${safeName}" failed safety sanitization.`);
     }
-    throw new Error(`Upload integrity check failed for "${safeName}" (received ${bytesWritten} bytes, expected ${options.expectedSize} bytes).`);
   }
 
   const fileId = `file_${crypto.randomBytes(8).toString('hex')}`;
   const finalRel = `${fileId}_${safeName}`;
   const finalAbs = resolveUserPath(userId, finalRel);
+  const finalSize = finalBytes.length;
+  const finalSha256 = crypto.createHash('sha256').update(finalBytes).digest('hex');
+
+  // Atomic commit and cleanup of upload session manifest
   fs.renameSync(partPath, finalAbs);
-  const mime = inferMimeType(safeName, mimeType);
+  try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath); } catch {}
+
   const record: StoredFileRecord = {
     id: fileId,
     userId,
@@ -290,37 +465,69 @@ export function appendUploadChunk(
     ext: path.extname(safeName).toLowerCase(),
     format: detectFileFormat(safeName, mime),
     mimeType: mime,
-    size: bytesWritten,
+    size: finalSize,
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };
   const index = loadUserIndex(userId);
   index.unshift(record);
   saveUserIndex(userId, index);
-  return { uploadId: safeUploadId, bytesWritten, record };
+  return {
+    uploadId: safeUploadId,
+    bytesWritten: finalSize,
+    nextChunkIndex: manifest.nextChunkIndex,
+    sha256: finalSha256,
+    storagePath: finalRel,
+    record,
+  };
+}
+
+/**
+ * Concurrency-safe async wrapper serializing chunk appends per upload session.
+ */
+export async function appendUploadChunkSafe(
+  userId: string,
+  uploadId: string,
+  filename: string,
+  chunk: Buffer,
+  isFinal: boolean,
+  mimeType?: string,
+  options?: Parameters<typeof appendUploadChunk>[6]
+): Promise<ReturnType<typeof appendUploadChunk>> {
+  const key = `${userId}:${String(uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const prev = uploadSessionMutexes.get(key) || Promise.resolve();
+  let result!: ReturnType<typeof appendUploadChunk>;
+  const next = prev.then(
+    () => { result = appendUploadChunk(userId, uploadId, filename, chunk, isFinal, mimeType, options); },
+    () => { result = appendUploadChunk(userId, uploadId, filename, chunk, isFinal, mimeType, options); }
+  );
+  const wrapped = next.catch(() => undefined);
+  uploadSessionMutexes.set(key, wrapped);
+  try {
+    await next;
+    return result;
+  } finally {
+    if (uploadSessionMutexes.get(key) === wrapped) {
+      uploadSessionMutexes.delete(key);
+    }
+  }
 }
 
 export function cancelUploadChunk(userId: string, uploadId: string, filename: string): boolean {
   const safeUploadId = String(uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
   if (!safeUploadId) return false;
-  const safeName = path.basename(filename || 'upload.bin').replace(/[^\w.\- ()]/g, '_');
-  const partPath = resolveUserPath(userId, `.upload_${safeUploadId}_${safeName}.part`);
-  try {
-    if (fs.existsSync(partPath)) {
-      fs.unlinkSync(partPath);
-      return true;
-    }
-  } catch {}
-  return false;
+  const safeName = sanitizeSafeFilename(path.basename(filename || 'upload.bin'), 'upload.bin').replace(/[^\w.\- ()]/g, '_');
+  const { partPath, metaPath } = getUploadPaths(userId, safeUploadId, safeName);
+  return cleanupUploadArtifacts(partPath, metaPath);
 }
 
-export function cleanupStaleUploadChunks(userId: string, maxAgeMs = 60 * 60 * 1000): number {
+export function cleanupStaleUploadChunks(userId: string, maxAgeMs = UPLOAD_SESSION_TTL_MS): number {
   let removed = 0;
   try {
     const userDir = resolveUserPath(userId, '.');
     const cutoff = Date.now() - maxAgeMs;
     for (const entry of fs.readdirSync(userDir)) {
-      if (!entry.startsWith('.upload_') || !entry.endsWith('.part')) continue;
+      if (!entry.startsWith('.upload_') || (!entry.endsWith('.part') && !entry.endsWith('.meta.json'))) continue;
       const full = path.join(userDir, entry);
       try {
         const st = fs.statSync(full);

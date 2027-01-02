@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,12 +36,20 @@ import {
   validateUploadedFile,
   inspectZipSafety,
   sanitizeSvgContent,
+  sanitizeSvgContentStrict,
   checkUploadRateLimit,
+  checkDistributedUploadRateLimit,
+  recordUploadFailure,
+  isUploadAbuseBlocked,
+  acquireUploadSlot,
+  releaseUploadSlot,
 } from "../src/server/files/fileSecurityService";
 import {
   appendUploadChunk,
+  appendUploadChunkSafe,
   cancelUploadChunk,
   cleanupStaleUploadChunks,
+  isDurableVaultStorage,
 } from "../src/server/files/fileIntelligenceEngine";
 import type { MediaMetadata } from "../src/types";
 
@@ -185,9 +194,9 @@ async function main() {
 
   await test("Chunked server upload handles multi-chunk finalize, size mismatch, cancel, and stale cleanup", () => {
     const testUser = `test_att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const prevRoot = process.env.USER_FILES_ROOT;
+    const prevRoot = process.env.ADI_FILES_DIR;
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "adi-att-test-"));
-    process.env.USER_FILES_ROOT = tmpRoot;
+    process.env.ADI_FILES_DIR = tmpRoot;
     try {
       const part1 = Buffer.from("hello ");
       const part2 = Buffer.from("world!");
@@ -219,8 +228,8 @@ async function main() {
       const cleaned = cleanupStaleUploadChunks(testUser, -1);
       assert.ok(cleaned >= 1);
     } finally {
-      if (prevRoot === undefined) delete process.env.USER_FILES_ROOT;
-      else process.env.USER_FILES_ROOT = prevRoot;
+      if (prevRoot === undefined) delete process.env.ADI_FILES_DIR;
+      else process.env.ADI_FILES_DIR = prevRoot;
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
@@ -383,6 +392,244 @@ async function main() {
     });
     assert.equal(remoteEmpty.ok, false);
     if (!remoteEmpty.ok) assert.equal(remoteEmpty.code, "unavailable");
+  });
+
+  await test("Strict SVG allowlist sanitizer rejects DOCTYPE/ENTITY/CDATA and strips active elements, external refs, and unsafe styles", () => {
+    assert.throws(() => sanitizeSvgContentStrict(`<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>`));
+    assert.throws(() => sanitizeSvgContentStrict(`<svg><![CDATA[<script>alert(1)</script>]]></svg>`));
+    assert.throws(() => sanitizeSvgContentStrict(`<div>not an svg</div>`));
+
+    const complex = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <script>evil()</script>
+      <foreignObject><iframe src="https://evil.example"></iframe></foreignObject>
+      <animate attributeName="x" from="0" to="10" dur="1s" />
+      <rect x="0" y="0" width="50" height="50" fill="url(https://evil.example/x.svg#a)" style="fill: #00ff00; background-image: url(https://evil.example/bg.png); stroke: red" onclick="bad()" />
+      <a href="https://phish.example"><text x="5" y="15">Hi</text></a>
+      <use href="#local-shape" />
+      <circle id="local-shape" cx="25" cy="25" r="10" fill="#123456" />
+    </svg>`;
+    const { safeSvg, removedElements, removedAttributes } = sanitizeSvgContentStrict(complex);
+    assert.ok(!/<script/i.test(safeSvg));
+    assert.ok(!/<foreignObject/i.test(safeSvg));
+    assert.ok(!/<animate/i.test(safeSvg));
+    assert.ok(!/onclick/i.test(safeSvg));
+    assert.ok(!/evil\.example/i.test(safeSvg));
+    assert.ok(!/phish\.example/i.test(safeSvg));
+    assert.ok(safeSvg.includes('href="#local-shape"'), "internal fragment href must be preserved");
+    assert.ok(safeSvg.includes("fill: #00ff00") || safeSvg.includes("fill:#00ff00"), "safe style fill preserved");
+    assert.ok(safeSvg.includes("<circle"), "safe circle preserved");
+    assert.ok(removedElements >= 3, `expected >= 3 removed elements, got ${removedElements}`);
+    assert.ok(removedAttributes > 0, `expected > 0 removed attributes, got ${removedAttributes}`);
+  });
+
+  await test("Chunked upload enforces sequential ordering, missing-chunk check, ownership, SHA-256, SVG sanitization, and concurrency", async () => {
+    const prevRoot = process.env.ADI_FILES_DIR;
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "adi-chunk-hard-"));
+    process.env.ADI_FILES_DIR = tmpRoot;
+    const userA = `chunk_a_${Date.now()}`;
+    const userB = `chunk_b_${Date.now()}`;
+    try {
+      // Sequential index happy path + SHA-256 match
+      const p0 = Buffer.from("Hello, ");
+      const p1 = Buffer.from("Adi AI!");
+      const fullSha = crypto.createHash("sha256").update(Buffer.concat([p0, p1])).digest("hex");
+      const s0 = appendUploadChunk(userA, "seq_ok", "msg.txt", p0, false, "text/plain", { chunkIndex: 0, totalChunks: 2 });
+      assert.equal(s0.nextChunkIndex, 1);
+
+      // Duplicate chunk index rejected
+      assert.throws(() =>
+        appendUploadChunk(userA, "seq_ok", "msg.txt", p0, false, "text/plain", { chunkIndex: 0, totalChunks: 2 })
+      );
+      // Out-of-order chunk index rejected
+      assert.throws(() =>
+        appendUploadChunk(userA, "seq_ok", "msg.txt", p1, true, "text/plain", { chunkIndex: 5, totalChunks: 2 })
+      );
+      // Wrong-user ownership rejected
+      assert.throws(() =>
+        appendUploadChunk(userB, "seq_ok", "msg.txt", p1, true, "text/plain", { chunkIndex: 1, totalChunks: 2 })
+      );
+
+      // Finalize valid sequential upload
+      const s1 = appendUploadChunk(userA, "seq_ok", "msg.txt", p1, true, "text/plain", {
+        chunkIndex: 1,
+        totalChunks: 2,
+        expectedSize: 14,
+        expectedSha256: fullSha,
+      });
+      assert.equal(s1.sha256, fullSha);
+      assert.ok(s1.record?.id);
+
+      // Missing chunk on early finalize rejected
+      appendUploadChunk(userA, "seq_miss", "miss.txt", p0, false, "text/plain", { chunkIndex: 0, totalChunks: 3 });
+      assert.throws(() =>
+        appendUploadChunk(userA, "seq_miss", "miss.txt", p1, true, "text/plain", { chunkIndex: 1, totalChunks: 3 })
+      );
+
+      // SHA-256 mismatch rejected and cleaned up
+      assert.throws(() =>
+        appendUploadChunk(userA, "seq_sha", "sha.txt", Buffer.from("tampered"), true, "text/plain", {
+          chunkIndex: 0,
+          totalChunks: 1,
+          expectedSha256: "0".repeat(64),
+        })
+      );
+
+      // Chunked SVG finalize runs strict sanitizer
+      const dirtySvg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><circle cx="5" cy="5" r="4"/></svg>`);
+      const svgRes = appendUploadChunk(userA, "seq_svg", "icon.svg", dirtySvg, true, "image/svg+xml", {
+        chunkIndex: 0,
+        totalChunks: 1,
+      });
+      assert.ok(svgRes.record?.id);
+      const savedSvgBytes = fs.readFileSync(path.join(tmpRoot, userA, svgRes.storagePath), "utf8");
+      assert.ok(!/<script/i.test(savedSvgBytes), "chunked SVG must be sanitized on finalize");
+      assert.ok(savedSvgBytes.includes("<circle"));
+
+      // Concurrent safe wrapper executes sequentially without corrupting state
+      const [c0, c1] = await Promise.all([
+        appendUploadChunkSafe(userA, "seq_conc", "conc.txt", Buffer.from("AAA"), false, "text/plain", { chunkIndex: 0, totalChunks: 2 }),
+        appendUploadChunkSafe(userA, "seq_conc", "conc.txt", Buffer.from("BBB"), true, "text/plain", { chunkIndex: 1, totalChunks: 2, expectedSize: 6 }),
+      ]);
+      assert.equal(c0.nextChunkIndex, 1);
+      assert.equal(c1.bytesWritten, 6);
+      assert.ok(c1.record?.id);
+    } finally {
+      if (prevRoot === undefined) delete process.env.ADI_FILES_DIR;
+      else process.env.ADI_FILES_DIR = prevRoot;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  await test("isDurableVaultStorage honestly distinguishes explicit persistent dir from ephemeral tmpdir", () => {
+    const prevFiles = process.env.ADI_FILES_DIR;
+    const prevPersist = process.env.ADI_PERSISTENT_DATA_DIR;
+    try {
+      delete process.env.ADI_FILES_DIR;
+      delete process.env.ADI_PERSISTENT_DATA_DIR;
+      assert.equal(isDurableVaultStorage(), false);
+
+      process.env.ADI_FILES_DIR = os.tmpdir();
+      assert.equal(isDurableVaultStorage(), true);
+    } finally {
+      if (prevFiles === undefined) delete process.env.ADI_FILES_DIR;
+      else process.env.ADI_FILES_DIR = prevFiles;
+      if (prevPersist === undefined) delete process.env.ADI_PERSISTENT_DATA_DIR;
+      else process.env.ADI_PERSISTENT_DATA_DIR = prevPersist;
+    }
+  });
+
+  await test("Distributed rate limiter reports backend honestly, abuse throttling blocks repeated failures, and concurrency slots release", async () => {
+    const uid = `dist_rl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const r1 = await checkDistributedUploadRateLimit(uid, "upload", 2);
+    assert.equal(r1.allowed, true);
+    assert.ok(r1.backend === "local_fallback" || r1.backend === "supabase");
+    if (r1.backend === "local_fallback") assert.equal(r1.distributed, false);
+    const r2 = await checkDistributedUploadRateLimit(uid, "upload", 2);
+    assert.equal(r2.allowed, true);
+    const r3 = await checkDistributedUploadRateLimit(uid, "upload", 2);
+    assert.equal(r3.allowed, false);
+
+    // Abuse throttling
+    const badUid = `abuse_${Date.now()}`;
+    assert.equal(isUploadAbuseBlocked(badUid, 3).blocked, false);
+    recordUploadFailure(badUid);
+    recordUploadFailure(badUid);
+    recordUploadFailure(badUid);
+    assert.equal(isUploadAbuseBlocked(badUid, 3).blocked, true);
+
+    // Concurrency slot limit
+    const slotUid = `slot_${Date.now()}`;
+    assert.equal(acquireUploadSlot(slotUid, 2), true);
+    assert.equal(acquireUploadSlot(slotUid, 2), true);
+    assert.equal(acquireUploadSlot(slotUid, 2), false);
+    releaseUploadSlot(slotUid);
+    assert.equal(acquireUploadSlot(slotUid, 2), true);
+    releaseUploadSlot(slotUid);
+    releaseUploadSlot(slotUid);
+  });
+
+  await test("resolveAttachmentForAI enforces provider compatibility, blocks dangling refs, detects Supabase storagePath, and screens fetchBase64 bytes", async () => {
+    // Gemini rejects raw image/svg+xml when enforceProviderMime is enabled
+    const svgB64 = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'></svg>").toString("base64");
+    const svgGemini = await resolveAttachmentForAI(
+      `data:image/svg+xml;base64,${svgB64}`,
+      { fileName: "logo.svg", mimeType: "image/svg+xml" },
+      { provider: "gemini", enforceProviderMime: true }
+    );
+    assert.equal(svgGemini.ok, false);
+    if (!svgGemini.ok) assert.equal(svgGemini.code, "unsupported_for_provider");
+
+    // Dangling local-att: refused honestly
+    const danglingLocal = await resolveAttachmentForAI("local-att:nonexistent_123", { fileName: "lost.pdf" });
+    assert.equal(danglingLocal.ok, false);
+    if (!danglingLocal.ok) assert.equal(danglingLocal.code, "unavailable");
+
+    // Unresolved blob: without fetchBase64 refused honestly
+    const danglingBlob = await resolveAttachmentForAI("blob:https://example.com/lost", { fileName: "lost.png" });
+    assert.equal(danglingBlob.ok, false);
+    if (!danglingBlob.ok) assert.equal(danglingBlob.code, "unavailable");
+
+    // Bare Supabase storagePath reports source: "supabase"
+    const supaRes = await resolveAttachmentForAI(
+      "uid123/sha256_abc_photo.png",
+      { fileName: "photo.png", mimeType: "image/png", storagePath: "uid123/sha256_abc_photo.png" },
+      {
+        provider: "gemini",
+        enforceProviderMime: true,
+        fetchBase64: async () => ({
+          mimeType: "image/png",
+          data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64"),
+        }),
+      }
+    );
+    assert.equal(supaRes.ok, true);
+    if (supaRes.ok) {
+      assert.equal(supaRes.source, "supabase");
+      assert.equal(supaRes.storagePath, "uid123/sha256_abc_photo.png");
+    }
+
+    // Disguised PE returned by fetchBase64 is blocked
+    const peRemote = await resolveAttachmentForAI(
+      "https://storage.example.com/spoofed.png",
+      { fileName: "spoofed.png" },
+      {
+        fetchBase64: async () => ({
+          mimeType: "image/png",
+          data: Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]).toString("base64"),
+        }),
+      }
+    );
+    assert.equal(peRemote.ok, false);
+    if (!peRemote.ok) assert.equal(peRemote.code, "blocked_signature");
+  });
+
+  await test("matchMediaMetadata prioritizes stable fileId/storagePath/contentHash over downloadURL", () => {
+    const items: MediaMetadata[] = [
+      {
+        mediaId: "m_url",
+        fileId: "file_url",
+        type: "file",
+        mimeType: "application/pdf",
+        storagePath: "uid/other_path.pdf",
+        downloadURL: "uid/target_path.pdf",
+        fileName: "WrongByUrl.pdf",
+        size: 100,
+        createdAt: 1,
+      },
+      {
+        mediaId: "m_path",
+        fileId: "file_path",
+        type: "file",
+        mimeType: "application/pdf",
+        storagePath: "uid/target_path.pdf",
+        downloadURL: "https://example.com/signed-v2.pdf",
+        fileName: "RightByStoragePath.pdf",
+        size: 100,
+        createdAt: 2,
+      },
+    ];
+    assert.equal(matchMediaMetadata("uid/target_path.pdf", items)?.fileName, "RightByStoragePath.pdf");
+    assert.equal(matchMediaMetadata("file_url", items)?.fileName, "WrongByUrl.pdf");
   });
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed`);

@@ -1,21 +1,37 @@
 import { compressAndOptimizeImage, formatFileSize } from "../utils/fileValidation";
 import {
+  auditBrowserStorage,
   cacheMediaBlobDeduped,
   getIndexedDbMediaUsage,
+  getLastBrowserStorageAudit,
+  markMediaSyncStatus,
   runFullCacheCleanup,
   CacheCleanupResult,
+  StorageAuditReport,
 } from "./indexedDBCache";
 import { uploadMediaToSupabaseStorage, isSupabaseConfigured } from "./supabase";
 import { dataUrlToBlobFast, downscaleImageToBlob, DEFAULT_IMAGE_MAX_EDGE, DEFAULT_IMAGE_QUALITY, DEFAULT_TARGET_MAX_BYTES } from "./mediaHash";
 import { useState, useEffect, useCallback } from "react";
 import { apiFetch } from "../config/api";
 
+export interface CloudMediaByType {
+  image: { count: number; bytes: number };
+  video: { count: number; bytes: number };
+  audio: { count: number; bytes: number };
+  threeD: { count: number; bytes: number };
+  other: { count: number; bytes: number };
+}
+
 export interface StorageStats {
+  cloudApiOk: boolean;
+  cloudError: string | null;
+  cloudAccountingSource: string;
+  cloudVerifiedAt: number | null;
   cloudMediaBytes: number;
   displayedUsedBytes: number;
   cloudMediaQuotaBytes: number;
-  cloudMediaPercent: number; // 0..100 clamped for progress bar
-  rawPercent: number; // un-clamped real percentage (may exceed 100 if over quota)
+  cloudMediaPercent: number;
+  rawPercent: number;
   isOverQuota: boolean;
   usingLocalFallback: boolean;
   cloudMediaCount: number;
@@ -23,16 +39,51 @@ export interface StorageStats {
   chatMediaCount: number;
   threeDMediaBytes: number;
   threeDMediaCount: number;
+  uploadedMediaBytes: number;
+  uploadedMediaCount: number;
+  generatedMediaBytes: number;
+  generatedMediaCount: number;
+  cloudByType: CloudMediaByType;
   duplicateRowsSkipped: number;
   databaseMessageCount: number;
   estimatedDbBytes: number;
+  estimatedDbBytesIsEstimate: boolean;
   localCacheBytes: number;
   localCacheCount: number;
   mediaStoreBytes: number;
+  mediaBlobBytes: number;
+  mediaThumbnailBytes: number;
   imagesStoreBytes: number;
+  sessionsStoreBytes: number;
+  totalIdbBytes: number;
+  cacheStorageTotalBytes: number;
+  localStorageBytes: number;
+  browserEstimateUsageBytes: number;
+  browserEstimateQuotaBytes: number;
+  otherEstimatedBytes: number;
+  effectiveBrowserTotalBytes: number;
+  browserTotalIsEstimate: boolean;
+  browserAudit: StorageAuditReport | null;
   savedBytesViaCompression: number;
   status: "healthy" | "warning" | "critical";
   isSupabaseConnected: boolean;
+}
+
+const EMPTY_BY_TYPE: CloudMediaByType = {
+  image: { count: 0, bytes: 0 },
+  video: { count: 0, bytes: 0 },
+  audio: { count: 0, bytes: 0 },
+  threeD: { count: 0, bytes: 0 },
+  other: { count: 0, bytes: 0 },
+};
+
+const AUDIT_CACHE_TTL_MS = 30_000;
+
+export async function runBrowserStorageAudit(force = false): Promise<StorageAuditReport | null> {
+  return auditBrowserStorage(force ? "On-Demand Refresh" : "Gallery Open", {
+    maxAgeMs: force ? 0 : AUDIT_CACHE_TTL_MS,
+    logToConsole: false,
+  });
 }
 
 // Real Supabase free-tier storage bucket limit (1 GB = 1,000 MB).
@@ -180,8 +231,14 @@ export async function cleanTemporaryMediaCache(maxAgeDays: number = 14): Promise
       legacyImagesRemoved: 0,
       cacheStorageEntriesRemoved: 0,
       cacheStorageFreedBytes: 0,
+      obsoleteCachesRemoved: 0,
+      protectedSkippedCount: 0,
+      migrationErrors: [err instanceof Error ? err.message : String(err)],
       beforeBytes: 0,
       afterBytes: 0,
+      beforeBrowserBytes: 0,
+      afterBrowserBytes: 0,
+      totalBrowserFreedBytes: 0,
     };
   }
 }
@@ -198,21 +255,28 @@ export async function persistGeneratedImageToSupabase(
   imageIndex: number,
   userId: string,
   prompt?: string
-): Promise<{ downloadURL: string; storagePath?: string; savedBytes: number; mediaId?: string }> {
+): Promise<{
+  downloadURL: string;
+  storagePath?: string;
+  savedBytes: number;
+  mediaId?: string;
+  syncStatus?: "synced" | "unsynced" | "failed" | "local_only";
+  error?: string;
+}> {
   let downloadURL = "";
   let storagePath = "";
   let savedBytes = 0;
   let mediaId = "";
+  let syncStatus: "synced" | "unsynced" | "failed" | "local_only" = "local_only";
+  let error: string | undefined;
 
-  // Never persist user media when signed out or for guest placeholders
   const { auth } = await import("./firebase");
   const realUser = auth?.currentUser;
   if (!realUser || realUser.isAnonymous || !userId || userId === "guest" || userId === "guest_user" || realUser.uid !== userId) {
-    return { downloadURL, storagePath, savedBytes, mediaId };
+    return { downloadURL, storagePath, savedBytes, mediaId, syncStatus };
   }
 
   try {
-    // 1. Optimize to compact WebP/JPEG Blob (no redundant base64 copy created!)
     const opt = await optimizeImageForStorage(dataUrlOrBlob, {
       preferredFormat: "image/webp",
       quality: DEFAULT_IMAGE_QUALITY,
@@ -223,56 +287,67 @@ export async function persistGeneratedImageToSupabase(
     });
     savedBytes = opt.savingsBytes;
 
-    // 2. Store ONCE in `media_cache` keyed by SHA-256 content hash
     const alias = `${messageId}_${imageIndex}`;
     const stored = await cacheMediaBlobDeduped(opt.blob, {
       mimeType: opt.blob.type || "image/webp",
+      mediaKind: "image",
+      syncStatus: "unsynced",
       alias,
       prompt,
       width: opt.width,
       height: opt.height,
     });
     mediaId = stored.mediaId;
-    downloadURL = stored.ref; // Lightweight `idb-media:sha256:<hex>` reference
+    downloadURL = stored.ref;
+    syncStatus = "unsynced";
+    if (stored.error) error = stored.error;
 
-    // 3. Upload to Supabase Storage bucket if configured
     if (isSupabaseConfigured() && userId) {
       const ext = opt.blob.type === "image/jpeg" ? "jpg" : "webp";
       const fileName = `generated_${stored.mediaId.replace("sha256:", "").slice(0, 16)}.${ext}`;
-      const supaResult = await uploadMediaToSupabaseStorage(
-        opt.blob,
-        fileName,
-        opt.blob.type || "image/webp",
-        userId,
-        {
-          mediaId: stored.mediaId,
-          messageId,
-          imageIndex,
-          prompt,
-          source: "ai_generated",
-          optimized: true,
-          originalSize: opt.originalSize,
-          compressedSize: opt.compressedSize,
-        }
-      );
+      try {
+        const supaResult = await uploadMediaToSupabaseStorage(
+          opt.blob,
+          fileName,
+          opt.blob.type || "image/webp",
+          userId,
+          {
+            mediaId: stored.mediaId,
+            messageId,
+            imageIndex,
+            prompt,
+            source: "ai_generated",
+            optimized: true,
+            originalSize: opt.originalSize,
+            compressedSize: opt.compressedSize,
+          }
+        );
 
-      if (supaResult?.publicUrl) {
-        downloadURL = supaResult.publicUrl;
-        storagePath = supaResult.storagePath;
-        // Attach the remote http(s) URL to the single existing `media_cache` record
-        cacheMediaBlobDeduped(opt.blob, {
-          mimeType: opt.blob.type || "image/webp",
-          downloadURL: supaResult.publicUrl,
-          alias,
-          skipEviction: true,
-        }).catch(() => {});
+        if (supaResult?.publicUrl) {
+          downloadURL = supaResult.publicUrl;
+          storagePath = supaResult.storagePath;
+          syncStatus = "synced";
+          markMediaSyncStatus(stored.mediaId, "synced", { downloadURL: supaResult.publicUrl }).catch(() => {});
+        } else {
+          syncStatus = "local_only";
+          markMediaSyncStatus(stored.mediaId, "local_only").catch(() => {});
+        }
+      } catch (upErr: any) {
+        syncStatus = "failed";
+        error = upErr?.message || String(upErr);
+        markMediaSyncStatus(stored.mediaId, "failed", { lastError: error }).catch(() => {});
       }
+    } else {
+      syncStatus = "local_only";
+      markMediaSyncStatus(stored.mediaId, "local_only").catch(() => {});
     }
-  } catch (err) {
+  } catch (err: any) {
+    syncStatus = "failed";
+    error = err?.message || String(err);
     console.warn("[StorageManager] Generated image persistence notice:", err);
   }
 
-  return { downloadURL, storagePath, savedBytes, mediaId };
+  return { downloadURL, storagePath, savedBytes, mediaId, syncStatus, error };
 }
 
 /**
@@ -280,75 +355,147 @@ export async function persistGeneratedImageToSupabase(
  * Always computes percentage from the exact same `displayedUsedBytes` and `quotaBytes`
  * values shown to the user (fixes the "151 MB / 15 MB · 0% used" mismatch bug).
  */
-export async function fetchStorageStats(userId?: string): Promise<StorageStats> {
+export async function fetchStorageStats(
+  userId?: string,
+  options?: { forceAudit?: boolean }
+): Promise<StorageStats> {
+  let cloudApiOk = false;
+  let cloudError: string | null = null;
+  let cloudAccountingSource = "unavailable";
+  let cloudVerifiedAt: number | null = null;
   let cloudMediaBytes = 0;
   let cloudMediaCount = 0;
   let chatMediaBytes = 0;
   let chatMediaCount = 0;
   let threeDMediaBytes = 0;
   let threeDMediaCount = 0;
+  let uploadedMediaBytes = 0;
+  let uploadedMediaCount = 0;
+  let generatedMediaBytes = 0;
+  let generatedMediaCount = 0;
+  let cloudByType: CloudMediaByType = {
+    image: { count: 0, bytes: 0 },
+    video: { count: 0, bytes: 0 },
+    audio: { count: 0, bytes: 0 },
+    threeD: { count: 0, bytes: 0 },
+    other: { count: 0, bytes: 0 },
+  };
   let duplicateRowsSkipped = 0;
   let databaseMessageCount = 0;
   let estimatedDbBytes = 0;
   let quotaBytes = GLOBAL_SUPABASE_BUCKET_LIMIT_BYTES;
   const isSupabase = isSupabaseConfigured();
 
-  // 1. Fetch verified stats & real bucket limit from server bridge
   if (userId) {
     try {
-      const token = localStorage.getItem("adi_firebase_token") || "";
+      let token = "";
+      try {
+        const { auth } = await import("./firebase");
+        if (auth?.currentUser && !auth.currentUser.isAnonymous) {
+          token = await auth.currentUser.getIdToken();
+        }
+      } catch {}
+      if (!token) {
+        try {
+          token = localStorage.getItem("adi_firebase_token") || "";
+        } catch {}
+      }
+
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (token) headers["Authorization"] = `Bearer ${token}`;
 
       const res = await apiFetch(`/api/supabase/bridge/storage-stats?userId=${encodeURIComponent(userId)}`, {
         headers,
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          cloudMediaBytes = Math.max(0, Number(data.cloudMediaBytes) || 0);
-          cloudMediaCount = Math.max(0, Number(data.cloudMediaCount) || 0);
-          chatMediaBytes = Math.max(0, Number(data.chatMediaBytes ?? cloudMediaBytes) || 0);
-          chatMediaCount = Math.max(0, Number(data.chatMediaCount ?? cloudMediaCount) || 0);
-          threeDMediaBytes = Math.max(0, Number(data.threeDMediaBytes) || 0);
-          threeDMediaCount = Math.max(0, Number(data.threeDMediaCount) || 0);
-          duplicateRowsSkipped = Math.max(0, Number(data.duplicateRowsSkipped) || 0);
-          databaseMessageCount = Math.max(0, Number(data.databaseMessageCount) || 0);
-          estimatedDbBytes = Math.max(0, Number(data.estimatedDbBytes) || 0);
-          const serverQuota = Number(data.globalBucketQuotaBytes);
-          if (Number.isFinite(serverQuota) && serverQuota > 0) {
-            quotaBytes = serverQuota;
-          }
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        cloudApiOk = true;
+        cloudAccountingSource = String(data.cloudAccountingSource || "media_assets_metadata");
+        cloudVerifiedAt = Number(data.verifiedAt) || Date.now();
+        cloudMediaBytes = Math.max(0, Number(data.cloudMediaBytes) || 0);
+        cloudMediaCount = Math.max(0, Number(data.cloudMediaCount) || 0);
+        chatMediaBytes = Math.max(0, Number(data.chatMediaBytes ?? cloudMediaBytes) || 0);
+        chatMediaCount = Math.max(0, Number(data.chatMediaCount ?? cloudMediaCount) || 0);
+        threeDMediaBytes = Math.max(0, Number(data.threeDMediaBytes) || 0);
+        threeDMediaCount = Math.max(0, Number(data.threeDMediaCount) || 0);
+        uploadedMediaBytes = Math.max(0, Number(data.uploadedMediaBytes) || 0);
+        uploadedMediaCount = Math.max(0, Number(data.uploadedMediaCount) || 0);
+        generatedMediaBytes = Math.max(0, Number(data.generatedMediaBytes) || 0);
+        generatedMediaCount = Math.max(0, Number(data.generatedMediaCount) || 0);
+        if (data.byType && typeof data.byType === "object") {
+          cloudByType = {
+            image: { count: Number(data.byType.image?.count) || 0, bytes: Number(data.byType.image?.bytes) || 0 },
+            video: { count: Number(data.byType.video?.count) || 0, bytes: Number(data.byType.video?.bytes) || 0 },
+            audio: { count: Number(data.byType.audio?.count) || 0, bytes: Number(data.byType.audio?.bytes) || 0 },
+            threeD: { count: Number(data.byType.threeD?.count) || 0, bytes: Number(data.byType.threeD?.bytes) || 0 },
+            other: { count: Number(data.byType.other?.count) || 0, bytes: Number(data.byType.other?.bytes) || 0 },
+          };
         }
+        duplicateRowsSkipped = Math.max(0, Number(data.duplicateRowsSkipped) || 0);
+        databaseMessageCount = Math.max(0, Number(data.databaseMessageCount) || 0);
+        estimatedDbBytes = Math.max(0, Number(data.estimatedDbBytes) || 0);
+        const serverQuota = Number(data.globalBucketQuotaBytes);
+        if (Number.isFinite(serverQuota) && serverQuota > 0) {
+          quotaBytes = serverQuota;
+        }
+      } else {
+        cloudApiOk = false;
+        cloudError = String(data?.error || `Cloud storage API returned HTTP ${res.status}`);
       }
-    } catch {}
+    } catch (err: any) {
+      cloudApiOk = false;
+      cloudError = err?.message || "Failed to reach cloud storage stats endpoint.";
+    }
+  } else {
+    cloudError = "Sign in to view Supabase Cloud storage usage.";
   }
 
-  // 2. Measure actual local IndexedDB cache usage
   let localCacheBytes = 0;
   let localCacheCount = 0;
   let mediaStoreBytes = 0;
+  let mediaBlobBytes = 0;
+  let mediaThumbnailBytes = 0;
   let imagesStoreBytes = 0;
+  let sessionsStoreBytes = 0;
+  let totalIdbBytes = 0;
+  let cacheStorageTotalBytes = 0;
+  let localStorageBytes = 0;
+  let browserEstimateUsageBytes = 0;
+  let browserEstimateQuotaBytes = 0;
+  let otherEstimatedBytes = 0;
+  let effectiveBrowserTotalBytes = 0;
+  let browserTotalIsEstimate = false;
+  let browserAudit: StorageAuditReport | null = getLastBrowserStorageAudit();
+
   try {
-    const usage = await getIndexedDbMediaUsage();
+    const [usage, audit] = await Promise.all([
+      getIndexedDbMediaUsage(),
+      runBrowserStorageAudit(Boolean(options?.forceAudit)),
+    ]);
     localCacheBytes = usage.bytes;
     localCacheCount = usage.count;
     mediaStoreBytes = usage.mediaStoreBytes;
+    mediaBlobBytes = usage.mediaBlobBytes;
+    mediaThumbnailBytes = usage.mediaThumbnailBytes;
     imagesStoreBytes = usage.imagesStoreBytes;
+    sessionsStoreBytes = usage.sessionsStoreBytes;
+    totalIdbBytes = usage.totalIdbBytes;
+    if (audit) {
+      browserAudit = audit;
+      cacheStorageTotalBytes = audit.cacheStorageTotalBytes;
+      localStorageBytes = audit.localStorageBytes;
+      browserEstimateUsageBytes = audit.browserEstimateUsageBytes;
+      browserEstimateQuotaBytes = audit.browserEstimateQuotaBytes;
+      otherEstimatedBytes = audit.otherEstimatedBytes;
+      effectiveBrowserTotalBytes = audit.effectiveBrowserTotalBytes;
+      browserTotalIsEstimate = audit.totalIsEstimate;
+    } else {
+      effectiveBrowserTotalBytes = totalIdbBytes;
+    }
   } catch {}
 
-  if (databaseMessageCount === 0) {
-    try {
-      const raw = localStorage.getItem("adi_chat_sessions_v1");
-      if (raw) {
-        estimatedDbBytes = raw.length;
-        databaseMessageCount = Math.max(1, Math.round(raw.length / 500));
-      }
-    } catch {}
-  }
-
-  const usingLocalFallback = cloudMediaBytes <= 0 && localCacheBytes > 0;
-  const displayedUsedBytes = cloudMediaBytes > 0 ? cloudMediaBytes : localCacheBytes;
+  const displayedUsedBytes = cloudApiOk ? cloudMediaBytes : 0;
+  const usingLocalFallback = false;
   const rawPercent = quotaBytes > 0 ? (displayedUsedBytes / quotaBytes) * 100 : 0;
   const clampedPercent = Math.min(100, Math.max(0, rawPercent));
   const roundedPercent = clampedPercent > 0 && clampedPercent < 1 ? Number(clampedPercent.toFixed(1)) : Math.round(clampedPercent);
@@ -358,6 +505,10 @@ export async function fetchStorageStats(userId?: string): Promise<StorageStats> 
     isOverQuota || rawPercent >= 90 ? "critical" : rawPercent >= 70 ? "warning" : "healthy";
 
   return {
+    cloudApiOk,
+    cloudError,
+    cloudAccountingSource,
+    cloudVerifiedAt,
     cloudMediaBytes,
     displayedUsedBytes,
     cloudMediaQuotaBytes: quotaBytes,
@@ -370,24 +521,43 @@ export async function fetchStorageStats(userId?: string): Promise<StorageStats> 
     chatMediaCount,
     threeDMediaBytes,
     threeDMediaCount,
+    uploadedMediaBytes,
+    uploadedMediaCount,
+    generatedMediaBytes,
+    generatedMediaCount,
+    cloudByType,
     duplicateRowsSkipped,
     databaseMessageCount,
     estimatedDbBytes,
+    estimatedDbBytesIsEstimate: true,
     localCacheBytes,
     localCacheCount,
     mediaStoreBytes,
+    mediaBlobBytes,
+    mediaThumbnailBytes,
     imagesStoreBytes,
+    sessionsStoreBytes,
+    totalIdbBytes,
+    cacheStorageTotalBytes,
+    localStorageBytes,
+    browserEstimateUsageBytes,
+    browserEstimateQuotaBytes,
+    otherEstimatedBytes,
+    effectiveBrowserTotalBytes,
+    browserTotalIsEstimate,
+    browserAudit,
     savedBytesViaCompression: sessionSavedBytes,
     status,
     isSupabaseConnected: isSupabase,
   };
 }
 
-/**
- * React hook to track storage usage on-demand without background polling
- */
 export function useStorageStats(userId?: string, enabled: boolean = true) {
   const [stats, setStats] = useState<StorageStats>({
+    cloudApiOk: false,
+    cloudError: null,
+    cloudAccountingSource: "unavailable",
+    cloudVerifiedAt: null,
     cloudMediaBytes: 0,
     displayedUsedBytes: 0,
     cloudMediaQuotaBytes: GLOBAL_SUPABASE_BUCKET_LIMIT_BYTES,
@@ -400,24 +570,42 @@ export function useStorageStats(userId?: string, enabled: boolean = true) {
     chatMediaCount: 0,
     threeDMediaBytes: 0,
     threeDMediaCount: 0,
+    uploadedMediaBytes: 0,
+    uploadedMediaCount: 0,
+    generatedMediaBytes: 0,
+    generatedMediaCount: 0,
+    cloudByType: EMPTY_BY_TYPE,
     duplicateRowsSkipped: 0,
     databaseMessageCount: 0,
     estimatedDbBytes: 0,
+    estimatedDbBytesIsEstimate: true,
     localCacheBytes: 0,
     localCacheCount: 0,
     mediaStoreBytes: 0,
+    mediaBlobBytes: 0,
+    mediaThumbnailBytes: 0,
     imagesStoreBytes: 0,
+    sessionsStoreBytes: 0,
+    totalIdbBytes: 0,
+    cacheStorageTotalBytes: 0,
+    localStorageBytes: 0,
+    browserEstimateUsageBytes: 0,
+    browserEstimateQuotaBytes: 0,
+    otherEstimatedBytes: 0,
+    effectiveBrowserTotalBytes: 0,
+    browserTotalIsEstimate: false,
+    browserAudit: null,
     savedBytesViaCompression: sessionSavedBytes,
     status: "healthy",
     isSupabaseConnected: false,
   });
   const [loading, setLoading] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (forceAudit = false) => {
     if (!enabled) return;
     setLoading(true);
     try {
-      const s = await fetchStorageStats(userId);
+      const s = await fetchStorageStats(userId, { forceAudit });
       setStats(s);
     } finally {
       setLoading(false);
@@ -426,7 +614,7 @@ export function useStorageStats(userId?: string, enabled: boolean = true) {
 
   useEffect(() => {
     if (enabled) {
-      refresh();
+      void refresh(false);
     }
   }, [refresh, enabled]);
 

@@ -50,3 +50,27 @@ export function getSkillsByCategory(
 ): SkillDefinition[] {
   return getAllSkills(customSkills).filter((s) => s.category === category);
 }
+
+export function getFeaturedSkills(customSkills: SkillDefinition[] = []): SkillDefinition[] {
+  return getAllSkills(customSkills).filter((s) => s.featured === true);
+}
+
+export function getNewV3Skills(): SkillDefinition[] {
+  return BUILTIN_SKILLS.filter((s) => s.isNewV3 === true);
+}
+
+export function getSkillSubCategories(
+  category?: SkillCategory,
+  customSkills: SkillDefinition[] = []
+): string[] {
+  const skills = category
+    ? getSkillsByCategory(category, customSkills)
+    : getAllSkills(customSkills);
+  const unique = new Set<string>();
+  for (const s of skills) {
+    if (s.subCategory && s.subCategory.trim()) {
+      unique.add(s.subCategory.trim());
+    }
+  }
+  return Array.from(unique).sort((a, b) => a.localeCompare(b));
+}

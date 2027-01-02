@@ -198,26 +198,282 @@ export function wrapUntrustedDocumentText(filename: string, text: string): strin
   return `<untrusted_file name="${sanitizeSafeFilename(filename)}">\n${text}\n</untrusted_file>`;
 }
 
+const ALLOWED_SVG_ELEMENTS = new Set([
+  'svg', 'g', 'defs', 'title', 'desc', 'metadata',
+  'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon',
+  'text', 'tspan',
+  'lineargradient', 'radialgradient', 'stop',
+  'clippath', 'mask', 'pattern', 'symbol', 'use', 'marker',
+  'filter', 'fegaussianblur', 'feoffset', 'femerge', 'femergenode',
+  'feblend', 'fecolormatrix', 'fedropshadow', 'feflood', 'fecomposite',
+]);
+
+const ALLOWED_SVG_ATTRS = new Set([
+  'id', 'class', 'xmlns', 'xmlns:xlink', 'version', 'viewbox', 'preserveaspectratio',
+  'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'dx', 'dy',
+  'cx', 'cy', 'r', 'rx', 'ry', 'fx', 'fy', 'd', 'points', 'pathlength',
+  'fill', 'fill-opacity', 'fill-rule', 'clip-rule',
+  'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
+  'stroke-dasharray', 'stroke-dashoffset', 'stroke-opacity',
+  'opacity', 'transform', 'vector-effect', 'shape-rendering', 'color',
+  'font-family', 'font-size', 'font-weight', 'font-style', 'letter-spacing',
+  'text-anchor', 'dominant-baseline', 'alignment-baseline',
+  'offset', 'stop-color', 'stop-opacity', 'spreadmethod',
+  'gradientunits', 'gradienttransform', 'patternunits', 'patterntransform',
+  'clippathunits', 'maskunits', 'maskcontentunits',
+  'clip-path', 'mask', 'filter', 'filterunits', 'primitiveunits',
+  'stddeviation', 'in', 'in2', 'mode', 'result', 'values', 'type',
+  'flood-color', 'flood-opacity', 'operator', 'k1', 'k2', 'k3', 'k4',
+  'markerwidth', 'markerheight', 'refx', 'refy', 'orient', 'marker-start', 'marker-mid', 'marker-end',
+  'role', 'aria-label', 'aria-hidden', 'focusable', 'tabindex',
+  'href', 'xlink:href', 'style',
+]);
+
+const ALLOWED_SVG_STYLE_PROPS = new Set([
+  'fill', 'fill-opacity', 'fill-rule', 'clip-rule',
+  'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit',
+  'stroke-dasharray', 'stroke-dashoffset', 'stroke-opacity',
+  'opacity', 'display', 'visibility', 'color', 'stop-color', 'stop-opacity',
+  'font-family', 'font-size', 'font-weight', 'font-style', 'text-anchor',
+  'letter-spacing', 'dominant-baseline', 'mix-blend-mode',
+]);
+
+function escapeSvgAttr(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function decodeBasicXmlEntities(val: string): string {
+  return val
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#([0-9]+);?/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+function sanitizeSvgStyleValue(rawStyle: string): string {
+  const safeDecls: string[] = [];
+  for (const part of rawStyle.split(';')) {
+    const colon = part.indexOf(':');
+    if (colon <= 0) continue;
+    const prop = part.slice(0, colon).trim().toLowerCase();
+    const val = decodeBasicXmlEntities(part.slice(colon + 1).trim());
+    if (!ALLOWED_SVG_STYLE_PROPS.has(prop)) continue;
+    if (/expression\s*\(|@import|behavior\s*:|javascript:|vbscript:|data:|https?:|\/\/|\\/i.test(val)) continue;
+    if (/url\s*\(/i.test(val) && !/^url\s*\(\s*#[a-zA-Z0-9._-]+\s*\)$/i.test(val)) continue;
+    safeDecls.push(`${prop}:${val}`);
+  }
+  return safeDecls.join(';');
+}
+
+export interface SvgSanitizeResult {
+  safeSvg: string;
+  removedElements: number;
+  removedAttributes: number;
+}
+
 /**
- * Strips active/scriptable elements and attributes from SVG markup
- * while preserving safe vector geometry, styles, and layout.
+ * Strict allowlist XML/SVG tokenizer-sanitizer.
+ * Rejects DOCTYPE/ENTITY/CDATA/unsafe processing instructions and rebuilds SVG
+ * exclusively from allowlisted elements, attributes, fragment-only refs, and safe styles.
+ */
+export function sanitizeSvgContentStrict(rawSvg: string): SvgSanitizeResult {
+  if (!rawSvg || typeof rawSvg !== 'string') {
+    throw new Error('SVG content is empty.');
+  }
+  const trimmed = rawSvg.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) {
+    throw new Error('SVG content is empty.');
+  }
+  if (/<!\s*(doctype|entity|element|attlist|notation)\b/i.test(trimmed)) {
+    throw new Error('SVG rejected: DTD/ENTITY declarations are not allowed.');
+  }
+  if (/<!\[cdata\[/i.test(trimmed)) {
+    throw new Error('SVG rejected: CDATA sections are not allowed.');
+  }
+  if (/<\?(?!xml\b)/i.test(trimmed)) {
+    throw new Error('SVG rejected: XML processing instructions are not allowed.');
+  }
+  if (!/<svg\b/i.test(trimmed)) {
+    throw new Error('SVG rejected: missing root <svg> element.');
+  }
+
+  let removedElements = 0;
+  let removedAttributes = 0;
+  const output: string[] = [];
+  const skipStack: string[] = [];
+  const openStack: string[] = [];
+
+  // Strip optional <?xml ...?> prolog and HTML/XML comments safely
+  const source = trimmed
+    .replace(/^\s*<\?xml\b[^?]*\?>\s*/i, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+
+  const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:._-]*)((?:\s+(?:[^>"']|"[^"]*"|'[^']*')*?)?)(\/?)\s*>|([^<]+)/g;
+  let match: RegExpExecArray | null;
+  let lastIndex = 0;
+  let sawRootSvg = false;
+
+  while ((match = tokenRe.exec(source)) !== null) {
+    if (match.index > lastIndex) {
+      const gap = source.slice(lastIndex, match.index);
+      if (gap.includes('<')) {
+        throw new Error('SVG rejected: malformed markup detected.');
+      }
+    }
+    lastIndex = tokenRe.lastIndex;
+
+    const [, closingSlash, rawTagName, rawAttrs = '', selfClosing, textNode] = match;
+
+    if (textNode !== undefined) {
+      if (skipStack.length === 0) {
+        // Preserve plain text inside safe text/title/desc elements; escape any angle brackets
+        const safeText = textNode.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        output.push(safeText);
+      }
+      continue;
+    }
+
+    const tag = rawTagName.toLowerCase();
+
+    if (closingSlash) {
+      if (skipStack.length > 0 && skipStack[skipStack.length - 1] === tag) {
+        skipStack.pop();
+        continue;
+      }
+      if (skipStack.length > 0) continue;
+      if (ALLOWED_SVG_ELEMENTS.has(tag)) {
+        const idx = openStack.lastIndexOf(tag);
+        if (idx !== -1) {
+          openStack.splice(idx, 1);
+          output.push(`</${rawTagName}>`);
+        }
+      }
+      continue;
+    }
+
+    if (skipStack.length > 0 || !ALLOWED_SVG_ELEMENTS.has(tag)) {
+      removedElements++;
+      if (!selfClosing) {
+        skipStack.push(tag);
+      }
+      continue;
+    }
+
+    if (tag === 'svg') {
+      sawRootSvg = true;
+    }
+
+    const serializedAttrs: string[] = [];
+    const attrRe = /([a-zA-Z_:][a-zA-Z0-9:._-]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let attrMatch: RegExpExecArray | null;
+    while ((attrMatch = attrRe.exec(rawAttrs)) !== null) {
+      const attrRawName = attrMatch[1];
+      const attrName = attrRawName.toLowerCase();
+      const attrRawVal = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '';
+
+      if (attrName.startsWith('on') || !ALLOWED_SVG_ATTRS.has(attrName)) {
+        removedAttributes++;
+        continue;
+      }
+
+      const decoded = decodeBasicXmlEntities(attrRawVal).trim();
+
+      if (attrName === 'href' || attrName === 'xlink:href') {
+        if (!/^#[a-zA-Z0-9._-]+$/.test(decoded)) {
+          removedAttributes++;
+          continue;
+        }
+        serializedAttrs.push(`${attrRawName}="${escapeSvgAttr(decoded)}"`);
+        continue;
+      }
+
+      if (attrName === 'style') {
+        const cleanStyle = sanitizeSvgStyleValue(decoded);
+        if (cleanStyle) {
+          serializedAttrs.push(`style="${escapeSvgAttr(cleanStyle)}"`);
+        } else {
+          removedAttributes++;
+        }
+        continue;
+      }
+
+      // Guard presentation attrs against url(external) or script schemes
+      if (/(?:javascript|vbscript):|data\s*:\s*text\/html|expression\s*\(/i.test(decoded)) {
+        removedAttributes++;
+        continue;
+      }
+      if (/url\s*\(/i.test(decoded) && !/^\s*url\s*\(\s*#[a-zA-Z0-9._-]+\s*\)\s*$/i.test(decoded)) {
+        removedAttributes++;
+        continue;
+      }
+      if ((attrName === 'xmlns' || attrName === 'xmlns:xlink') && !/^https?:\/\/www\.w3\.org\//i.test(decoded)) {
+        removedAttributes++;
+        continue;
+      }
+
+      serializedAttrs.push(`${attrRawName}="${escapeSvgAttr(decoded)}"`);
+    }
+
+    const attrStr = serializedAttrs.length > 0 ? ` ${serializedAttrs.join(' ')}` : '';
+    if (selfClosing) {
+      output.push(`<${rawTagName}${attrStr}/>`);
+    } else {
+      openStack.push(tag);
+      output.push(`<${rawTagName}${attrStr}>`);
+    }
+  }
+
+  if (lastIndex < source.length && source.slice(lastIndex).includes('<')) {
+    throw new Error('SVG rejected: trailing malformed markup detected.');
+  }
+
+  // Close any unclosed safe elements cleanly
+  while (openStack.length > 0) {
+    const tag = openStack.pop()!;
+    output.push(`</${tag}>`);
+  }
+
+  const safeSvg = output.join('').trim();
+  if (!sawRootSvg || !/<svg\b/i.test(safeSvg)) {
+    throw new Error('SVG rejected: no safe SVG root remained after sanitization.');
+  }
+  return { safeSvg, removedElements, removedAttributes };
+}
+
+/**
+ * Returns strictly allowlist-sanitized SVG markup or throws on unsafe/unparseable XML.
  */
 export function sanitizeSvgContent(rawSvg: string): string {
-  if (!rawSvg || typeof rawSvg !== 'string') return '';
-  return rawSvg
-    .replace(/<(script|foreignObject|iframe|object|embed|applet)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
-    .replace(/<(script|foreignObject|iframe|object|embed|applet)\b[^>]*\/?>/gi, '')
-    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(\s+(?:xlink:)?(?:href|src|action)\s*=\s*)(["'])\s*(?:javascript:|vbscript:|data:\s*text\/html)[^"']*\2/gi, '$1$2#$2')
-    .replace(/(\s+(?:xlink:)?(?:href|src|action)\s*=\s*)(?:javascript:|vbscript:|data:\s*text\/html)[^\s>]+/gi, '$1"#"')
-    .replace(/expression\s*\([^)]*\)/gi, '')
-    .replace(/url\s*\(\s*["']?\s*(?:javascript:|vbscript:)[^)]*\)/gi, 'none');
+  return sanitizeSvgContentStrict(rawSvg).safeSvg;
 }
 
 const uploadRateBuckets = new Map<string, number[]>();
+const uploadFailureBuckets = new Map<string, number[]>();
+const activeUploadSlots = new Map<string, number>();
+
+export interface RateLimitResult {
+  allowed: boolean;
+  retryAfterSec?: number;
+  distributed: boolean;
+  backend: 'supabase' | 'local_fallback';
+}
 
 /**
- * Lightweight per-user sliding-window upload rate limiter.
+ * Lightweight synchronous per-process sliding-window upload rate limiter.
+ * Retained for local/fallback checks and unit tests.
  */
 export function checkUploadRateLimit(userId: string, maxPerMinute = 40): { allowed: boolean; retryAfterSec?: number } {
   const key = String(userId || 'anon').slice(0, 128);
@@ -241,4 +497,83 @@ export function checkUploadRateLimit(userId: string, maxPerMinute = 40): { allow
   }
   return { allowed: true };
 }
+
+/**
+ * Shared rate limiter using persistentStore (Supabase KV) across serverless instances
+ * when configured, falling back conservatively to process-local limiting otherwise.
+ */
+export async function checkDistributedUploadRateLimit(
+  userId: string,
+  scope: string,
+  maxPerMinute = 40
+): Promise<RateLimitResult> {
+  const cleanUser = String(userId || 'anon').replace(/[^a-zA-Z0-9._:-]/g, '_').slice(0, 96);
+  const cleanScope = String(scope || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32);
+  const compositeKey = `${cleanScope}:${cleanUser}`;
+  const now = Date.now();
+  const windowMs = 60_000;
+
+  try {
+    const { detectPersistentBackendMode, kvGet, kvSet } = await import('../storage/persistentStore.js');
+    const mode = await detectPersistentBackendMode();
+    if (mode === 'supabase_tables' || mode === 'supabase_kv') {
+      const bucket = await kvGet<{ timestamps: number[] }>('rate_limits', compositeKey);
+      const recent = Array.isArray(bucket?.timestamps)
+        ? bucket!.timestamps.filter((ts) => typeof ts === 'number' && now - ts < windowMs)
+        : [];
+      if (recent.length >= maxPerMinute) {
+        const oldest = recent[0];
+        const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+        return { allowed: false, retryAfterSec, distributed: true, backend: 'supabase' };
+      }
+      recent.push(now);
+      await kvSet('rate_limits', compositeKey, { timestamps: recent.slice(-maxPerMinute) });
+      return { allowed: true, distributed: true, backend: 'supabase' };
+    }
+  } catch {
+    // Fall through to conservative local limiter
+  }
+
+  const localMax = Math.max(1, Math.min(maxPerMinute, 60));
+  const local = checkUploadRateLimit(compositeKey, localMax);
+  return { ...local, distributed: false, backend: 'local_fallback' };
+}
+
+export function recordUploadFailure(userId: string): void {
+  const key = String(userId || 'anon').slice(0, 128);
+  const now = Date.now();
+  const windowMs = 5 * 60_000;
+  const recent = (uploadFailureBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  recent.push(now);
+  uploadFailureBuckets.set(key, recent.slice(-50));
+}
+
+export function isUploadAbuseBlocked(userId: string, maxFailuresIn5Min = 20): { blocked: boolean; retryAfterSec?: number } {
+  const key = String(userId || 'anon').slice(0, 128);
+  const now = Date.now();
+  const windowMs = 5 * 60_000;
+  const recent = (uploadFailureBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  uploadFailureBuckets.set(key, recent);
+  if (recent.length >= maxFailuresIn5Min) {
+    const oldest = recent[0];
+    return { blocked: true, retryAfterSec: Math.max(1, Math.ceil((oldest + windowMs - now) / 1000)) };
+  }
+  return { blocked: false };
+}
+
+export function acquireUploadSlot(userId: string, maxConcurrent = 6): boolean {
+  const key = String(userId || 'anon').slice(0, 128);
+  const cur = activeUploadSlots.get(key) || 0;
+  if (cur >= maxConcurrent) return false;
+  activeUploadSlots.set(key, cur + 1);
+  return true;
+}
+
+export function releaseUploadSlot(userId: string): void {
+  const key = String(userId || 'anon').slice(0, 128);
+  const cur = activeUploadSlots.get(key) || 0;
+  if (cur <= 1) activeUploadSlots.delete(key);
+  else activeUploadSlots.set(key, cur - 1);
+}
+
 

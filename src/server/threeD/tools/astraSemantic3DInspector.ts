@@ -22,10 +22,9 @@ import { encodeRgbaPng } from "./astraTextureStudio.js";
  */
 
 const VISION_INSPECTOR_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
-  "gemini-3.1-flash-lite",
+  "gemini-helium",
   "gemini-4-hydrogen",
+  "gemini-3-flash-preview",
 ];
 
 const SPECIALIZED_CURVED_GEOMETRY_TYPES = new Set([
@@ -714,10 +713,11 @@ Critically check:
       for (const modelName of VISION_INSPECTOR_MODELS) {
         if (options.abortSignal?.aborted) break;
         if (isModelExhausted(modelName)) continue;
-        if (Date.now() - tVisionStart > 16000) break;
+        if (Date.now() - tVisionStart > 28000) break;
 
         let timer: ReturnType<typeof setTimeout> | null = null;
         try {
+          const isHeliumOrG4 = modelName.startsWith("gemini-4") || modelName === "gemini-helium";
           const response: any = await Promise.race([
             ai.models.generateContent({
               model: modelName,
@@ -725,11 +725,9 @@ Critically check:
               config: {
                 systemInstruction:
                   "You are a strict 3D Quality Assurance Vision Inspector. Judge rendered 3D model geometry honestly. Never approve a generic block or wrong object.",
-                ...(modelName.startsWith("gemini-4-")
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                  : modelName === "gemini-3.1-flash-lite"
-                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }, temperature: 0.15 }
-                  : { temperature: 0.15 }),
+                ...(isHeliumOrG4
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+                  : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM }, temperature: 0.15 }),
                 responseMimeType: "application/json",
                 responseSchema: SEMANTIC_VISION_SCHEMA,
               },
@@ -737,7 +735,7 @@ Critically check:
             new Promise((_, reject) => {
               timer = setTimeout(
                 () => reject(new Error(`Vision inspector timeout (${modelName})`)),
-                12000
+                15000
               );
               if (options.abortSignal) {
                 options.abortSignal.addEventListener(

@@ -1,11 +1,11 @@
-import { Type } from "@google/genai";
+import { ThinkingLevel, Type } from "@google/genai";
 import { getAI, isModelExhausted, markModelCooldownFromError } from "../../core/aiClients.js";
 import type { DeepReasoningBlueprint, TripoVisualInspectionReport } from "./types.js";
 
 const VISION_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
+  "gemini-helium",
   "gemini-4-hydrogen",
+  "gemini-3-flash-preview",
 ];
 
 const INSPECTION_SCHEMA = {
@@ -157,8 +157,8 @@ Do NOT invent numerical quality scores. Set overallAssessment to "pass" only if 
           responseMimeType: "application/json",
           responseSchema: INSPECTION_SCHEMA,
           ...(model.startsWith("gemini-4") || model === "gemini-helium"
-            ? {}
-            : { temperature: 0.15 }),
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+            : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM }, temperature: 0.15 }),
           maxOutputTokens: 1200,
         },
       });

@@ -128,7 +128,7 @@ export default function App() {
   const [isLargeScreen, setIsLargeScreen] = useState(window.innerWidth >= 1024);
   const [isLiveMode, setIsLiveMode] = useState(false);
   const [isLiveVideoActive, setIsLiveVideoActive] = useState(false);
-  const [liveModelMode, setLiveModelMode] = useState<"live" | "live_deep">("live");
+  const [liveModelMode, setLiveModelMode] = useState<"live" | "live_34" | "live_deep">("live");
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsInitialSection, setSettingsInitialSection] = useState<string | null>(null);
   const [isNotificationCenterOpen, setIsNotificationCenterOpen] = useState(false);
@@ -2214,6 +2214,7 @@ export default function App() {
           const amaiStart = Date.now();
           const idempotencyKey = `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
           const { matchMediaMetadata } = await import("./services/attachmentPipeline");
+          const { resolveVerifiedAttachment } = await import("./services/mediaStorage");
           const resolvedAmaiAttachments = await Promise.all(
             (attachments || []).map(async (a, idx) => {
               const matched = matchMediaMetadata(a, mediaItems);
@@ -2221,18 +2222,21 @@ export default function App() {
               let mimeType = matched?.mimeType || "application/octet-stream";
               let resolvedDataUrl = a;
               if (a && !a.startsWith("data:") && !a.startsWith("http")) {
-                const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
-                const b64 = await getMediaBase64ForGemini(a, {
-                  fileName,
-                  mimeType,
-                  attachmentId: matched?.fileId || matched?.mediaId,
-                  storagePath: matched?.storagePath,
-                });
-                if (!b64?.data) {
-                  throw new Error(`Could not read attachment "${fileName}". Please re-attach and try again.`);
+                const resolved = await resolveVerifiedAttachment(
+                  a,
+                  {
+                    fileName,
+                    mimeType,
+                    attachmentId: matched?.fileId || matched?.mediaId,
+                    storagePath: matched?.storagePath,
+                  },
+                  { provider: "amai" }
+                );
+                if (resolved.ok === false) {
+                  throw new Error(resolved.reason || `Could not read attachment "${fileName}". Please re-attach and try again.`);
                 }
-                mimeType = b64.mimeType || mimeType;
-                resolvedDataUrl = `data:${mimeType};base64,${b64.data}`;
+                mimeType = resolved.mimeType || mimeType;
+                resolvedDataUrl = `data:${mimeType};base64,${resolved.data}`;
               }
               return {
                 name: fileName,
@@ -2417,7 +2421,7 @@ export default function App() {
           try {
             const tok = await signedInUser.getIdToken();
             if (!tok) return;
-            const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
+            const { resolveVerifiedAttachment } = await import("./services/mediaStorage");
 
             const persistOneMedia = async (
               rawUrl: string,
@@ -2439,10 +2443,10 @@ export default function App() {
                   const match = rawUrl.match(/^data:([^;]+);base64,/i);
                   if (match?.[1]) mimeType = match[1];
                 } else {
-                  const fetched = await getMediaBase64ForGemini(rawUrl);
-                  if (fetched?.data) {
-                    mimeType = fetched.mimeType || mimeType;
-                    dataUrl = `data:${mimeType};base64,${fetched.data}`;
+                  const resolved = await resolveVerifiedAttachment(rawUrl, { mimeType }, { provider: "generic" });
+                  if (resolved.ok) {
+                    mimeType = resolved.mimeType || mimeType;
+                    dataUrl = `data:${mimeType};base64,${resolved.data}`;
                   }
                 }
                 if (!dataUrl) return null;
@@ -3110,6 +3114,7 @@ export default function App() {
 
       try {
         const { matchMediaMetadata: matchResumeMeta } = await import("./services/attachmentPipeline");
+        const { resolveVerifiedAttachment: resolveResumeAttachment } = await import("./services/mediaStorage");
         const resolvedResumeAttachments = await Promise.all(
           (precedingUserMsg?.attachments || []).map(async (a, idx) => {
             const matched = matchResumeMeta(a, precedingUserMsg?.mediaItems);
@@ -3117,18 +3122,21 @@ export default function App() {
             let mimeType = matched?.mimeType || "application/octet-stream";
             let resolvedDataUrl = a;
             if (a && !a.startsWith("data:") && !a.startsWith("http")) {
-              const { getMediaBase64ForGemini } = await import("./services/mediaStorage");
-              const b64 = await getMediaBase64ForGemini(a, {
-                fileName,
-                mimeType,
-                attachmentId: matched?.fileId || matched?.mediaId,
-                storagePath: matched?.storagePath,
-              });
-              if (!b64?.data) {
-                throw new Error(`Could not read attachment "${fileName}". Please re-attach and try again.`);
+              const resolved = await resolveResumeAttachment(
+                a,
+                {
+                  fileName,
+                  mimeType,
+                  attachmentId: matched?.fileId || matched?.mediaId,
+                  storagePath: matched?.storagePath,
+                },
+                { provider: "amai" }
+              );
+              if (resolved.ok === false) {
+                throw new Error(resolved.reason || `Could not read attachment "${fileName}". Please re-attach and try again.`);
               }
-              mimeType = b64.mimeType || mimeType;
-              resolvedDataUrl = `data:${mimeType};base64,${b64.data}`;
+              mimeType = resolved.mimeType || mimeType;
+              resolvedDataUrl = `data:${mimeType};base64,${resolved.data}`;
             }
             return {
               name: fileName,
@@ -3616,7 +3624,7 @@ export default function App() {
       return;
     }
 
-    const { uploadMediaFile, dataUrlToBlob, getMediaBase64ForGemini } = await import("./services/mediaStorage");
+    const { uploadMediaFile, dataUrlToBlob, resolveVerifiedAttachment } = await import("./services/mediaStorage");
     const { saveSessionToIndexedDB } = await import("./services/indexedDBCache");
 
     let storedUrl = imgResult.imageUrl;
@@ -3625,9 +3633,9 @@ export default function App() {
       if (typeof imgResult.imageUrl === "string" && imgResult.imageUrl.startsWith("data:")) {
         blob = dataUrlToBlob(imgResult.imageUrl);
       } else if (typeof imgResult.imageUrl === "string") {
-        const fetched = await getMediaBase64ForGemini(imgResult.imageUrl);
-        if (fetched?.data) {
-          blob = dataUrlToBlob(`data:${fetched.mimeType || "image/png"};base64,${fetched.data}`);
+        const resolved = await resolveVerifiedAttachment(imgResult.imageUrl, { mimeType: "image/png" }, { provider: "generic" });
+        if (resolved.ok) {
+          blob = dataUrlToBlob(`data:${resolved.mimeType || "image/png"};base64,${resolved.data}`);
         }
       }
       if (blob) {
@@ -3965,7 +3973,7 @@ export default function App() {
                   }`}
                 >
                   {isLiveMode ? (
-                    liveModelMode === "live_deep" ? "Live Deep" : "Live"
+                    liveModelMode === "live_deep" ? "Live Deep" : liveModelMode === "live_34" ? "3.4 Live" : "Live"
                   ) : (
                     <>
                       {adiEngine === "adi_ai"
@@ -4024,6 +4032,39 @@ export default function App() {
                               className={`p-1.5 rounded-lg shrink-0 cursor-pointer ${isDarkMode ? "hover:bg-white/15 text-slate-400 hover:text-white" : "hover:bg-black/10 text-slate-500 hover:text-slate-900"}`}
                               title="Model details"
                               aria-label="View Adi Astra 3.2 Live details"
+                            >
+                              <Info className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <div className={`w-full rounded-lg transition-colors flex items-center gap-1 pr-1 ${isDarkMode ? "hover:bg-white/10" : "hover:bg-black/5"} ${liveModelMode === "live_34" ? (isDarkMode ? "bg-white/10" : "bg-black/5") : ""}`}>
+                            <button
+                              onClick={() => {
+                                setLiveModelMode("live_34");
+                                setIsModelDropdownOpen(false);
+                                window.dispatchEvent(new CustomEvent('spinLogo', { detail: { degrees: 180, duration: 0.8 } }));
+                              }}
+                              className="flex-1 text-left px-3 py-2 text-sm flex items-start gap-2 min-w-0 cursor-pointer"
+                            >
+                              <div className="mt-0.5 text-indigo-500">
+                                {liveModelMode === "live_34" ? <Check className="w-4 h-4 text-premium-blue" /> : <Sparkles className="w-4 h-4" />}
+                              </div>
+                              <div className="min-w-0">
+                                <div className={liveModelMode === "live_34" ? "text-premium-blue font-semibold" : "text-premium-text font-medium"}>Astra 3.4 Live</div>
+                                <div className="text-[11px] text-[var(--text-dim)] truncate">Combined live LLMs · Custom</div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const spec = getAdiAstraModelByPublicId("adi-astra-3.4-live");
+                                if (spec) setInspectedModel(toPublicAdiAstraModel(spec));
+                                setIsModelDropdownOpen(false);
+                              }}
+                              className={`p-1.5 rounded-lg shrink-0 cursor-pointer ${isDarkMode ? "hover:bg-white/15 text-slate-400 hover:text-white" : "hover:bg-black/10 text-slate-500 hover:text-slate-900"}`}
+                              title="Model details"
+                              aria-label="View Adi Astra 3.4 Live details"
                             >
                               <Info className="w-3.5 h-3.5" />
                             </button>

@@ -23,9 +23,50 @@ export type SkillExecutionStatus =
 
 export type SkillOrchestrationStage = "gather" | "analyze" | "produce" | "review";
 
+export const SKILL_WORKFLOW_STAGES = [
+  "gather",
+  "analyze",
+  "plan",
+  "execute",
+  "review",
+  "verify",
+  "respond",
+] as const;
+
+export type SkillWorkflowStage = (typeof SKILL_WORKFLOW_STAGES)[number];
+
 export type SkillExecutionMode = "sequential" | "parallel";
 
 export type SkillExecutionKind = "instruction" | "tool_workflow" | "hybrid";
+
+export type SkillTaskComplexity = "simple" | "moderate" | "complex";
+
+export type SkillExpertiseLevel = "core" | "intermediate" | "advanced" | "specialist";
+
+export type SkillKnowledgeLayer =
+  | "core"
+  | "advanced"
+  | "procedures"
+  | "examples"
+  | "templates";
+
+export interface SkillKnowledgeModule {
+  id: string;
+  title: string;
+  layer: SkillKnowledgeLayer;
+  minComplexity?: SkillTaskComplexity;
+  triggerKeywords?: string[];
+  content: string;
+}
+
+export interface SkillReferenceFile {
+  path: string;
+  title?: string;
+  kind: "reference" | "example" | "template";
+  content: string;
+  sizeBytes?: number;
+  truncated?: boolean;
+}
 
 export type SkillCompletionPolicyId =
   | "research"
@@ -36,6 +77,15 @@ export type SkillCompletionPolicyId =
   | "multilingual"
   | "codex"
   | "web"
+  | "academic"
+  | "security"
+  | "three_d"
+  | "video"
+  | "database"
+  | "cloud"
+  | "coaching"
+  | "design"
+  | "docs"
   | "instruction"
   | "custom";
 
@@ -116,11 +166,16 @@ export interface SkillDefinition {
   description: string;
   icon: string;
   category: SkillCategory;
+  subCategory?: string;
+  expertiseLevel?: SkillExpertiseLevel;
+  featured?: boolean;
+  isNewV3?: boolean;
   version: string;
   source: SkillSource;
   instructions: string;
   keywords: string[];
   intentPatterns: string[];
+  semanticConcepts?: string[];
   toolPermissions: SkillToolPermission[];
   requiresAnyTool?: SkillToolPermission[];
   requiredCapabilities?: SkillCapabilityId[];
@@ -133,6 +188,14 @@ export interface SkillDefinition {
   errorHandling: string;
   priority: number;
   stage: SkillOrchestrationStage;
+  workflowStage?: SkillWorkflowStage;
+  dependencies?: string[];
+  collaboratesWith?: string[];
+  knowledgeDomains?: string[];
+  knowledgeModules?: SkillKnowledgeModule[];
+  workflowSteps?: string[];
+  limitations?: string[];
+  referenceFiles?: SkillReferenceFile[];
   enabledByDefault?: boolean;
   trusted: boolean;
   approvedToolPermissions?: SkillToolPermission[];
@@ -151,14 +214,17 @@ export interface SkillExecutionRecord {
   skillVersion: string;
   source: SkillSource;
   stage: SkillOrchestrationStage;
+  workflowStage?: SkillWorkflowStage;
   mode: SkillExecutionMode;
   executionKind?: SkillExecutionKind;
+  complexity?: SkillTaskComplexity;
   status: SkillExecutionStatus;
   startTimestamp: number;
   endTimestamp?: number;
   durationMs?: number;
   requiredCapabilities?: SkillCapabilityId[];
   availableCapabilities?: SkillCapabilityId[];
+  loadedKnowledgeModules?: string[];
   actualToolCalls?: string[];
   verifiedOutputs?: string[];
   contributionSummary?: string;
@@ -211,10 +277,14 @@ export interface SkillToolAvailability {
 export interface SelectedSkillPlanItem {
   skill: SkillDefinition;
   score: number;
+  semanticScore?: number;
   reason: string;
   manual: boolean;
   stage: SkillOrchestrationStage;
+  workflowStage: SkillWorkflowStage;
   mode: SkillExecutionMode;
+  dependsOn?: string[];
+  loadedKnowledgeModules?: string[];
   missingRequiredTools: SkillToolPermission[];
   missingRequiredCapabilities: SkillCapabilityId[];
   availableCapabilities: SkillCapabilityId[];
@@ -224,7 +294,10 @@ export interface SelectedSkillPlanItem {
 export interface SkillRoutingPlan {
   requestId: string;
   isSimpleGreetingOrBasic: boolean;
+  complexity?: SkillTaskComplexity;
+  routingMethod?: "deterministic" | "hybrid" | "hybrid_model";
   orchestrationMode: "none" | "single" | "parallel" | "sequential" | "hybrid";
+  workflowStages?: SkillWorkflowStage[];
   selectedSkills: SelectedSkillPlanItem[];
   skippedReasons: Array<{ skillId: string; reason: string; code?: string }>;
   toolAvailability: SkillToolAvailability;
@@ -237,14 +310,17 @@ export interface SkillImportValidationResult {
   warnings: string[];
   securityFindings?: string[];
   requiresApprovalFor: SkillToolPermission[];
+  missingDependencies?: string[];
+  duplicateOfSkillId?: string;
   parsedSkill?: SkillDefinition;
   sourceType?: "markdown" | "zip";
   packageFiles?: string[];
   ignoredFiles?: string[];
   blockedFiles?: string[];
+  referenceFiles?: SkillReferenceFile[];
 }
 
-export const SKILL_SYSTEM_VERSION = "2.0.0";
+export const SKILL_SYSTEM_VERSION = "3.0.0";
 export const SKILL_LIMITS = {
   MIN_ACTIVE_SKILLS: 1,
   MAX_ACTIVE_SKILLS_HARD: 5,
@@ -252,6 +328,9 @@ export const SKILL_LIMITS = {
   MAX_CUSTOM_SKILLS: 40,
   MAX_HISTORY_RECORDS: 120,
   MAX_IMPORTED_INSTRUCTION_CHARS: 12000,
+  MAX_KNOWLEDGE_PROMPT_CHARS_PER_SKILL: 3400,
+  MAX_REFERENCE_FILES: 8,
+  MAX_REFERENCE_FILE_CHARS: 3000,
   MAX_SKILL_NAME_LEN: 64,
   MAX_SKILL_DESC_LEN: 320,
   MAX_ZIP_BYTES: 2 * 1024 * 1024,
@@ -295,6 +374,23 @@ export const SKILL_CATEGORY_LABELS: Record<SkillCategory, string> = {
   language: "Language & Communication",
   creativity: "Creativity & Productivity",
   custom: "Custom & Imported",
+};
+
+export const SKILL_EXPERTISE_LABELS: Record<SkillExpertiseLevel, string> = {
+  core: "Core",
+  intermediate: "Intermediate",
+  advanced: "Advanced",
+  specialist: "Specialist",
+};
+
+export const SKILL_WORKFLOW_STAGE_LABELS: Record<SkillWorkflowStage, string> = {
+  gather: "Gather",
+  analyze: "Analyze",
+  plan: "Plan",
+  execute: "Execute",
+  review: "Review",
+  verify: "Verify",
+  respond: "Respond",
 };
 
 export const ALL_SKILL_CAPABILITY_IDS: readonly SkillCapabilityId[] = Object.freeze([

@@ -1,280 +1,301 @@
 /**
- * Original futuristic harmonic audio cues for Adi AI Live Call mode.
- * Synthesized cleanly with the Web Audio API — zero external asset fetches, zero startup lag.
- * Includes overlap protection, safe autoplay unlocking, shared AudioContext reuse,
- * and a persisted Sound Effects on/off preference.
+ * Live Call audio cues — designed in the calm, luminous harmonic style
+ * of Gemini Live / Google AI Studio Live.
+ *
+ * Root cause fix for missing start chime:
+ * Previously, oscillators were scheduled immediately against a suspended AudioContext
+ * right after `getUserMedia` / `navigator.audioSession.type = "play-and-record"`.
+ * `scheduleOnRunningContext()` awaits `ctx.resume()` (and falls back to the persistent
+ * shared context) before scheduling so both start and end chimes always play reliably.
  */
 
-const CALL_SOUNDS_STORAGE_KEY = "adi_live_call_sounds_enabled";
-
 let sharedAudioCtx: AudioContext | null = null;
-let activeChimeGain: GainNode | null = null;
-let activeChimeTimer: ReturnType<typeof setTimeout> | null = null;
+const reverbCache = new WeakMap<AudioContext, ConvolverNode>();
 
-export function isLiveCallSoundsEnabled(): boolean {
-  try {
-    return localStorage.getItem(CALL_SOUNDS_STORAGE_KEY) !== "false";
-  } catch {
-    return true;
-  }
+function getAudioContextConstructor(): typeof AudioContext | null {
+  if (typeof window === "undefined") return null;
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext ||
+    null
+  );
 }
 
-export function setLiveCallSoundsEnabled(enabled: boolean): void {
-  try {
-    localStorage.setItem(CALL_SOUNDS_STORAGE_KEY, enabled ? "true" : "false");
-  } catch {}
+function getSharedAudioContext(): AudioContext | null {
+  const Ctor = getAudioContextConstructor();
+  if (!Ctor) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+    try {
+      sharedAudioCtx = new Ctor();
+    } catch {
+      return null;
+    }
+  }
+  return sharedAudioCtx;
 }
 
 /**
- * Returns or lazily creates the shared Web Audio context for UI chimes.
+ * Generates a short, silky procedural stereo hall impulse for warm Gemini-like tails.
  */
-export function getSharedCallAudioContext(): AudioContext | null {
+function getWarmReverb(ctx: AudioContext): ConvolverNode | null {
+  const cached = reverbCache.get(ctx);
+  if (cached) return cached;
+
   try {
-    if (typeof window === "undefined") return null;
-    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (AudioCtx) {
-        sharedAudioCtx = new AudioCtx();
+    const sampleRate = ctx.sampleRate;
+    const length = Math.floor(sampleRate * 0.9);
+    const impulse = ctx.createBuffer(2, length, sampleRate);
+
+    for (let ch = 0; ch < 2; ch += 1) {
+      const data = impulse.getChannelData(ch);
+      for (let i = 0; i < length; i += 1) {
+        const t = i / length;
+        // Smooth exponential decay with soft onset (no harsh slap)
+        const env = Math.pow(1 - t, 2.8) * Math.min(1, i / (sampleRate * 0.014));
+        data[i] = (Math.random() * 2 - 1) * env * 0.5;
       }
     }
-    if (sharedAudioCtx && sharedAudioCtx.state === "suspended") {
-      sharedAudioCtx.resume().catch(() => {});
-    }
-    return sharedAudioCtx;
+
+    const convolver = ctx.createConvolver();
+    convolver.buffer = impulse;
+    reverbCache.set(ctx, convolver);
+    return convolver;
   } catch {
     return null;
   }
 }
 
+interface ChimeNote {
+  freq: number;
+  offset: number;
+  duration: number;
+  gain: number;
+  shimmer?: boolean;
+}
+
+function renderWarmChime(ctx: AudioContext, notes: ChimeNote[], masterPeak = 0.24): void {
+  const now = ctx.currentTime + 0.015;
+
+  // Gentle master chain: lowpass air softener -> transparent limiter -> destination
+  const master = ctx.createGain();
+  master.gain.setValueAtTime(masterPeak, now);
+
+  const airFilter = ctx.createBiquadFilter();
+  airFilter.type = "lowpass";
+  airFilter.frequency.setValueAtTime(4200, now);
+  airFilter.Q.setValueAtTime(0.6, now);
+
+  const compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.setValueAtTime(-14, now);
+  compressor.knee.setValueAtTime(18, now);
+  compressor.ratio.setValueAtTime(3.2, now);
+  compressor.attack.setValueAtTime(0.004, now);
+  compressor.release.setValueAtTime(0.18, now);
+
+  master.connect(airFilter);
+  airFilter.connect(compressor);
+  compressor.connect(ctx.destination);
+
+  const reverb = getWarmReverb(ctx);
+  let wetGain: GainNode | null = null;
+  if (reverb) {
+    wetGain = ctx.createGain();
+    wetGain.gain.setValueAtTime(0.28, now);
+    wetGain.connect(reverb);
+    reverb.connect(airFilter);
+  }
+
+  for (const n of notes) {
+    const start = now + n.offset;
+    const stop = start + n.duration + 0.08;
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, start);
+    env.gain.exponentialRampToValueAtTime(n.gain, start + 0.022);
+    env.gain.exponentialRampToValueAtTime(n.gain * 0.45, start + n.duration * 0.42);
+    env.gain.exponentialRampToValueAtTime(0.0001, start + n.duration);
+
+    env.connect(master);
+    if (wetGain) env.connect(wetGain);
+
+    // Pure sine fundamental
+    const fund = ctx.createOscillator();
+    fund.type = "sine";
+    fund.frequency.setValueAtTime(n.freq, start);
+    fund.connect(env);
+    fund.start(start);
+    fund.stop(stop);
+
+    // Soft octave + slight detune shimmer for glass-like warmth
+    if (n.shimmer) {
+      const overtone = ctx.createOscillator();
+      const overtoneGain = ctx.createGain();
+      overtone.type = "sine";
+      overtone.frequency.setValueAtTime(n.freq * 2, start);
+      overtone.detune.setValueAtTime(4, start);
+      overtoneGain.gain.setValueAtTime(0.14, start);
+
+      overtone.connect(overtoneGain);
+      overtoneGain.connect(env);
+      overtone.start(start);
+      overtone.stop(stop);
+    }
+  }
+}
+
+function scheduleOnRunningContext(
+  preferredCtx: AudioContext | null | undefined,
+  draw: (ctx: AudioContext) => void
+): void {
+  const ctx =
+    preferredCtx && preferredCtx.state !== "closed"
+      ? preferredCtx
+      : getSharedAudioContext();
+  if (!ctx) return;
+
+  const fire = () => {
+    try {
+      draw(ctx);
+    } catch {
+      // Never let a UI chime throw into call lifecycle
+    }
+  };
+
+  if (ctx.state === "running") {
+    fire();
+    return;
+  }
+
+  ctx
+    .resume()
+    .then(() => {
+      if (ctx.state === "running") {
+        fire();
+      } else {
+        const fallback = getSharedAudioContext();
+        if (fallback && fallback !== ctx) {
+          fallback.resume().then(() => {
+            if (fallback.state === "running") {
+              try {
+                draw(fallback);
+              } catch {}
+            }
+          }).catch(() => {});
+        }
+      }
+    })
+    .catch(() => {
+      const fallback = getSharedAudioContext();
+      if (fallback && fallback !== ctx) {
+        fallback.resume().then(() => {
+          if (fallback.state === "running") {
+            try {
+              draw(fallback);
+            } catch {}
+          }
+        }).catch(() => {});
+      }
+    });
+}
+
+const CALL_SOUNDS_STORAGE_KEY = "adi_live_call_sounds_enabled";
+
 /**
- * Synchronously unlocks Web Audio playback inside a user gesture (e.g., tapping Live Call)
- * so chimes and session audio start immediately without autoplay delays.
+ * Returns whether Live Call connect/disconnect/toggle chimes are enabled (defaults to true).
+ */
+export function isLiveCallSoundsEnabled(): boolean {
+  try {
+    if (typeof window === "undefined") return true;
+    const raw = localStorage.getItem(CALL_SOUNDS_STORAGE_KEY);
+    if (raw === "false" || raw === "0") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Persists the user's Live Call chime preference.
+ */
+export function setLiveCallSoundsEnabled(enabled: boolean): void {
+  try {
+    if (typeof window !== "undefined") {
+      localStorage.setItem(CALL_SOUNDS_STORAGE_KEY, enabled ? "true" : "false");
+    }
+  } catch {}
+}
+
+/**
+ * Call immediately inside a user gesture handler to unlock audio on iOS/Android/Safari.
  */
 export function unlockCallAudio(): void {
-  const ctx = getSharedCallAudioContext();
+  const ctx = getSharedAudioContext();
   if (!ctx) return;
-  try {
-    if (ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
-    }
-    const buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
-    const src = ctx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(ctx.destination);
-    src.start(0);
-  } catch {}
-}
-
-/**
- * Smoothly cancels any currently playing chime to avoid overlapping audio on rapid open/close.
- */
-function cancelActiveChime(ctx: AudioContext): void {
-  if (activeChimeTimer) {
-    clearTimeout(activeChimeTimer);
-    activeChimeTimer = null;
-  }
-  if (activeChimeGain) {
-    const prevGain = activeChimeGain;
-    activeChimeGain = null;
-    try {
-      const t = ctx.currentTime;
-      prevGain.gain.cancelScheduledValues(t);
-      prevGain.gain.setValueAtTime(Math.max(0.0001, prevGain.gain.value), t);
-      prevGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.035);
-      setTimeout(() => {
-        try {
-          prevGain.disconnect();
-        } catch {}
-      }, 60);
-    } catch {}
-  }
-}
-
-function createStereoPannerSafe(ctx: AudioContext, pan: number): AudioNode | null {
-  try {
-    if (typeof ctx.createStereoPanner === "function") {
-      const p = ctx.createStereoPanner();
-      p.pan.value = Math.max(-1, Math.min(1, pan));
-      return p;
-    }
-  } catch {}
-  return null;
-}
-
-/**
- * Plays a polished 620 ms rising activation chime when Live Call genuinely connects.
- * Respects user Sound Effects preference and never overlaps a previous chime.
- */
-export function playCallStartSound(): void {
-  if (!isLiveCallSoundsEnabled()) return;
-  const ctx = getSharedCallAudioContext();
-  if (!ctx) return;
-
-  cancelActiveChime(ctx);
-
-  const now = ctx.currentTime + 0.015;
-  const masterGain = ctx.createGain();
-  masterGain.gain.setValueAtTime(0.0001, now);
-  masterGain.gain.exponentialRampToValueAtTime(0.24, now + 0.045);
-  masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.68);
-  masterGain.connect(ctx.destination);
-  activeChimeGain = masterGain;
-
-  const filter = ctx.createBiquadFilter();
-  filter.type = "lowpass";
-  filter.frequency.setValueAtTime(1400, now);
-  filter.frequency.exponentialRampToValueAtTime(4200, now + 0.24);
-  filter.frequency.exponentialRampToValueAtTime(2200, now + 0.62);
-  filter.connect(masterGain);
-
-  // Layer 1: Warm grounding harmonic fifth (D4 -> A4 bloom)
-  const bassOsc = ctx.createOscillator();
-  const bassGain = ctx.createGain();
-  bassOsc.type = "sine";
-  bassOsc.frequency.setValueAtTime(293.66, now); // D4
-  bassOsc.frequency.exponentialRampToValueAtTime(440.0, now + 0.2); // A4
-  bassGain.gain.setValueAtTime(0.0001, now);
-  bassGain.gain.exponentialRampToValueAtTime(0.36, now + 0.05);
-  bassGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.48);
-  bassOsc.connect(bassGain);
-  bassGain.connect(filter);
-  bassOsc.start(now);
-  bassOsc.stop(now + 0.5);
-
-  // Layer 2: Primary rising voice (F#5 -> A5, slightly left)
-  const osc1 = ctx.createOscillator();
-  const osc1Gain = ctx.createGain();
-  osc1.type = "sine";
-  osc1.frequency.setValueAtTime(739.99, now + 0.03); // F#5
-  osc1.frequency.exponentialRampToValueAtTime(880.0, now + 0.19); // A5
-  osc1Gain.gain.setValueAtTime(0.0001, now + 0.03);
-  osc1Gain.gain.exponentialRampToValueAtTime(0.58, now + 0.075);
-  osc1Gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.56);
-  const panL = createStereoPannerSafe(ctx, -0.22);
-  osc1.connect(osc1Gain);
-  if (panL) {
-    osc1Gain.connect(panL);
-    panL.connect(filter);
-  } else {
-    osc1Gain.connect(filter);
-  }
-  osc1.start(now + 0.03);
-  osc1.stop(now + 0.58);
-
-  // Layer 3: Airy shimmer harmonic (C#6 -> D6, slightly right)
-  const osc2 = ctx.createOscillator();
-  const osc2Gain = ctx.createGain();
-  osc2.type = "triangle";
-  osc2.frequency.setValueAtTime(1108.73, now + 0.09); // C#6
-  osc2.frequency.exponentialRampToValueAtTime(1174.66, now + 0.25); // D6
-  osc2Gain.gain.setValueAtTime(0.0001, now + 0.09);
-  osc2Gain.gain.exponentialRampToValueAtTime(0.3, now + 0.13);
-  osc2Gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.62);
-  const panR = createStereoPannerSafe(ctx, 0.24);
-  osc2.connect(osc2Gain);
-  if (panR) {
-    osc2Gain.connect(panR);
-    panR.connect(filter);
-  } else {
-    osc2Gain.connect(filter);
-  }
-  osc2.start(now + 0.09);
-  osc2.stop(now + 0.64);
-
-  activeChimeTimer = setTimeout(() => {
-    if (activeChimeGain === masterGain) activeChimeGain = null;
-    try {
-      masterGain.disconnect();
-    } catch {}
-  }, 720);
-}
-
-/**
- * Plays a gentle 520 ms descending deactivation tone when ending an active Live Call.
- */
-export function playCallEndSound(): void {
-  if (!isLiveCallSoundsEnabled()) return;
-  const ctx = getSharedCallAudioContext();
-  if (!ctx) return;
-
-  cancelActiveChime(ctx);
-
-  const now = ctx.currentTime + 0.01;
-  const masterGain = ctx.createGain();
-  masterGain.gain.setValueAtTime(0.0001, now);
-  masterGain.gain.exponentialRampToValueAtTime(0.2, now + 0.03);
-  masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.56);
-  masterGain.connect(ctx.destination);
-  activeChimeGain = masterGain;
-
-  const filter = ctx.createBiquadFilter();
-  filter.type = "lowpass";
-  filter.frequency.setValueAtTime(2800, now);
-  filter.frequency.exponentialRampToValueAtTime(900, now + 0.52);
-  filter.connect(masterGain);
-
-  // Layer 1: Soft falling fifth (A5 -> E5)
-  const osc1 = ctx.createOscillator();
-  const osc1Gain = ctx.createGain();
-  osc1.type = "sine";
-  osc1.frequency.setValueAtTime(880.0, now); // A5
-  osc1.frequency.exponentialRampToValueAtTime(659.25, now + 0.22); // E5
-  osc1Gain.gain.setValueAtTime(0.0001, now);
-  osc1Gain.gain.exponentialRampToValueAtTime(0.54, now + 0.03);
-  osc1Gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.44);
-  osc1.connect(osc1Gain);
-  osc1Gain.connect(filter);
-  osc1.start(now);
-  osc1.stop(now + 0.46);
-
-  // Layer 2: Grounding resolution (D5 -> A4)
-  const osc2 = ctx.createOscillator();
-  const osc2Gain = ctx.createGain();
-  osc2.type = "sine";
-  osc2.frequency.setValueAtTime(587.33, now + 0.08); // D5
-  osc2.frequency.exponentialRampToValueAtTime(440.0, now + 0.34); // A4
-  osc2Gain.gain.setValueAtTime(0.0001, now + 0.08);
-  osc2Gain.gain.exponentialRampToValueAtTime(0.45, now + 0.115);
-  osc2Gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.52);
-  osc2.connect(osc2Gain);
-  osc2Gain.connect(filter);
-  osc2.start(now + 0.08);
-  osc2.stop(now + 0.54);
-
-  activeChimeTimer = setTimeout(() => {
-    if (activeChimeGain === masterGain) activeChimeGain = null;
-    try {
-      masterGain.disconnect();
-    } catch {}
-  }, 600);
-}
-
-/**
- * Subtle tactile feedback tone for mute / hold toggles.
- */
-export function playCallStateBeep(isPositive: boolean, targetCtx?: AudioContext | null): void {
-  if (!isLiveCallSoundsEnabled()) return;
-  const ctx = targetCtx && targetCtx.state !== "closed" ? targetCtx : getSharedCallAudioContext();
-  if (!ctx) return;
-
   if (ctx.state === "suspended") {
     ctx.resume().catch(() => {});
   }
+}
 
-  const now = ctx.currentTime + 0.005;
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
+/**
+ * Subtle soft chime for mute/unmute or hold/resume toggles.
+ */
+export function playCallStateBeep(
+  active: boolean,
+  preferredCtx?: AudioContext | null
+): void {
+  if (!isLiveCallSoundsEnabled()) return;
+  scheduleOnRunningContext(preferredCtx, (ctx) => {
+    renderWarmChime(
+      ctx,
+      active
+        ? [
+            { freq: 523.25, offset: 0.0, duration: 0.14, gain: 0.18, shimmer: false },
+            { freq: 659.25, offset: 0.055, duration: 0.2, gain: 0.2, shimmer: true },
+          ]
+        : [
+            { freq: 523.25, offset: 0.0, duration: 0.16, gain: 0.18, shimmer: false },
+            { freq: 392.0, offset: 0.055, duration: 0.2, gain: 0.16, shimmer: false },
+          ],
+      0.22
+    );
+  });
+}
 
-  osc.type = "sine";
-  osc.frequency.setValueAtTime(isPositive ? 620 : 440, now);
-  osc.frequency.exponentialRampToValueAtTime(isPositive ? 920 : 310, now + 0.075);
+/**
+ * Luminous rising major chord bloom (E4 -> B4 -> E5 -> G#5) when Live Call connects.
+ */
+export function playCallStartSound(preferredCtx?: AudioContext | null): void {
+  if (!isLiveCallSoundsEnabled()) return;
+  scheduleOnRunningContext(preferredCtx, (ctx) => {
+    renderWarmChime(
+      ctx,
+      [
+        { freq: 329.63, offset: 0.0, duration: 0.56, gain: 0.34, shimmer: true }, // E4
+        { freq: 493.88, offset: 0.06, duration: 0.62, gain: 0.28, shimmer: true }, // B4
+        { freq: 659.25, offset: 0.12, duration: 0.68, gain: 0.32, shimmer: true }, // E5
+        { freq: 830.61, offset: 0.18, duration: 0.78, gain: 0.22, shimmer: true }, // G#5
+      ],
+      0.34
+    );
+  });
+}
 
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(0.075, now + 0.015);
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
-
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start(now);
-  osc.stop(now + 0.095);
+/**
+ * Calm descending settle (G#5 -> E5 -> B4 -> G4) when Live Call ends.
+ * Always plays on the persistent shared context because the call output context closes on hangup.
+ */
+export function playCallEndSound(): void {
+  if (!isLiveCallSoundsEnabled()) return;
+  scheduleOnRunningContext(getSharedAudioContext(), (ctx) => {
+    renderWarmChime(
+      ctx,
+      [
+        { freq: 830.61, offset: 0.0, duration: 0.32, gain: 0.22, shimmer: false }, // G#5
+        { freq: 659.25, offset: 0.07, duration: 0.4, gain: 0.26, shimmer: true }, // E5
+        { freq: 493.88, offset: 0.14, duration: 0.48, gain: 0.28, shimmer: true }, // B4
+        { freq: 392.0, offset: 0.22, duration: 0.64, gain: 0.22, shimmer: false }, // G4
+      ],
+      0.3
+    );
+  });
 }

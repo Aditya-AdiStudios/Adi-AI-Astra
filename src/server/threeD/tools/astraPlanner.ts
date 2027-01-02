@@ -25,24 +25,20 @@ import type {
 import type { Gemini3DReferenceImageInput } from "../gemini3DOrchestrator.js";
 
 const PLANNER_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
-  "gemini-3.1-flash-lite",
+  "gemini-helium",
   "gemini-4-hydrogen",
+  "gemini-3-flash-preview",
 ];
 
-function isGemini4Model(modelName: string): boolean {
-  return modelName.startsWith("gemini-4-");
+function isGemini4OrHelium(modelName: string): boolean {
+  return modelName.startsWith("gemini-4") || modelName === "gemini-helium";
 }
 
 function buildPlannerThinkingOrTemp(modelName: string, temperature: number) {
-  if (isGemini4Model(modelName)) {
-    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  if (isGemini4OrHelium(modelName)) {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } };
   }
-  if (modelName === "gemini-3.1-flash-lite") {
-    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }, temperature };
-  }
-  return { temperature };
+  return { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM }, temperature };
 }
 
 const ASTRA_TOOL_DECLARATIONS: FunctionDeclaration[] = [
@@ -614,7 +610,7 @@ Routing & Quality Policy:
   const tRouteStart = Date.now();
   for (const modelName of PLANNER_MODELS) {
     if (isModelExhausted(modelName)) continue;
-    if (Date.now() - tRouteStart > 16000) break;
+    if (Date.now() - tRouteStart > 28000) break;
     try {
       const response: any = await Promise.race([
         ai.models.generateContent({
@@ -627,7 +623,7 @@ Routing & Quality Policy:
           },
         }),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`Planner routing timeout (${modelName})`)), 12000)
+          setTimeout(() => reject(new Error(`Planner routing timeout (${modelName})`)), 15000)
         ),
       ]);
 
@@ -988,8 +984,8 @@ ${specHint}`,
   });
 
   const hasVerifiedTemplate = objectCategory !== "generic_prop";
-  const maxPlannerWaitMs = hasVerifiedTemplate ? 18000 : 30000;
-  const perModelTimeoutMs = 15000;
+  const maxPlannerWaitMs = hasVerifiedTemplate ? 24000 : 38000;
+  const perModelTimeoutMs = 18000;
   const tStart = Date.now();
   let lastError: any = null;
 

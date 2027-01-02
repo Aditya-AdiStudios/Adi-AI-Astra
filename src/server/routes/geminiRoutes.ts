@@ -258,14 +258,14 @@ export function createGeminiRoutes(): Router {
           ? []
           : ALL_ROBUST_FALLBACK_MODELS;
 
-      if (model && model.startsWith("gemini-") && model !== "gemini-flash-latest") {
+      if (model && (model.startsWith("gemini-") || model.startsWith("gemma-")) && model !== "gemini-flash-latest") {
         targetModel = model;
       } else if (reqModel.includes("3.1-pro") || reqModel.includes("pro-preview") || reqModel === "pro") {
-        targetModel = "gemini-3-flash-preview";
+        targetModel = "gemini-helium";
         if (!candidateModels)
           fallbackChain = strictFamilyOnly
-            ? ["gemini-4-hydrogen"]
-            : ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+            ? ["gemini-4-hydrogen", "gemma-4-31b-it"]
+            : ["gemini-4-hydrogen", "gemma-4-31b-it", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
       } else if (
         reqModel.includes("4-hydrogen") ||
         reqModel.includes("plus") ||
@@ -274,14 +274,14 @@ export function createGeminiRoutes(): Router {
         targetModel = "gemini-4-hydrogen";
         if (!candidateModels)
           fallbackChain = strictFamilyOnly
-            ? ["gemini-3-flash-preview", "gemini-3.5-flash-lite"]
-            : ["gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+            ? ["gemini-3.8-flash", "gemini-3-flash-preview", "gemma-4-26b-a4b-it"]
+            : ["gemini-3.8-flash", "gemini-3-flash-preview", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"];
       } else if (reqModel.includes("flux")) {
-        targetModel = "gemini-3.8-flash";
+        targetModel = "gemini-4-hydrogen";
         if (!candidateModels)
           fallbackChain = strictFamilyOnly
-            ? ["gemini-3.7-flash", "gemini-3-flash-preview"]
-            : ["gemini-3.7-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+            ? ["gemini-3.8-flash", "gemini-3-flash-preview", "gemma-4-26b-a4b-it"]
+            : ["gemini-3.8-flash", "gemini-3-flash-preview", "gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"];
       } else if (reqModel === "flash" || reqModel.includes("3.1-flash-lite")) {
         targetModel = "gemini-3.1-flash-lite";
         if (!candidateModels)
@@ -295,9 +295,9 @@ export function createGeminiRoutes(): Router {
             ? ["gemini-3.1-flash-lite"]
             : ["gemini-3.1-flash-lite", "gemini-3-flash-preview"];
       } else if (reqModel.includes("codex")) {
-        targetModel = "gemini-3-flash-preview";
+        targetModel = "gemini-helium";
         if (!candidateModels)
-          fallbackChain = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"];
+          fallbackChain = ["gemini-4-hydrogen", "gemini-3-flash-preview", "gemini-3.5-flash-lite"];
       }
 
       const reqConfig: any = { ...(config || {}) };
@@ -356,20 +356,26 @@ export function createGeminiRoutes(): Router {
             thinkingLevel: String(rescueThinking).toUpperCase(),
           };
         }
-        const supportsThinking = m.includes("pro-preview") || m.includes("flash") || m.includes("gemini-4");
+        const isHeliumOrGemini4 = m.includes("gemini-4") || m === "gemini-helium";
+        const isGemmaModel = m.startsWith("gemma-");
+        const supportsThinking =
+          !isGemmaModel && (m.includes("pro-preview") || m.includes("flash") || isHeliumOrGemini4);
         if (!supportsThinking && currentConfig.thinkingConfig) {
           delete currentConfig.thinkingConfig;
-        } else if (m.includes("gemini-4-hydrogen") && String(model || "").toLowerCase().includes("pro")) {
+        } else if (
+          (m.includes("gemini-4-hydrogen") || m === "gemini-helium") &&
+          String(model || "").toLowerCase().includes("pro")
+        ) {
           currentConfig.thinkingConfig = { ...(currentConfig.thinkingConfig || {}), thinkingLevel: "XHIGH" };
         } else if (currentConfig.thinkingConfig?.thinkingLevel) {
           const lvlNorm = String(currentConfig.thinkingConfig.thinkingLevel).toUpperCase();
-          if (lvlNorm === "XHIGH" && !m.includes("gemini-4-hydrogen")) {
+          if (lvlNorm === "XHIGH" && !m.includes("gemini-4-hydrogen") && m !== "gemini-helium") {
             currentConfig.thinkingConfig = { ...currentConfig.thinkingConfig, thinkingLevel: "HIGH" };
-          } else if (lvlNorm === "MINIMAL" && m.includes("gemini-4")) {
+          } else if (lvlNorm === "MINIMAL" && isHeliumOrGemini4) {
             currentConfig.thinkingConfig = { ...currentConfig.thinkingConfig, thinkingLevel: "LOW" };
           }
         }
-        if (m.includes("gemini-4")) {
+        if (isHeliumOrGemini4) {
           delete currentConfig.temperature;
           delete currentConfig.topP;
           delete currentConfig.topK;
@@ -377,6 +383,15 @@ export function createGeminiRoutes(): Router {
           if (currentConfig.thinkingConfig) {
             const { thinkingBudget: _omitBudget, ...restThinking } = currentConfig.thinkingConfig;
             currentConfig.thinkingConfig = restThinking;
+          }
+        }
+        if (isGemmaModel && Array.isArray(currentConfig.tools)) {
+          currentConfig.tools = currentConfig.tools.filter(
+            (t: any) => !t?.googleSearch && !t?.urlContext && !t?.googleMaps
+          );
+          if (currentConfig.tools.length === 0) {
+            delete currentConfig.tools;
+            delete currentConfig.toolConfig;
           }
         }
         const hasSearch = Array.isArray(currentConfig.tools) && currentConfig.tools.some((t: any) => t.googleSearch);
@@ -387,7 +402,7 @@ export function createGeminiRoutes(): Router {
           m === "gemini-3.7-flash" ||
           m === "gemini-3.8-flash";
         const isLegacyFlashAlias = m.includes("3.6-flash");
-        const isPlusOrPro = m.includes("gemini-4") || m.includes("pro-preview");
+        const isPlusOrPro = isHeliumOrGemini4 || m.includes("pro-preview");
         const genLvl = String(currentConfig.thinkingConfig?.thinkingLevel || "").toUpperCase();
         const isGenDeep = genLvl === "XHIGH" || genLvl === "HIGH" || genLvl === "MEDIUM";
         const requestMedia = inspectContentsMedia(requestContents);
@@ -410,8 +425,8 @@ export function createGeminiRoutes(): Router {
           : isGenDeep
           ? 20000
           : isPlusOrPro
-          ? 14000
-          : 10000;
+          ? 16000
+          : 12000;
 
         let restartForLiveSearch = false;
         const keysForModel = getCandidateKeysForModel(m);
@@ -545,7 +560,9 @@ export function createGeminiRoutes(): Router {
             if (rescueCfg.tools.length === 0) delete rescueCfg.tools;
           }
           if (rescueCfg.toolConfig) delete rescueCfg.toolConfig;
-          if (rm.includes("gemini-4")) {
+          if (rm.startsWith("gemma-")) {
+            delete rescueCfg.thinkingConfig;
+          } else if (rm.includes("gemini-4") || rm === "gemini-helium") {
             delete rescueCfg.temperature;
             delete rescueCfg.topP;
             delete rescueCfg.topK;
@@ -777,22 +794,35 @@ export function createGeminiRoutes(): Router {
             thinkingLevel: String(rescueThinking).toUpperCase(),
           };
         }
+        const isHeliumOrGemini4 = modelName.includes("gemini-4") || modelName === "gemini-helium";
+        const isGemmaModel = modelName.startsWith("gemma-");
         const supportsThinking =
-          modelName.includes("gemini-4") || modelName.includes("pro-preview") || modelName.includes("flash");
+          !isGemmaModel &&
+          (isHeliumOrGemini4 || modelName.includes("pro-preview") || modelName.includes("flash"));
 
         if (!supportsThinking && cfg.thinkingConfig) {
           delete cfg.thinkingConfig;
-        } else if (modelName.includes("gemini-4-hydrogen") && String(model || "").toLowerCase().includes("pro")) {
+        } else if (
+          (modelName.includes("gemini-4-hydrogen") || modelName === "gemini-helium") &&
+          String(model || "").toLowerCase().includes("pro")
+        ) {
           cfg.thinkingConfig = { ...(cfg.thinkingConfig || {}), thinkingLevel: "XHIGH" };
         } else if (cfg.thinkingConfig?.thinkingLevel) {
           const lvl = String(cfg.thinkingConfig.thinkingLevel).toUpperCase();
-          if (lvl === "XHIGH" && !modelName.includes("gemini-4-hydrogen")) {
+          if (lvl === "XHIGH" && !modelName.includes("gemini-4-hydrogen") && modelName !== "gemini-helium") {
             cfg.thinkingConfig = {
               ...cfg.thinkingConfig,
               thinkingLevel: "HIGH",
             };
-          } else if (lvl === "MINIMAL" && modelName.includes("gemini-4")) {
+          } else if (lvl === "MINIMAL" && isHeliumOrGemini4) {
             cfg.thinkingConfig = { ...cfg.thinkingConfig, thinkingLevel: "LOW" };
+          }
+        }
+
+        if (isGemmaModel && Array.isArray(cfg.tools)) {
+          cfg.tools = cfg.tools.filter((t: any) => !t?.googleSearch && !t?.urlContext && !t?.googleMaps);
+          if (cfg.tools.length === 0) {
+            delete cfg.tools;
           }
         }
 
@@ -807,7 +837,7 @@ export function createGeminiRoutes(): Router {
           }
         }
 
-        if (modelName.includes("gemini-4")) {
+        if (isHeliumOrGemini4) {
           delete cfg.temperature;
           delete cfg.topP;
           delete cfg.topK;
@@ -907,6 +937,7 @@ export function createGeminiRoutes(): Router {
             const isDeepThinking = lvl === "XHIGH" || lvl === "HIGH";
             const isFlashLite = m.includes("flash-lite");
             const isFlashOrLite = m.includes("flash");
+            const isHeliumOrG4 = m.includes("gemini-4") || m === "gemini-helium";
             const isVerified = isVerifiedFastModel(m);
             const firstChunkTimeoutMs = streamMedia.hasVideo
               ? !hasRemainingFallback
@@ -936,6 +967,12 @@ export function createGeminiRoutes(): Router {
                 : hasGoogleSearch
                 ? 7500
                 : 4500
+              : isHeliumOrG4
+              ? isDeepThinking
+                ? 15000
+                : hasGoogleSearch
+                ? 11000
+                : 9000
               : isFlashOrLite
               ? isDeepThinking
                 ? 6500

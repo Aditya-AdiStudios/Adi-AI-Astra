@@ -33,6 +33,7 @@ import {
 import { AmaiAvatar } from "./AmaiAvatar";
 
 import { getLanguageBcp47 } from "../config/languages";
+import { apiFetch } from "../config/api";
 import { uploadMediaFile } from "../services/mediaStorage";
 import { MediaMetadata } from "../types";
 import {
@@ -315,6 +316,9 @@ function InputAreaComponent({
   }, [accentColor]);
 
   const recognitionRef = useRef<any>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const sttChunksRef = useRef<Blob[]>([]);
+  const sttStreamRef = useRef<MediaStream | null>(null);
   const isListeningRef = useRef<boolean>(false);
   const inputRef = useRef<string>(input);
   const prefixTextRef = useRef<string>("");
@@ -500,7 +504,103 @@ function InputAreaComponent({
       }
       recognitionRef.current = null;
     }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {}
+    }
   }, []);
+
+  const startServerSttRecording = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setUploadErrorMessage("Voice input is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      sttStreamRef.current = stream;
+      sttChunksRef.current = [];
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : "audio/mp4";
+      const recorder = new MediaRecorder(stream, { mimeType });
+      mediaRecorderRef.current = recorder;
+      prefixTextRef.current = inputRef.current.trim();
+      userStoppedRef.current = false;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          sttChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const chunks = sttChunksRef.current;
+        sttChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        if (sttStreamRef.current) {
+          sttStreamRef.current.getTracks().forEach((t) => {
+            try { t.stop(); } catch {}
+          });
+          sttStreamRef.current = null;
+        }
+        setIsListening(false);
+        isListeningRef.current = false;
+
+        if (chunks.length === 0) return;
+        const audioBlob = new Blob(chunks, { type: mimeType });
+        try {
+          const base64Audio = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(new Error("Audio read failed"));
+            reader.readAsDataURL(audioBlob);
+          });
+          const langCode =
+            language && language !== "Auto Detect" && language !== "Auto detect option"
+              ? getLanguageBcp47(language)
+              : "auto";
+          const resp = await apiFetch("/api/stt", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              audioBase64: base64Audio,
+              mimeType: audioBlob.type || mimeType,
+              language: language || "Auto Detect",
+              languageCode: langCode,
+            }),
+          });
+          if (!resp.ok) {
+            const errJson = await resp.json().catch(() => ({}));
+            throw new Error(errJson?.error || "Transcription failed");
+          }
+          const result = await resp.json();
+          const spoken = String(result?.text || "").trim();
+          if (spoken) {
+            const base = prefixTextRef.current;
+            const fullText = base ? `${base} ${spoken}` : spoken;
+            setInput(fullText);
+            localStorage.setItem("adi_input_draft", fullText);
+            scheduleTextareaResize(200);
+          }
+        } catch (sttErr: any) {
+          console.warn("[InputArea /api/stt] error:", sttErr?.message || sttErr);
+          setUploadErrorMessage(sttErr?.message || "Speech transcription failed. Please try again.");
+        }
+      };
+
+      recorder.start(250);
+      setIsListening(true);
+      isListeningRef.current = true;
+      window.dispatchEvent(new CustomEvent('spinLogo', { detail: { degrees: 180, duration: 0.8 } }));
+    } catch (err: any) {
+      setIsListening(false);
+      isListeningRef.current = false;
+      setUploadErrorMessage("Microphone access was denied or unavailable.");
+    }
+  }, [language, scheduleTextareaResize]);
 
   const startListening = useCallback(() => {
     const SpeechRecognition =
@@ -508,9 +608,7 @@ function InputAreaComponent({
       (window as any).webkitSpeechRecognition;
 
     if (!SpeechRecognition) {
-      setUploadErrorMessage(
-        "Voice input (Speech Recognition) is not supported in this browser. Please use Google Chrome, Edge, or Safari."
-      );
+      void startServerSttRecording();
       return;
     }
 
@@ -565,6 +663,11 @@ function InputAreaComponent({
           stopListening();
           return;
         }
+        if (event.error === "language-not-supported" || event.error === "network") {
+          stopListening();
+          void startServerSttRecording();
+          return;
+        }
         stopListening();
       };
 
@@ -582,8 +685,9 @@ function InputAreaComponent({
       console.warn("Failed to start SpeechRecognition:", err);
       setIsListening(false);
       isListeningRef.current = false;
+      void startServerSttRecording();
     }
-  }, [language, stopListening]);
+  }, [language, startServerSttRecording, stopListening, scheduleTextareaResize]);
 
   const toggleListening = useCallback(() => {
     if (isListeningRef.current || isListening) {
@@ -601,6 +705,15 @@ function InputAreaComponent({
           recognitionRef.current.abort();
         } catch {}
         recognitionRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try { mediaRecorderRef.current.stop(); } catch {}
+      }
+      if (sttStreamRef.current) {
+        sttStreamRef.current.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
+        sttStreamRef.current = null;
       }
     };
   }, []);

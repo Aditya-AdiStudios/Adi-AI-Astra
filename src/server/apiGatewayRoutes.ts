@@ -662,6 +662,17 @@ export function createApiGatewayRouter(deps: ApiGatewayDeps) {
             providerModel: spec.providerModelId!,
             publicModel: spec.publicId,
           }));
+        if (astraResolution.family === "flux" && !candidatePairs.some((p) => p.providerModel === "gemma-4-26b-a4b-it")) {
+          candidatePairs.push({
+            providerModel: "gemma-4-26b-a4b-it",
+            publicModel: astraResolution.primary?.publicId || "adi-astra-2.8-flux",
+          });
+        } else if (astraResolution.family === "pro" && !candidatePairs.some((p) => p.providerModel === "gemma-4-31b-it")) {
+          candidatePairs.push({
+            providerModel: "gemma-4-31b-it",
+            publicModel: astraResolution.primary?.publicId || "adi-astra-3.5-pro",
+          });
+        }
       } else {
         // External API key callers must use registered Adi Astra model IDs
         if (keyRecord) {
@@ -679,11 +690,11 @@ export function createApiGatewayRouter(deps: ApiGatewayDeps) {
         let targetModel = "gemini-3.5-flash-lite";
         let fallbackChain = ["gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-4-hydrogen"];
         if (reqModel.includes("flux") || reqModel === "flash" || reqModel.includes("3.1-flash-lite")) {
-          targetModel = "gemini-3.1-flash-lite";
-          fallbackChain = ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-4-hydrogen"];
+          targetModel = "gemini-4-hydrogen";
+          fallbackChain = ["gemini-3.8-flash", "gemini-3-flash-preview", "gemma-4-26b-a4b-it"];
         } else if (reqModel.includes("pro") || reqModel.includes("3.1-pro")) {
-          targetModel = "gemini-3-flash-preview";
-          fallbackChain = ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+          targetModel = "gemini-helium";
+          fallbackChain = ["gemini-4-hydrogen", "gemma-4-31b-it"];
         }
         candidatePairs = Array.from(new Set([targetModel, ...fallbackChain])).map((m) => ({
           providerModel: m,
@@ -741,16 +752,17 @@ export function createApiGatewayRouter(deps: ApiGatewayDeps) {
         if (cfg.thinkingConfig) {
           cfg.thinkingConfig = { ...cfg.thinkingConfig };
         }
+        const isHeliumOrG4 = providerModel.includes("gemini-4") || providerModel === "gemini-helium";
+        const isGemma = providerModel.startsWith("gemma-");
         const supportsThinking =
-          providerModel.includes("gemini-4") ||
-          providerModel.includes("pro-preview") ||
-          providerModel.includes("flash");
+          !isGemma &&
+          (isHeliumOrG4 || providerModel.includes("pro-preview") || providerModel.includes("flash"));
         if (!supportsThinking) {
           delete cfg.thinkingConfig;
-        } else if (wantsDeepThinking && providerModel.includes("gemini-4-hydrogen")) {
+        } else if (wantsDeepThinking && (providerModel.includes("gemini-4-hydrogen") || providerModel === "gemini-helium")) {
           cfg.thinkingConfig = { ...(cfg.thinkingConfig || {}), thinkingLevel: "XHIGH" };
         }
-        if (providerModel.includes("gemini-4")) {
+        if (isHeliumOrG4) {
           delete cfg.temperature;
           delete cfg.topP;
           delete cfg.topK;
@@ -1313,6 +1325,19 @@ export function createApiGatewayRouter(deps: ApiGatewayDeps) {
         }
 
         if (!base64Audio) {
+          const { synthesizeWithCloudTtsChirp3Hd } = await import("./routes/voiceRoutes.js");
+          const chirpFallback = await synthesizeWithCloudTtsChirp3Hd({
+            text: cleanText,
+            voiceName: profile.modelName,
+            languageCode: indianMeta?.bcp47 || language || "en-US",
+          });
+          if (chirpFallback) {
+            base64Audio = chirpFallback.audioBase64;
+            mimeType = chirpFallback.mimeType;
+          }
+        }
+
+        if (!base64Audio) {
           const detail = lastTtsErr?.message || "TTS synthesis returned no audio data.";
           throw new Error(lastTtsModel ? `[${lastTtsModel}] ${detail}` : detail);
         }
@@ -1466,18 +1491,20 @@ export function createApiGatewayRouter(deps: ApiGatewayDeps) {
       }
 
       const language = typeof req.body?.language === "string" ? req.body.language.trim() : "auto";
+      const indianMeta = deps.resolveIndianLanguageMeta(language);
 
       try {
         const ai = deps.getAI();
-        const promptText =
-          language !== "auto" && language
+        const promptText = indianMeta
+          ? `Transcribe the spoken audio accurately in ${indianMeta.name} (${indianMeta.native}, ${indianMeta.bcp47}, ${indianMeta.script} script). Return only the verbatim transcript without commentary.`
+          : language !== "auto" && language
             ? `Transcribe the spoken audio accurately in ${language}. Return only the verbatim transcript without commentary.`
-            : `Transcribe the spoken audio accurately in its spoken language. Return only the verbatim transcript without commentary.`;
+            : `Transcribe the spoken audio accurately in its spoken language (supporting all 22 official Indian languages and global languages). Return only the verbatim transcript without commentary.`;
 
         let response: any = null;
         let lastSttErr: any = null;
         let lastSttModel = "";
-        for (const candidateModel of ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"]) {
+        for (const candidateModel of ["gemini-transcribe-1", "gemini-3.5-transcribe", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]) {
           try {
             response = await ai.models.generateContent({
               model: candidateModel,

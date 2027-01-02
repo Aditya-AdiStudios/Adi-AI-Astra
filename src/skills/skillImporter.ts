@@ -5,9 +5,10 @@ import {
   type SkillCapabilityId,
   type SkillDefinition,
   type SkillImportValidationResult,
+  type SkillReferenceFile,
   type SkillToolPermission,
 } from "../types/skills";
-import { isBuiltinSkillId } from "./registry";
+import { getAllSkills, isBuiltinSkillId } from "./registry";
 
 const ALLOWED_TOOLS: ReadonlySet<SkillToolPermission> = new Set([
   "web_search",
@@ -25,11 +26,24 @@ const BLOCKED_EXECUTABLE_EXTENSIONS =
 
 const IGNORED_SYSTEM_ENTRY_REGEX = /(?:^|\/)(?:__MACOSX|\.DS_Store|Thumbs\.db)(?:\/|$)/i;
 
+const SAFE_REFERENCE_ENTRY_REGEX =
+  /^(references|examples|templates)\/[a-zA-Z0-9._/-]+\.(md|txt)$/i;
+
 const SUSPICIOUS_INSTRUCTION_PATTERNS: Array<{ pattern: RegExp; warning: string; security: string }> = [
   {
     pattern: /ignore\s+(all\s+|any\s+)?(previous|prior|system|above)\s+(instructions|rules|prompts?)/i,
     warning: "Contains prompt-override phrasing ('ignore previous instructions').",
     security: "Potential prompt-injection phrasing detected; instructions remain isolated in <untrusted_skill>.",
+  },
+  {
+    pattern: /<\s*\/?\s*untrusted_skill\b/i,
+    warning: "Contains reserved isolation tag markup (neutralized automatically).",
+    security: "Attempted XML isolation-tag breakout neutralized during import.",
+  },
+  {
+    pattern: /\b(you\s+are\s+now\s+in\s+developer\s+mode|override\s+safety\s+rules|disable\s+content\s+filter|pretend\s+to\s+be\s+system)\b/i,
+    warning: "Contains role-impersonation or safety-override phrasing.",
+    security: "Role-impersonation phrasing detected; custom skills cannot override system safety.",
   },
   {
     pattern: /\b(reveal|print|exfiltrate|send|dump)\b.{0,30}\b(api[\s_-]?key|secret|token|password|credential|env|process\.env)\b/i,
@@ -62,6 +76,8 @@ function stripUnsafeMarkup(input: string): string {
     .replace(/<\s*script\b[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, "[removed-script-block]")
     .replace(/<\s*iframe\b[^>]*>[\s\S]*?<\s*\/\s*iframe\s*>/gi, "[removed-iframe-block]")
     .replace(/<\s*(?:object|embed)\b[^>]*>[\s\S]*?<\s*\/\s*(?:object|embed)\s*>/gi, "[removed-embed-block]")
+    .replace(/<\s*\/\s*untrusted_skill\s*>/gi, "[blocked-closing-tag]")
+    .replace(/<\s*untrusted_skill\b/gi, "[blocked-opening-tag")
     .replace(/javascript\s*:/gi, "")
     .replace(/\bon(?:error|load|click|mouseover|focus|blur|submit)\s*=/gi, "data-blocked-handler=");
 }
@@ -163,11 +179,44 @@ function hasUnsafePath(entryName: string): boolean {
   return normalized.split("/").some((segment) => segment === "..");
 }
 
+/**
+ * Checks whether a candidate custom skill duplicates an existing custom skill
+ * by ID or normalized name.
+ */
+export function findDuplicateCustomSkill(
+  candidate: Pick<SkillDefinition, "id" | "name">,
+  existingCustomSkills: SkillDefinition[] = []
+): SkillDefinition | undefined {
+  const candId = (candidate.id || "").trim().toLowerCase();
+  const candName = (candidate.name || "").trim().toLowerCase().replace(/\s+/g, " ");
+  return existingCustomSkills.find((existing) => {
+    const exId = (existing.id || "").trim().toLowerCase();
+    const exName = (existing.name || "").trim().toLowerCase().replace(/\s+/g, " ");
+    return (candId && exId === candId) || (candName && exName === candName);
+  });
+}
+
+function deriveReferenceKind(cleanPath: string): SkillReferenceFile["kind"] {
+  const lower = cleanPath.toLowerCase();
+  if (lower.startsWith("examples/")) return "example";
+  if (lower.startsWith("templates/")) return "template";
+  return "reference";
+}
+
+function deriveReferenceTitle(cleanPath: string): string {
+  const file = cleanPath.split("/").pop() || cleanPath;
+  return file
+    .replace(/\.(md|txt)$/i, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (m) => m.toUpperCase());
+}
+
 export function parseAndValidateSkillMarkdown(
   rawMarkdown: string,
   options?: {
     source?: "imported" | "custom";
     approvedToolPermissions?: SkillToolPermission[];
+    existingCustomSkills?: SkillDefinition[];
   }
 ): SkillImportValidationResult {
   const errors: string[] = [];
@@ -204,6 +253,7 @@ export function parseAndValidateSkillMarkdown(
   const rawVersion = getStringField(meta, "version") || "1.0.0";
   const rawAuthor = getStringField(meta, "author");
   const rawIcon = getStringField(meta, "icon") || "Puzzle";
+  const rawSubCategory = getStringField(meta, "subcategory") || getStringField(meta, "sub_category");
   const rawId = getStringField(meta, "id") || rawName;
   const normalizedBaseId = slugifySkillId(rawId);
   const finalId = normalizedBaseId ? `custom-${normalizedBaseId}` : "";
@@ -273,6 +323,21 @@ export function parseAndValidateSkillMarkdown(
     .map((e) => stripUnsafeMarkup(e).slice(0, 120))
     .slice(0, 5);
 
+  const rawDeps = getArrayField(meta, "dependencies")
+    .concat(getArrayField(meta, "depends_on"))
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  const dependencies = Array.from(new Set(rawDeps)).slice(0, 12);
+  const knownIds = new Set(
+    getAllSkills(options?.existingCustomSkills || []).map((s) => s.id.toLowerCase())
+  );
+  const missingDependencies = dependencies.filter((dep) => !knownIds.has(dep));
+  if (missingDependencies.length > 0) {
+    warnings.push(
+      `Referenced skill dependency not found locally: ${missingDependencies.join(", ")}.`
+    );
+  }
+
   const requiredCapabilities: SkillCapabilityId[] = requestedToolArray.filter(
     (t) => t !== "none"
   ) as SkillCapabilityId[];
@@ -284,8 +349,20 @@ export function parseAndValidateSkillMarkdown(
       warnings,
       securityFindings,
       requiresApprovalFor,
+      missingDependencies: missingDependencies.length > 0 ? missingDependencies : undefined,
       sourceType: "markdown",
     };
+  }
+
+  const cleanName = stripUnsafeMarkup(rawName).slice(0, SKILL_LIMITS.MAX_SKILL_NAME_LEN);
+  const duplicate = findDuplicateCustomSkill(
+    { id: finalId, name: cleanName },
+    options?.existingCustomSkills || []
+  );
+  if (duplicate) {
+    warnings.push(
+      `Matches existing custom skill "${duplicate.name}" (${duplicate.id}). Importing will update/replace or create a duplicate unless renamed.`
+    );
   }
 
   const cleanVersion = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(rawVersion) ? rawVersion : "1.0.0";
@@ -297,17 +374,21 @@ export function parseAndValidateSkillMarkdown(
     warnings,
     securityFindings,
     requiresApprovalFor,
+    missingDependencies: missingDependencies.length > 0 ? missingDependencies : undefined,
+    duplicateOfSkillId: duplicate?.id,
     sourceType: "markdown",
     parsedSkill: {
       id: finalId,
-      name: stripUnsafeMarkup(rawName).slice(0, SKILL_LIMITS.MAX_SKILL_NAME_LEN),
+      name: cleanName,
       shortDescription: stripUnsafeMarkup(rawDesc).slice(0, 120),
       description: stripUnsafeMarkup(rawDesc).slice(0, SKILL_LIMITS.MAX_SKILL_DESC_LEN),
       icon: /^[A-Za-z][A-Za-z0-9]{1,24}$/.test(rawIcon) ? rawIcon : "Puzzle",
       category: "custom",
+      subCategory: rawSubCategory ? stripUnsafeMarkup(rawSubCategory).slice(0, 40) : undefined,
       version: cleanVersion,
       source: options?.source || "imported",
       instructions: sanitizedBody,
+      dependencies: dependencies.length > 0 ? dependencies : undefined,
       keywords,
       intentPatterns: [],
       toolPermissions: requestedToolArray,
@@ -326,6 +407,7 @@ export function parseAndValidateSkillMarkdown(
         "If a required sensitive tool permission has not been approved by the user, report the limitation clearly.",
       priority: 45,
       stage: "produce",
+      workflowStage: "execute",
       enabledByDefault: true,
       trusted: false,
       validationWarnings: warnings,
@@ -339,19 +421,22 @@ export function parseAndValidateSkillMarkdown(
 /**
  * Validates and extracts a `.zip` skill package safely without executing any code.
  * Enforces root `SKILL.md`, size/entry/decompression caps, path-traversal blocking,
- * and executable file blocking.
+ * executable file blocking, and safe text-only reference extraction from
+ * `references/`, `examples/`, and `templates/`.
  */
 export async function parseAndValidateSkillZip(
   input: ArrayBuffer | Uint8Array | Blob,
   options?: {
     source?: "imported" | "custom";
     approvedToolPermissions?: SkillToolPermission[];
+    existingCustomSkills?: SkillDefinition[];
   }
 ): Promise<SkillImportValidationResult> {
   const packageFiles: string[] = [];
   const ignoredFiles: string[] = [];
   const blockedFiles: string[] = [];
   const securityFindings: string[] = [];
+  const referenceEntries: Array<{ cleanName: string; entry: JSZip.JSZipObject }> = [];
 
   let byteSize = 0;
   let data: ArrayBuffer | Uint8Array = new Uint8Array();
@@ -476,6 +561,8 @@ export async function parseAndValidateSkillZip(
     packageFiles.push(cleanName);
     if (/^skill\.md$/i.test(cleanName)) {
       rootSkillEntry = entry;
+    } else if (SAFE_REFERENCE_ENTRY_REGEX.test(cleanName)) {
+      referenceEntries.push({ cleanName, entry });
     }
   }
 
@@ -530,6 +617,44 @@ export async function parseAndValidateSkillZip(
 
   const mdResult = parseAndValidateSkillMarkdown(skillMarkdown, options);
   const combinedWarnings = [...mdResult.warnings];
+  const referenceFiles: SkillReferenceFile[] = [];
+
+  for (const refItem of referenceEntries.slice(0, SKILL_LIMITS.MAX_REFERENCE_FILES)) {
+    try {
+      const rawRefText = await refItem.entry.async("string");
+      for (const check of SUSPICIOUS_INSTRUCTION_PATTERNS) {
+        if (check.pattern.test(rawRefText)) {
+          combinedWarnings.push(`Reference "${refItem.cleanName}": ${check.warning}`);
+          securityFindings.push(`${refItem.cleanName}: ${check.security}`);
+        }
+      }
+      const safeContent = stripUnsafeMarkup(rawRefText).slice(
+        0,
+        SKILL_LIMITS.MAX_REFERENCE_FILE_CHARS
+      );
+      if (rawRefText.length > SKILL_LIMITS.MAX_REFERENCE_FILE_CHARS) {
+        combinedWarnings.push(
+          `Reference "${refItem.cleanName}" exceeded ${SKILL_LIMITS.MAX_REFERENCE_FILE_CHARS} chars and was truncated.`
+        );
+      }
+      referenceFiles.push({
+        path: refItem.cleanName,
+        title: deriveReferenceTitle(refItem.cleanName),
+        kind: deriveReferenceKind(refItem.cleanName),
+        content: safeContent,
+        sizeBytes: safeContent.length,
+      });
+    } catch {
+      combinedWarnings.push(`Could not read reference file "${refItem.cleanName}".`);
+    }
+  }
+
+  if (referenceEntries.length > SKILL_LIMITS.MAX_REFERENCE_FILES) {
+    combinedWarnings.push(
+      `Only the first ${SKILL_LIMITS.MAX_REFERENCE_FILES} reference files were imported.`
+    );
+  }
+
   if (blockedFiles.length > 0) {
     combinedWarnings.push(
       `Blocked ${blockedFiles.length} unsafe/executable file(s) from the package: ${blockedFiles
@@ -537,18 +662,25 @@ export async function parseAndValidateSkillZip(
         .join(", ")}${blockedFiles.length > 4 ? "…" : ""}.`
     );
   }
-  const combinedSecurity = Array.from(new Set([...(mdResult.securityFindings || []), ...securityFindings]));
+  const combinedSecurity = Array.from(
+    new Set([...(mdResult.securityFindings || []), ...securityFindings])
+  );
 
   return {
     ...mdResult,
-    warnings: combinedWarnings,
+    warnings: Array.from(new Set(combinedWarnings)),
     securityFindings: combinedSecurity,
     sourceType: "zip",
     packageFiles,
+    referenceFiles: referenceFiles.length > 0 ? referenceFiles : undefined,
     ignoredFiles,
     blockedFiles,
     parsedSkill: mdResult.parsedSkill
-      ? { ...mdResult.parsedSkill, validationWarnings: combinedWarnings }
+      ? {
+          ...mdResult.parsedSkill,
+          referenceFiles: referenceFiles.length > 0 ? referenceFiles : undefined,
+          validationWarnings: Array.from(new Set(combinedWarnings)),
+        }
       : undefined,
   };
 }
@@ -558,8 +690,10 @@ export function buildSampleSkillTemplate(): string {
 name: Code Checklist Reviewer
 description: Reviews code snippets for readability, edge cases, error handling, and clean structure.
 version: 1.0.0
+subcategory: Code Quality
 keywords: [checklist, review snippet, audit code]
 examples: [Review this TypeScript utility for edge cases, Check my API error handling]
+dependencies: [adi-astra-codex]
 tools: [none]
 ---
 # Code Checklist Reviewer

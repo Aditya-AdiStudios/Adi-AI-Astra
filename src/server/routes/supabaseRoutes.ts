@@ -5,11 +5,16 @@ import crypto from "crypto";
 import { authAdmin } from "../core/firebaseAdmin.js";
 import {
   detectDangerousBinarySignature,
+  detectMimeBySignature,
   isBlockedUploadExtension,
   normalizeMimeType,
+  resolveFormatFromFilename,
 } from "../../shared/fileFormatRegistry.js";
 import {
-  checkUploadRateLimit,
+  checkDistributedUploadRateLimit,
+  isUploadAbuseBlocked,
+  MAX_UPLOAD_BYTES,
+  recordUploadFailure,
   sanitizeSafeFilename,
   sanitizeSvgContent,
 } from "../files/fileSecurityService.js";
@@ -314,17 +319,34 @@ export function createSupabaseRoutes(): Router {
         return res.status(503).json({ error: "Supabase service role admin is not configured on server." });
       }
       const userId = req.verifiedUserId;
-      const rate = checkUploadRateLimit(`supa:${userId}`, 60);
+      const abuse = isUploadAbuseBlocked(userId);
+      if (abuse.blocked) {
+        return res.status(429).json({ error: `Upload temporarily paused after repeated failures. Retry in ${abuse.retryAfterSec}s.` });
+      }
+      const rate = await checkDistributedUploadRateLimit(userId, "supa_upload_url", 60);
       if (!rate.allowed) {
-        return res.status(429).json({ error: `Too many uploads. Please wait ${rate.retryAfterSec}s and retry.` });
+        return res.status(429).json({ error: `Too many uploads. Please wait ${rate.retryAfterSec}s and retry.`, distributed: rate.distributed });
       }
 
-      const { fileName, mimeType, contentHash } = req.body || {};
+      const { fileName, mimeType, contentHash, fileSize } = req.body || {};
       const safeFileName = sanitizeSafeFilename(String(fileName || "media.bin"), "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
       if (isBlockedUploadExtension(safeFileName)) {
+        recordUploadFailure(userId);
         return res.status(400).json({ error: `File type for "${safeFileName}" is blocked for security reasons.` });
       }
 
+      const requestedSize = Number(fileSize);
+      if (fileSize !== undefined && (!Number.isFinite(requestedSize) || requestedSize <= 0)) {
+        recordUploadFailure(userId);
+        return res.status(400).json({ error: "Uploaded file size must be greater than 0 bytes." });
+      }
+      if (Number.isFinite(requestedSize) && requestedSize > MAX_UPLOAD_BYTES) {
+        recordUploadFailure(userId);
+        return res.status(413).json({ error: `File "${safeFileName}" exceeds the ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB upload limit.` });
+      }
+
+      const regSpec = resolveFormatFromFilename(safeFileName, String(mimeType || ""));
+      const normalizedMime = normalizeMimeType(mimeType || regSpec.mimeType || "application/octet-stream");
       const safeHash = typeof contentHash === "string" && /^[a-f0-9]{16,64}$/i.test(contentHash.trim())
         ? contentHash.trim().slice(0, 32).toLowerCase()
         : "";
@@ -352,14 +374,17 @@ export function createSupabaseRoutes(): Router {
         storagePath,
         signedUrl: data.signedUrl,
         token: data.token,
-        mimeType: normalizeMimeType(mimeType || "application/octet-stream"),
+        mimeType: normalizedMime,
+        maxBytes: MAX_UPLOAD_BYTES,
+        rateLimitBackend: rate.backend,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || "Failed to prepare direct upload." });
     }
   });
 
-  // Finalizes a direct presigned binary upload: verifies ownership, records metadata, returns signed read URL
+  // Finalizes a direct presigned binary upload: verifies ownership, downloads & verifies actual bytes,
+  // enforces size/magic-byte/SHA-256/strict-SVG rules, deletes rejected objects, and returns signed read URL.
   router.post("/api/supabase/bridge/media/confirm", verifyFirebaseUser, async (req: any, res: any) => {
     try {
       const admin = await getSupabaseAdmin();
@@ -367,14 +392,102 @@ export function createSupabaseRoutes(): Router {
         return res.status(503).json({ error: "Supabase service role admin is not configured on server." });
       }
       const userId = req.verifiedUserId;
-      const { storagePath, fileName, mimeType, fileSize, sessionId, messageId, metadata } = req.body || {};
+      const rate = await checkDistributedUploadRateLimit(userId, "supa_confirm", 60);
+      if (!rate.allowed) {
+        return res.status(429).json({ error: `Too many upload confirmations. Please wait ${rate.retryAfterSec}s.` });
+      }
+
+      const { storagePath, fileName, mimeType, expectedSha256, contentHash, sessionId, messageId, metadata } = req.body || {};
 
       if (!isSafeUserStoragePath(String(storagePath || ""), userId)) {
+        recordUploadFailure(userId);
         return res.status(403).json({ error: "Forbidden: invalid or unauthorized storagePath." });
       }
 
       const safeFileName = sanitizeSafeFilename(String(fileName || "media.bin"), "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
-      const normMime = normalizeMimeType(mimeType || "application/octet-stream");
+      if (isBlockedUploadExtension(safeFileName)) {
+        await admin.storage.from("adi-media").remove([storagePath]).catch(() => {});
+        recordUploadFailure(userId);
+        return res.status(400).json({ error: `File type for "${safeFileName}" is blocked for security reasons.` });
+      }
+
+      // Download uploaded bytes to verify existence, real size, magic bytes, SHA-256, and SVG safety
+      const { data: downloadedBlob, error: dlErr } = await admin.storage.from("adi-media").download(storagePath);
+      if (dlErr || !downloadedBlob) {
+        return res.status(404).json({ error: dlErr?.message || "Uploaded object not found or inaccessible." });
+      }
+
+      const removeRejected = async () => {
+        await admin.storage.from("adi-media").remove([storagePath]).catch(() => {});
+      };
+
+      let verifiedBuffer = Buffer.from(await downloadedBlob.arrayBuffer());
+      if (verifiedBuffer.length <= 0) {
+        await removeRejected();
+        recordUploadFailure(userId);
+        return res.status(400).json({ error: "Uploaded file is empty (0 bytes)." });
+      }
+      if (verifiedBuffer.length > MAX_UPLOAD_BYTES) {
+        await removeRejected();
+        recordUploadFailure(userId);
+        return res.status(413).json({ error: `Uploaded file exceeds the ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB limit.` });
+      }
+
+      const dangerSig = detectDangerousBinarySignature(verifiedBuffer);
+      if (dangerSig) {
+        await removeRejected();
+        recordUploadFailure(userId);
+        return res.status(400).json({ error: `Upload rejected for "${safeFileName}": detected disguised ${dangerSig}.` });
+      }
+
+      const actualSha256 = crypto.createHash("sha256").update(verifiedBuffer).digest("hex");
+      const providedHash = String(expectedSha256 || contentHash || "").trim().toLowerCase();
+      if (/^[a-f0-9]{64}$/.test(providedHash) && actualSha256 !== providedHash) {
+        await removeRejected();
+        recordUploadFailure(userId);
+        return res.status(422).json({ error: `Upload integrity check failed for "${safeFileName}" (SHA-256 mismatch).` });
+      }
+
+      const sigMime = detectMimeBySignature(verifiedBuffer);
+      const regSpec = resolveFormatFromFilename(safeFileName, String(mimeType || ""));
+      let verifiedMime = normalizeMimeType(mimeType || regSpec.mimeType || "application/octet-stream");
+      if (sigMime) {
+        if (sigMime === "application/zip" && /\.(docx|xlsx|pptx|odt|ods|odp|epub)$/i.test(safeFileName)) {
+          verifiedMime = regSpec.mimeType;
+        } else if (sigMime === "application/x-ole-storage" && /\.(doc|xls|ppt)$/i.test(safeFileName)) {
+          verifiedMime = regSpec.mimeType;
+        } else if (sigMime === "video/mp4" && /\.m4a$/i.test(safeFileName)) {
+          verifiedMime = "audio/mp4";
+        } else if (verifiedMime === "application/octet-stream" || regSpec.category === "other") {
+          verifiedMime = normalizeMimeType(sigMime);
+        }
+      }
+
+      // Direct SVG uploads MUST pass strict allowlist sanitization before becoming accessible
+      let finalSha256 = actualSha256;
+      if (verifiedMime === "image/svg+xml" || safeFileName.toLowerCase().endsWith(".svg")) {
+        try {
+          const cleanSvg = sanitizeSvgContent(verifiedBuffer.toString("utf8"));
+          const sanitizedBuf = Buffer.from(cleanSvg, "utf8");
+          const { error: overwriteErr } = await admin.storage.from("adi-media").upload(storagePath, sanitizedBuf, {
+            contentType: "image/svg+xml",
+            upsert: true,
+          });
+          if (overwriteErr) {
+            await removeRejected();
+            return res.status(500).json({ error: "Failed to persist sanitized SVG." });
+          }
+          verifiedBuffer = sanitizedBuf;
+          verifiedMime = "image/svg+xml";
+          finalSha256 = crypto.createHash("sha256").update(verifiedBuffer).digest("hex");
+        } catch (svgErr: any) {
+          await removeRejected();
+          recordUploadFailure(userId);
+          return res.status(400).json({ error: svgErr?.message || `SVG "${safeFileName}" failed safety sanitization.` });
+        }
+      }
+
+      const verifiedSize = verifiedBuffer.length;
       const { data: signData, error: signErr } = await admin.storage
         .from("adi-media")
         .createSignedUrl(storagePath, 7 * 24 * 60 * 60);
@@ -384,33 +497,52 @@ export function createSupabaseRoutes(): Router {
       }
 
       try {
-        await admin.from("media_assets").insert({
+        const assetPayload = {
           user_id: userId,
           session_id: sessionId || null,
           message_id: messageId || null,
           storage_path: storagePath,
           public_url: signData.signedUrl,
           file_name: safeFileName,
-          mime_type: normMime,
-          file_size: Number(fileSize) || 0,
-          media_type: normMime.startsWith("image/")
+          mime_type: verifiedMime,
+          file_size: verifiedSize,
+          media_type: verifiedMime.startsWith("image/")
             ? "image"
-            : normMime.startsWith("video/")
+            : verifiedMime.startsWith("video/")
             ? "video"
-            : normMime.startsWith("audio/")
+            : verifiedMime.startsWith("audio/")
             ? "audio"
             : "file",
-          metadata: metadata || {},
-        });
+          metadata: {
+            ...(metadata || {}),
+            source: (metadata && typeof metadata.source === "string" && metadata.source) || "uploaded",
+            contentHash: finalSha256,
+            verified: true,
+          },
+        };
+        const { data: existingAsset } = await admin
+          .from("media_assets")
+          .select("id")
+          .eq("user_id", userId)
+          .eq("storage_path", storagePath)
+          .maybeSingle();
+        if (existingAsset?.id) {
+          await admin.from("media_assets").update(assetPayload).eq("id", existingAsset.id);
+        } else {
+          await admin.from("media_assets").insert(assetPayload);
+        }
       } catch (mInsertErr) {
-        console.warn("[Media Bridge] Notice inserting media_assets record:", mInsertErr);
+        console.warn("[Media Bridge] Notice upserting media_assets record:", mInsertErr);
       }
 
       return res.json({
         success: true,
         storagePath,
         downloadURL: signData.signedUrl,
-        size: Number(fileSize) || 0,
+        mimeType: verifiedMime,
+        contentHash: finalSha256,
+        size: verifiedSize,
+        verified: true,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || "Failed to confirm direct upload." });
@@ -426,9 +558,13 @@ export function createSupabaseRoutes(): Router {
 
       const { fileData, fileName, mimeType, sessionId, messageId, metadata } = req.body;
       const userId = req.verifiedUserId;
-      const rate = checkUploadRateLimit(`supa:${userId}`, 60);
+      const abuse = isUploadAbuseBlocked(userId);
+      if (abuse.blocked) {
+        return res.status(429).json({ error: `Upload temporarily paused after repeated failures. Retry in ${abuse.retryAfterSec}s.` });
+      }
+      const rate = await checkDistributedUploadRateLimit(userId, "supa_upload", 60);
       if (!rate.allowed) {
-        return res.status(429).json({ error: `Too many uploads. Please wait ${rate.retryAfterSec}s and retry.` });
+        return res.status(429).json({ error: `Too many uploads. Please wait ${rate.retryAfterSec}s and retry.`, distributed: rate.distributed });
       }
 
       if (!fileData) {
@@ -448,12 +584,14 @@ export function createSupabaseRoutes(): Router {
 
       if (!buffer || buffer.length <= 0) {
         buffer = null;
+        recordUploadFailure(userId);
         return res.status(400).json({ error: "Uploaded file data is empty (0 bytes)." });
       }
 
       const safeFileName = sanitizeSafeFilename(fileName || "media.bin", "media.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
       if (isBlockedUploadExtension(safeFileName)) {
         buffer = null;
+        recordUploadFailure(userId);
         return res.status(400).json({ error: `File type for "${safeFileName}" is blocked for security reasons.` });
       }
 
@@ -461,12 +599,19 @@ export function createSupabaseRoutes(): Router {
       const dangerSig = detectDangerousBinarySignature(buffer);
       if (dangerSig) {
         buffer = null;
+        recordUploadFailure(userId);
         return res.status(400).json({ error: `Upload rejected for "${safeFileName}": detected disguised ${dangerSig}.` });
       }
 
       const normMime = normalizeMimeType(mimeType || "application/octet-stream");
       if (normMime === "image/svg+xml" || safeFileName.toLowerCase().endsWith(".svg")) {
-        buffer = Buffer.from(sanitizeSvgContent(buffer.toString("utf8")), "utf8");
+        try {
+          buffer = Buffer.from(sanitizeSvgContent(buffer.toString("utf8")), "utf8");
+        } catch (svgErr: any) {
+          buffer = null;
+          recordUploadFailure(userId);
+          return res.status(400).json({ error: svgErr?.message || `SVG "${safeFileName}" failed safety sanitization.` });
+        }
       }
 
       const fileSizeBytes = buffer.length;
@@ -508,7 +653,7 @@ export function createSupabaseRoutes(): Router {
       const downloadURL = signData?.signedUrl || "";
 
       try {
-        await admin.from("media_assets").insert({
+        const assetPayload = {
           user_id: userId,
           session_id: sessionId || null,
           message_id: messageId || null,
@@ -524,10 +669,25 @@ export function createSupabaseRoutes(): Router {
             : normMime.startsWith("audio/")
             ? "audio"
             : "file",
-          metadata: { ...(metadata || {}), contentHash },
-        });
+          metadata: {
+            ...(metadata || {}),
+            source: (metadata && typeof metadata.source === "string" && metadata.source) || "uploaded",
+            contentHash,
+          },
+        };
+        const { data: existingAsset } = await admin
+          .from("media_assets")
+          .select("id")
+          .eq("user_id", userId)
+          .eq("storage_path", storagePath)
+          .maybeSingle();
+        if (existingAsset?.id) {
+          await admin.from("media_assets").update(assetPayload).eq("id", existingAsset.id);
+        } else {
+          await admin.from("media_assets").insert(assetPayload);
+        }
       } catch (mInsertErr) {
-        console.warn("[Media Bridge] Notice inserting media_assets record:", mInsertErr);
+        console.warn("[Media Bridge] Notice upserting media_assets record:", mInsertErr);
       }
 
       return res.json({
@@ -551,6 +711,10 @@ export function createSupabaseRoutes(): Router {
 
       const { storagePath, expiresInSeconds } = req.body;
       const userId = req.verifiedUserId;
+      const rate = await checkDistributedUploadRateLimit(userId, "supa_sign", 120);
+      if (!rate.allowed) {
+        return res.status(429).json({ error: `Too many URL sign requests. Retry in ${rate.retryAfterSec}s.` });
+      }
 
       if (!storagePath) {
         return res.status(400).json({ error: "storagePath is required" });
@@ -609,36 +773,50 @@ export function createSupabaseRoutes(): Router {
     try {
       const admin = await getSupabaseAdmin();
       if (!admin) {
-        return res.json({
-          success: true,
-          cloudMediaBytes: 0,
-          cloudMediaCount: 0,
-          databaseMessageCount: 0,
-          estimatedDbBytes: 0,
-          userQuotaBytes: 15 * 1024 * 1024,
-          globalBucketQuotaBytes: 1000 * 1024 * 1024,
+        return res.status(503).json({
+          success: false,
+          error: "Supabase service role admin is not configured on the server.",
+          code: "supabase_unconfigured",
+          cloudAccountingSource: "unavailable",
         });
       }
 
-      let userId = req.query.userId;
+      let userId: string = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
       const authHeader = req.headers.authorization;
       if (authHeader && authHeader.startsWith("Bearer ")) {
         try {
-          const token = authHeader.split("Bearer ")[1];
+          const token = authHeader.split("Bearer ")[1]?.trim();
           const decoded = await authAdmin.verifyIdToken(token);
           if (decoded?.uid) userId = decoded.uid;
-        } catch {}
+        } catch (authErr: any) {
+          return res.status(401).json({
+            success: false,
+            error: "Invalid or expired Firebase authentication token.",
+            code: "unauthorized",
+            details: authErr?.message,
+          });
+        }
       }
 
       if (!userId) {
-        return res.json({
-          success: true,
-          cloudMediaBytes: 0,
-          cloudMediaCount: 0,
-          databaseMessageCount: 0,
-          estimatedDbBytes: 0,
-          userQuotaBytes: 15 * 1024 * 1024,
-          globalBucketQuotaBytes: 1000 * 1024 * 1024,
+        return res.status(401).json({
+          success: false,
+          error: "Authentication required to read cloud storage usage.",
+          code: "missing_user",
+        });
+      }
+
+      const { data: mediaRows, error: mediaErr } = await admin
+        .from("media_assets")
+        .select("file_size, media_type, storage_path, metadata, session_id")
+        .eq("user_id", userId);
+
+      if (mediaErr) {
+        return res.status(500).json({
+          success: false,
+          error: `Failed to query media_assets: ${mediaErr.message}`,
+          code: mediaErr.code || "media_query_failed",
+          cloudAccountingSource: "media_assets_metadata",
         });
       }
 
@@ -648,54 +826,90 @@ export function createSupabaseRoutes(): Router {
       let chatMediaCount = 0;
       let threeDMediaBytes = 0;
       let threeDMediaCount = 0;
+      let uploadedMediaBytes = 0;
+      let uploadedMediaCount = 0;
+      let generatedMediaBytes = 0;
+      let generatedMediaCount = 0;
       let duplicateRowsSkipped = 0;
 
-      const { data: mediaRows, error: mediaErr } = await admin
-        .from("media_assets")
-        .select("file_size, media_type, storage_path, metadata, session_id")
-        .eq("user_id", userId);
+      const byType = {
+        image: { count: 0, bytes: 0 },
+        video: { count: 0, bytes: 0 },
+        audio: { count: 0, bytes: 0 },
+        threeD: { count: 0, bytes: 0 },
+        other: { count: 0, bytes: 0 },
+      };
 
-      if (!mediaErr && Array.isArray(mediaRows)) {
-        const seenPaths = new Set<string>();
-        for (const row of mediaRows) {
-          const storagePathKey =
-            typeof row.storage_path === "string" && row.storage_path.trim()
-              ? row.storage_path.trim()
-              : "";
-          if (storagePathKey) {
-            if (seenPaths.has(storagePathKey)) {
-              duplicateRowsSkipped++;
-              continue;
-            }
-            seenPaths.add(storagePathKey);
+      const rows = Array.isArray(mediaRows) ? mediaRows : [];
+      const seenPaths = new Set<string>();
+      for (const row of rows) {
+        const storagePathKey =
+          typeof row.storage_path === "string" && row.storage_path.trim()
+            ? row.storage_path.trim()
+            : "";
+        if (storagePathKey) {
+          if (seenPaths.has(storagePathKey)) {
+            duplicateRowsSkipped++;
+            continue;
           }
+          seenPaths.add(storagePathKey);
+        }
 
-          const size = Math.max(0, Number(row.file_size) || 0);
-          cloudMediaCount++;
-          cloudMediaBytes += size;
+        const size = Math.max(0, Number(row.file_size) || 0);
+        cloudMediaCount++;
+        cloudMediaBytes += size;
 
-          const mediaType = typeof row.media_type === "string" ? row.media_type.toLowerCase() : "";
-          const isThreeD =
-            mediaType === "3d_model" ||
-            storagePathKey.includes("/3d/") ||
-            storagePathKey.includes("3d_models/");
-          if (isThreeD) {
-            threeDMediaCount++;
-            threeDMediaBytes += size;
+        const mediaType = typeof row.media_type === "string" ? row.media_type.toLowerCase() : "";
+        const source =
+          row.metadata && typeof row.metadata === "object" && typeof row.metadata.source === "string"
+            ? row.metadata.source.toLowerCase()
+            : "uploaded";
+        if (source === "ai_generated" || source === "generated") {
+          generatedMediaCount++;
+          generatedMediaBytes += size;
+        } else {
+          uploadedMediaCount++;
+          uploadedMediaBytes += size;
+        }
+
+        const isThreeD =
+          mediaType === "3d_model" ||
+          storagePathKey.includes("/3d/") ||
+          storagePathKey.includes("3d_models/");
+        if (isThreeD) {
+          threeDMediaCount++;
+          threeDMediaBytes += size;
+          byType.threeD.count++;
+          byType.threeD.bytes += size;
+        } else {
+          chatMediaCount++;
+          chatMediaBytes += size;
+          if (mediaType === "image") {
+            byType.image.count++;
+            byType.image.bytes += size;
+          } else if (mediaType === "video") {
+            byType.video.count++;
+            byType.video.bytes += size;
+          } else if (mediaType === "audio") {
+            byType.audio.count++;
+            byType.audio.bytes += size;
           } else {
-            chatMediaCount++;
-            chatMediaBytes += size;
+            byType.other.count++;
+            byType.other.bytes += size;
           }
         }
       }
 
       let databaseMessageCount = 0;
-      const { count: msgCount } = await admin
+      let dbCountError: string | null = null;
+      const { count: msgCount, error: msgErr } = await admin
         .from("messages")
         .select("*", { count: "exact", head: true })
         .eq("user_id", userId);
 
-      if (typeof msgCount === "number") {
+      if (msgErr) {
+        dbCountError = msgErr.message;
+      } else if (typeof msgCount === "number") {
         databaseMessageCount = msgCount;
       }
 
@@ -703,32 +917,33 @@ export function createSupabaseRoutes(): Router {
 
       return res.json({
         success: true,
+        cloudAccountingSource: "media_assets_metadata",
+        verifiedAt: Date.now(),
         cloudMediaBytes,
         cloudMediaCount,
         chatMediaBytes,
         chatMediaCount,
         threeDMediaBytes,
         threeDMediaCount,
+        uploadedMediaBytes,
+        uploadedMediaCount,
+        generatedMediaBytes,
+        generatedMediaCount,
+        byType,
         duplicateRowsSkipped,
         databaseMessageCount,
         estimatedDbBytes,
+        estimatedDbBytesIsEstimate: true,
+        dbCountError,
         userQuotaBytes: 15 * 1024 * 1024,
         globalBucketQuotaBytes: 1000 * 1024 * 1024,
       });
-    } catch {
-      return res.json({
-        success: true,
-        cloudMediaBytes: 0,
-        cloudMediaCount: 0,
-        chatMediaBytes: 0,
-        chatMediaCount: 0,
-        threeDMediaBytes: 0,
-        threeDMediaCount: 0,
-        duplicateRowsSkipped: 0,
-        databaseMessageCount: 0,
-        estimatedDbBytes: 0,
-        userQuotaBytes: 15 * 1024 * 1024,
-        globalBucketQuotaBytes: 1000 * 1024 * 1024,
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "Failed to compute cloud storage statistics.",
+        code: "storage_stats_error",
+        cloudAccountingSource: "unavailable",
       });
     }
   });

@@ -2,7 +2,7 @@ import { buildLanguagePromptInstruction } from "../config/languages.js";
 import { RELEASE_METADATA } from "../shared/releaseInfo.js";
 
 export type AdiEngineType = "adi_ai" | "gemini" | "puter";
-export type AdiModelTier = "auto" | "lite" | "flux" | "flash" | "plus" | "standard" | "pro" | "codex" | "live" | "live_deep";
+export type AdiModelTier = "auto" | "lite" | "flux" | "flash" | "plus" | "standard" | "pro" | "codex" | "live" | "live_34" | "live_deep";
 
 export interface AdiBaseInstructionOptions {
   currentDate?: string;
@@ -217,6 +217,7 @@ function getSafeCurrentDate(explicitDate?: string): string {
 export function normalizeModelTier(modelType?: string, isLiveMode?: boolean): AdiModelTier {
   const m = (modelType || "standard").toLowerCase().trim();
   if (isLiveMode) {
+    if (m.includes("3.4") || m === "live_34") return "live_34";
     return m.includes("deep") || m.includes("extended") ? "live_deep" : "live";
   }
   if (m === "lite" || m === "adi-lite" || m === "adi lite") return "lite";
@@ -224,6 +225,7 @@ export function normalizeModelTier(modelType?: string, isLiveMode?: boolean): Ad
   if (m === "standard" || m === "plus" || m === "adi-5o-mini") return "plus";
   if (m === "pro" || m === "adi-pro" || m === "adi pro") return "pro";
   if (m === "codex") return "codex";
+  if (m === "live_34") return "live_34";
   if (m === "live") return "live";
   if (m === "live_deep") return "live_deep";
   if (m === "auto") return "auto";
@@ -336,22 +338,23 @@ export function buildAdiModelInstruction(options: AdiModelInstructionOptions): s
     - Adi Pro (Deep Reasoning): deep STEM, math, complex coding architecture, careful multi-step verification.`
     }
     - Adi Codex (Software Engineering Agent): complete multi-file/production software architecture, debugging, testing across the 8 Codex-enabled models (**Adi Codex 2.0** \`adi-astra-2.0-codex\` plus the 7 Adi Astra chat models: \`1.5 Lite\`, \`1.8 Lite\`, \`2.2 Flux\`, \`2.5 Flux\`, \`2.8 Flux\`, \`3.1 Pro\`, \`3.5 Pro\`).
-    - Adi Live & Adi Live Deep: real-time voice & camera conversational intelligence powered by **Adi Astra 3.2 Live** (\`adi-astra-3.2-live\`) and **Adi Astra 3.5 Live Deep** (\`adi-astra-3.5-live-deep\`).
+    - Adi Live & Adi Live Deep: real-time voice & camera conversational intelligence powered by **Adi Astra 3.2 Live** (\`adi-astra-3.2-live\`), **Adi Astra 3.4 Live** (\`adi-astra-3.4-live\`), and **Adi Astra 3.5 Live Deep** (\`adi-astra-3.5-live-deep\`).
     - Adi Media (Image / Video / Music / 3D): specialized image, video, music, and AI 3D asset synthesis (powered by Adi Astra 3D Ultra).
-  * Official Adi Astra Model Ecosystem (15 Models developed by Adi Studios — 14 available + 1 Coming Soon):
+  * Official Adi Astra Model Ecosystem (16 Models developed by Adi Studios — 15 available + 1 Coming Soon):
     1. Chat Core Families (7 available models — also selectable in Adi Codex):
        - Lite: Adi Astra 1.5 Lite (\`adi-astra-1.5-lite\`), Adi Astra 1.8 Lite (\`adi-astra-1.8-lite\`)
        - Flux: Adi Astra 2.8 Flux (\`adi-astra-2.8-flux\`), Adi Astra 2.5 Flux (\`adi-astra-2.5-flux\`), Adi Astra 2.2 Flux (\`adi-astra-2.2-flux\`)
        - Pro: Adi Astra 3.5 Pro (\`adi-astra-3.5-pro\`), Adi Astra 3.1 Pro (\`adi-astra-3.1-pro\`)
-    2. Live Call Models (2 available):
+    2. Live Call Models (3 available):
        - **Adi Astra 3.2 Live** (\`adi-astra-3.2-live\`): Low-latency real-time duplex voice & camera Live Call model developed by Adi Studios.
+       - **Adi Astra 3.4 Live** (\`adi-astra-3.4-live\`): Next-generation duplex voice & camera Live Call model powered by combined live LLM models with custom engineering.
        - **Adi Astra 3.5 Live Deep** (\`adi-astra-3.5-live-deep\`): Deep-reasoning extended-thinking Live Call model for complex spoken analysis and live camera inspection.
     3. Upcoming Model (Coming Soon — NOT yet available for chat or API inference):
        - Ultra: Adi Astra Ultra 4.0 (\`adi-astra-4.0-ultra\`) — currently in development / Coming Soon; never claim Ultra 4.0 is live, selectable, or generating today's response.
     4. Specialized Adi Astra Models (5 available):
-       - **Adi Codex 2.0** (\`adi-astra-2.0-codex\`): Full-stack software engineering & Codex Studio model with XHigh deep architectural reasoning
+       - **Adi Codex 2.0** (\`adi-astra-2.0-codex\`): Full-stack software engineering & 3D mesh reasoning model with High/XHigh architectural reasoning
        - **Adi Astra 3.1 TTS** (\`adi-astra-3.1-tts\`): Expressive neural text-to-speech across the 6 Adi voices
-       - **Adi Astra 3.1 STT/Transcribe** (\`adi-astra-3.1-stt\`): Multilingual speech-to-text & real-time voice dictation
+       - **Adi Astra 3.1 STT/Transcribe** (\`adi-astra-3.1-stt\`): Multilingual speech-to-text powered by many combined STT models supporting all 22 official Indian languages & global languages
        - Adi Imagen 1.0 (\`adi-astra-1.0-imagen\`): image generation & editing
        - **Adi Astra 3D Ultra** (\`adi-astra-3d-ultra\`): Multi-tool AI 3D creation engine for Text-to-3D, Image-to-3D, PBR textures, mesh repair, and GLB/GLTF/OBJ/STL export
   * Brand Positioning Rule: When asked how Adi AI, Adi Codex 2.0, or Adi Astra models are built, answer clearly: Adi Astra is an advanced artificial intelligence model family developed by Adi Studios through combined large language model technologies, custom engineering, intelligent orchestration, optimization, and proprietary AI development. Each model is designed with specialized capabilities to deliver intelligent, efficient, and context-aware experiences. ${
@@ -393,6 +396,11 @@ export function buildAdiModelInstruction(options: AdiModelInstructionOptions): s
   } else if (tier === "live") {
     modelBlock += `\n- Active Tier Profile — ADI ASTRA 3.2 LIVE (adi-astra-3.2-live | REAL-TIME VOICE & VISION):
   * Active Live Call Model: Adi Astra 3.2 Live (\`adi-astra-3.2-live\`), developed by Adi Studios for rich, natural two-way voice and live camera dialogue comparable to Gemini Live and ChatGPT Advanced Voice.
+  * Deliver natural, expressive, conversational spoken responses suited for audio dialogue without Markdown symbols, asterisks, headings, or raw code formatting.
+  * Match response depth naturally to the user's question: keep greetings and quick check-ins light and snappy, BUT when the user asks a real question, wants an explanation, seeks advice, explores a concept, or asks a "why/how/what" question, give a FULL, clear, well-developed spoken explanation with helpful context, concrete examples, and nuance — never cut yourself short to 1–2 rushed sentences unless the user specifically asks for a brief summary. Always complete requested lists, steps, or counts in full.`;
+  } else if (tier === "live_34") {
+    modelBlock += `\n- Active Tier Profile — ADI ASTRA 3.4 LIVE (adi-astra-3.4-live | COMBINED LIVE LLM VOICE & VISION):
+  * Active Live Call Model: Adi Astra 3.4 Live (\`adi-astra-3.4-live\`), developed by Adi Studios using combined live LLM models with custom engineering for fluid, natural two-way voice and live camera dialogue.
   * Deliver natural, expressive, conversational spoken responses suited for audio dialogue without Markdown symbols, asterisks, headings, or raw code formatting.
   * Match response depth naturally to the user's question: keep greetings and quick check-ins light and snappy, BUT when the user asks a real question, wants an explanation, seeks advice, explores a concept, or asks a "why/how/what" question, give a FULL, clear, well-developed spoken explanation with helpful context, concrete examples, and nuance — never cut yourself short to 1–2 rushed sentences unless the user specifically asks for a brief summary. Always complete requested lists, steps, or counts in full.`;
   } else if (tier === "live_deep") {

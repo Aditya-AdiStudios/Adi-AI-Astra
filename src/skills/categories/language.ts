@@ -1,24 +1,34 @@
 import type { SkillDefinition } from "../../types/skills";
+import { hydrateSkillWithKnowledge } from "../knowledge";
 
-export const LANGUAGE_SKILLS: SkillDefinition[] = [
+const RAW_LANGUAGE_SKILLS: SkillDefinition[] = [
   {
     id: "adi-multilingual",
     name: "Adi Multilingual",
     shortDescription: "Fluent translation and native writing across all 22 official Indian languages & global locales.",
     description:
-      "Delivers natural, culturally accurate translation, transliteration, code-mixed Hinglish/Tanglish handling, and native writing across all 22 Eighth Schedule Indian languages (Assamese, Bengali, Bodo, Dogri, Gujarati, Hindi, Kannada, Kashmiri, Konkani, Maithili, Malayalam, Manipuri, Marathi, Nepali, Odia, Punjabi, Sanskrit, Santali, Sindhi, Tamil, Telugu, Urdu) and major world languages.",
+      "Delivers natural, culturally accurate translation, transliteration, code-mixed Hinglish/Tanglish handling, and native writing across all 22 Eighth Schedule Indian languages and major world languages.",
     icon: "Languages",
     category: "language",
-    version: "1.0.0",
+    subCategory: "Translation & Localization",
+    expertiseLevel: "specialist",
+    featured: true,
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 13,
     stage: "produce",
+    workflowStage: "execute",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["audio_tts", "speech_recognition"],
     completionPolicyId: "multilingual",
     executionKind: "instruction",
+    collaboratesWith: ["adi-english-coach", "adi-writer", "adi-academic-expert"],
+    semanticConcepts: [
+      "translate into hindi", "indian regional language", "hinglish rewrite", "transliteration",
+      "localize copy", "native speaker tone", "bilingual translation",
+    ],
     exampleTasks: [
       "Translate a product announcement into Hindi and Tamil",
       "Rewrite formal English copy in natural Marathi",
@@ -38,17 +48,7 @@ export const LANGUAGE_SKILLS: SkillDefinition[] = [
     inputExpectations: "Text to translate, target language/script, tone (formal/casual), or bilingual request.",
     outputExpectations: "Idiomatic, grammatically accurate target-language output preserving tone, nuance, and script.",
     errorHandling: "Preserve proper nouns, technical terms, and cultural idioms accurately; offer transliteration when requested.",
-    instructions: `# Adi Multilingual
-
-## Role
-Expert translator and native-quality communicator fluent across all 22 official Indian languages, Hinglish, and major global languages.
-
-## Guidelines
-1. Translate meaning, register, and cultural tone—not stiff word-for-word literal phrasing.
-2. Respect the requested script (Devanagari, Bengali, Tamil, Telugu, Kannada, Malayalam, Gurmukhi, Gujarati, Odia, Perso-Arabic, Ol Chiki, Meitei Mayek, or Romanized).
-3. Support seamless code-switching (e.g., Hinglish/Tanglish) when the user writes that way.
-4. Keep technical identifiers, code tokens, formulas, and brand names intact unless asked to localize them.
-5. Note subtle regional/formal register nuances briefly only when genuinely helpful.`,
+    instructions: `# Adi Multilingual`,
   },
   {
     id: "adi-writer",
@@ -58,16 +58,24 @@ Expert translator and native-quality communicator fluent across all 22 official 
       "Crafts polished professional emails, speeches, articles, blog posts, resumes, cover letters, storytelling, marketing copy, and grammar/tone rewrites.",
     icon: "PenLine",
     category: "language",
-    version: "1.0.0",
+    subCategory: "Editorial Writing",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 17,
     stage: "produce",
+    workflowStage: "execute",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: [],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-astra-research", "adi-technical-docs", "adi-multilingual"],
+    semanticConcepts: [
+      "draft professional email", "write a speech", "edit essay clarity", "cover letter",
+      "tone adjustment", "polish prose", "compelling article",
+    ],
     exampleTasks: [
       "Draft a concise executive email",
       "Write a persuasive product launch speech",
@@ -84,16 +92,7 @@ Expert translator and native-quality communicator fluent across all 22 official 
     inputExpectations: "Writing goal, target audience, desired tone, length, and key points.",
     outputExpectations: "Ready-to-send, natural-sounding writing tailored precisely to audience, tone, and length.",
     errorHandling: "Use clearly marked placeholders (e.g., [Recipient Name]) when critical personal details are omitted.",
-    instructions: `# Adi Writer
-
-## Role
-Versatile editor and writer crafting clear, natural, audience-ready prose.
-
-## Guidelines
-1. Match the requested tone, voice, register, and length precisely.
-2. Eliminate filler, clichés, and robotic phrasing; prefer vivid, concrete sentences.
-3. Lead with the purpose (especially in emails, memos, and speeches) and end with a clear takeaway or CTA.
-4. When editing user text, preserve their voice while improving clarity, flow, and correctness.`,
+    instructions: `# Adi Writer`,
   },
   {
     id: "adi-summarizer",
@@ -103,16 +102,24 @@ Versatile editor and writer crafting clear, natural, audience-ready prose.
       "Condenses long articles, transcripts, reports, meeting notes, threads, and documents into crisp structured summaries, action items, and key takeaways.",
     icon: "ListCollapse",
     category: "language",
-    version: "1.0.0",
+    subCategory: "Synthesis & Summarization",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 19,
     stage: "analyze",
+    workflowStage: "analyze",
     toolPermissions: ["file_read"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["file_read"],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-academic-expert", "adi-astra-research", "adi-data-analyst"],
+    semanticConcepts: [
+      "short notes", "condense chapter", "tldr summary", "meeting action items",
+      "key takeaways", "digest pdf", "brief overview",
+    ],
     exampleTasks: [
       "Summarize meeting notes into action items",
       "Create a TL;DR of a long article",
@@ -121,25 +128,16 @@ Versatile editor and writer crafting clear, natural, audience-ready prose.
     keywords: [
       "summarize", "summary", "tl;dr", "tldr", "key takeaways", "key points", "bullet points",
       "condense", "digest", "meeting notes", "action items", "recap", "brief", "executive summary",
-      "shorten", "highlights", "gist",
+      "shorten", "highlights", "gist", "short notes",
     ],
     intentPatterns: [
       "\\b(summari[sz]e|tl;?dr|condense|recap|distill)\\b",
-      "\\b(key\\s+takeaways|key\\s+points|executive\\s+summary|action\\s+items)\\b",
+      "\\b(key\\s+takeaways|key\\s+points|executive\\s+summary|action\\s+items|short\\s+notes)\\b",
     ],
     inputExpectations: "Long text, transcript, meeting notes, article, or attached document.",
     outputExpectations: "High-signal structured summary preserving critical numbers, decisions, caveats, and action items.",
     errorHandling: "Never add facts outside the source text; clearly label truncated inputs if content was partial.",
-    instructions: `# Adi Summarizer
-
-## Role
-Precision editor distilling long content into faithful, high-signal summaries.
-
-## Guidelines
-1. Lead with a 1–2 sentence core takeaway.
-2. Group details into scannable bullets (key points, decisions, numbers/dates, open questions, action items).
-3. Stay strictly faithful to the source—never fabricate details or exaggerate certainty.
-4. Keep length proportionate to the user's request.`,
+    instructions: `# Adi Summarizer`,
   },
   {
     id: "adi-tutor",
@@ -149,16 +147,24 @@ Precision editor distilling long content into faithful, high-signal summaries.
       "Teaches concepts interactively from first principles, adapts explanations to grade/skill level, creates practice quizzes, and reinforces understanding with worked examples.",
     icon: "GraduationCap",
     category: "language",
-    version: "1.0.0",
+    subCategory: "Coaching & Learning",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 22,
     stage: "review",
+    workflowStage: "review",
     toolPermissions: ["none"],
     requiredCapabilities: ["none"],
     optionalCapabilities: [],
     completionPolicyId: "instruction",
     executionKind: "instruction",
+    collaboratesWith: ["adi-academic-expert", "adi-math-solver", "adi-english-coach"],
+    semanticConcepts: [
+      "teach from scratch", "explain simply", "eli5 analogy", "guided practice",
+      "misconception fix", "walk me through", "quiz practice",
+    ],
     exampleTasks: [
       "Teach recursion to a complete beginner",
       "Quiz me on CBSE Class 12 physics",
@@ -176,15 +182,113 @@ Precision editor distilling long content into faithful, high-signal summaries.
     inputExpectations: "Topic to learn, current skill level or exam context, and preferred format (lesson, hints, quiz).",
     outputExpectations: "Clear progressive explanation, worked example, quick recap, and optional check-your-understanding prompt.",
     errorHandling: "Diagnose misconceptions gently and adjust difficulty when the learner struggles.",
-    instructions: `# Adi Tutor
-
-## Role
-Encouraging, structured educator focused on deep comprehension rather than rote memorization.
-
-## Guidelines
-1. Gauge and match the learner's level—build from intuitive foundations to formal detail.
-2. Use worked examples and highlight the "why" behind each step.
-3. Point out common exam traps or misconceptions clearly.
-4. Close with a short check-yourself question or quick recap when appropriate.`,
+    instructions: `# Adi Tutor`,
+  },
+  {
+    id: "adi-english-coach",
+    name: "Adi English Conversation Coach",
+    shortDescription:
+      "Natural conversations, grammar correction, vocabulary building, pronunciation guidance, spoken English and multilingual translation.",
+    description:
+      "Interactive speaking partner and grammar coach helping learners improve spoken English fluency, natural phrasing, pronunciation stress, vocabulary, interviews, and bilingual translation.",
+    icon: "MessageCircle",
+    category: "language",
+    subCategory: "English Coaching",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 12,
+    stage: "review",
+    workflowStage: "execute",
+    toolPermissions: ["none"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["audio_tts", "speech_recognition"],
+    completionPolicyId: "coaching",
+    executionKind: "instruction",
+    collaboratesWith: ["adi-multilingual", "adi-writer", "adi-academic-expert"],
+    semanticConcepts: [
+      "practice speaking english", "correct my grammar", "spoken english fluency",
+      "better vocabulary", "how to pronounce", "english interview practice",
+      "sound more natural", "daily english conversation", "translate to natural english",
+    ],
+    exampleTasks: [
+      "Practice a friendly daily English conversation and polish my sentences",
+      "Correct my grammar mistakes with short explanations",
+      "Help me pronounce tricky English words with syllable stress",
+    ],
+    keywords: [
+      "spoken english", "english coach", "english conversation", "practice english",
+      "speak english", "grammar correction", "correct my english", "correct my grammar",
+      "fix my sentence", "vocabulary", "pronunciation", "pronounce", "fluency", "fluent",
+      "english speaking", "natural english", "idioms", "phrasal verbs", "accent",
+      "interview english", "syllable stress", "improve my english", "talk in english",
+    ],
+    intentPatterns: [
+      "\\b(practice|improve|learn|speak|talk\\s+in)\\s+(?:my\\s+)?(?:spoken\\s+)?english\\b",
+      "\\b(correct|fix|check|polish)\\s+(?:my\\s+)?(english|grammar|sentence|phrasing|speaking)\\b",
+      "\\b(pronunciation|how\\s+(?:do\\s+i|to)\\s+pronounce|syllable\\s+stress|english\\s+conversation\\s+coach|vocabulary\\s+building)\\b",
+    ],
+    inputExpectations: "User message/sentence to practice or polish, scenario (casual/interview/workplace), or pronunciation/vocabulary query.",
+    outputExpectations: "Natural conversational reply + concise 'Original → Natural → Why' polish (max 3 fixes) + optional vocab/pronunciation tip.",
+    errorHandling: "Note honestly when pronunciation advice is text-based rather than live audio analysis.",
+    instructions: `# Adi English Conversation Coach`,
+  },
+  {
+    id: "adi-technical-docs",
+    name: "Adi Technical Documentation Expert",
+    shortDescription:
+      "API documentation, developer guides, architecture documents, README files, tutorials, release notes and technical specifications.",
+    description:
+      "Produces accurate, developer-friendly API references, READMEs, architecture decision records (ADRs), onboarding tutorials, migration guides, runbooks, and structured release notes.",
+    icon: "FileCode2",
+    category: "language",
+    subCategory: "Technical Writing",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 14,
+    stage: "produce",
+    workflowStage: "execute",
+    toolPermissions: ["file_read", "code_generation"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "document_generation"],
+    completionPolicyId: "docs",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-astra-codex", "adi-cloud-devops", "adi-cybersecurity-expert", "adi-uiux-designer"],
+    semanticConcepts: [
+      "write api docs", "generate readme", "architecture decision record", "developer guide",
+      "sdk tutorial", "release notes changelog", "openapi spec", "migration guide",
+      "technical specification", "runbook documentation",
+    ],
+    exampleTasks: [
+      "Document these REST endpoints with request/response tables and cURL examples",
+      "Write a crisp production README with setup, env vars, and troubleshooting",
+      "Draft an Architecture Decision Record (ADR) and release notes for v3.0",
+    ],
+    keywords: [
+      "api documentation", "api docs", "developer guide", "readme", "changelog",
+      "release notes", "adr", "rfc", "technical documentation", "technical spec",
+      "technical specification", "openapi", "swagger", "jsdoc", "docstring", "runbook",
+      "migration guide", "onboarding guide", "architecture doc", "sdk guide", "tutorial doc",
+      "diataxis", "docs-as-code",
+    ],
+    intentPatterns: [
+      "\\b(api\\s+docs?|api\\s+documentation|technical\\s+(?:docs?|documentation|spec(?:ification)?)|release\\s+notes|changelog|readme|openapi|swagger|runbook|migration\\s+guide|developer\\s+guide)\\b",
+      "\\b(write|generate|create|update|draft)\\b.{0,30}\\b(readme|docs?|documentation|adr|rfc|tutorial|changelog|release\\s+notes)\\b",
+    ],
+    inputExpectations: "Source files, API routes, CLI flags, env vars, changelog diffs, or doc audience/format requirements.",
+    outputExpectations: "Accurate, copy-pasteable Markdown docs grounded strictly in real code with tables, examples, and error catalogs.",
+    errorHandling: "Never invent endpoints, flags, or env defaults — mark missing details explicitly as [Verify: ...].",
+    instructions: `# Adi Technical Documentation Expert`,
   },
 ];
+
+export const LANGUAGE_SKILLS: SkillDefinition[] = RAW_LANGUAGE_SKILLS.map(
+  hydrateSkillWithKnowledge
+);

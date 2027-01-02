@@ -13,12 +13,15 @@ import {
   SENSITIVE_SKILL_TOOL_PERMISSIONS,
   SKILL_CAPABILITY_LABELS,
   SKILL_CATEGORY_LABELS,
+  SKILL_EXPERTISE_LABELS,
   SKILL_TOOL_LABELS,
+  SKILL_WORKFLOW_STAGE_LABELS,
   type RuntimeCapabilityReport,
   type SkillCapabilityId,
   type SkillDefinition,
   type SkillToolPermission,
 } from "../types/skills";
+import { getBuiltinSkillById } from "../skills/registry";
 import { SkillIcon } from "./skillIcons";
 
 interface SkillDetailsPanelProps {
@@ -90,11 +93,27 @@ export const SkillDetailsPanel: React.FC<SkillDetailsPanelProps> = ({
               <SkillIcon icon={skill.icon} className="w-5 h-5" />
             </span>
             <div className="min-w-0">
-              <h4 className="text-base sm:text-lg font-bold truncate">{skill.name}</h4>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h4 className="text-base sm:text-lg font-bold truncate">{skill.name}</h4>
+                {skill.isNewV3 && (
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                      isDarkMode
+                        ? "bg-pink-500/20 text-pink-200"
+                        : "bg-pink-100 text-pink-700"
+                    }`}
+                  >
+                    New in 3.0
+                  </span>
+                )}
+              </div>
               <p className={`text-xs truncate ${muted}`}>
-                {SKILL_CATEGORY_LABELS[skill.category]} · v{skill.version}
-                {skill.author ? ` · by ${skill.author}` : ""} ·{" "}
-                {skill.trusted ? "Built-in trusted" : `${skill.source} (isolated)`}
+                {SKILL_CATEGORY_LABELS[skill.category]}
+                {skill.subCategory ? ` · ${skill.subCategory}` : ""} · v{skill.version}
+                {skill.expertiseLevel ? ` · ${SKILL_EXPERTISE_LABELS[skill.expertiseLevel]}` : ""}
+                {skill.workflowStage
+                  ? ` · Stage: ${SKILL_WORKFLOW_STAGE_LABELS[skill.workflowStage]}`
+                  : ""}
               </p>
             </div>
           </div>
@@ -164,6 +183,44 @@ export const SkillDetailsPanel: React.FC<SkillDetailsPanelProps> = ({
           </div>
         )}
 
+        {skill.knowledgeDomains && skill.knowledgeDomains.length > 0 && (
+          <div className={`rounded-2xl border p-3 text-xs ${subSurface}`}>
+            <div className="font-semibold mb-1.5">What this skill knows</div>
+            <ul className={`space-y-1 list-disc list-inside ${muted}`}>
+              {skill.knowledgeDomains.map((domain, idx) => (
+                <li key={idx}>{domain}</li>
+              ))}
+            </ul>
+            {skill.knowledgeModules && skill.knowledgeModules.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {skill.knowledgeModules.map((mod) => (
+                  <span
+                    key={mod.id}
+                    className={`text-[10px] px-2 py-0.5 rounded-md border ${
+                      isDarkMode
+                        ? "border-white/10 bg-white/5 text-zinc-300"
+                        : "border-slate-200 bg-white text-slate-700"
+                    }`}
+                  >
+                    {mod.title} ({mod.layer})
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {skill.workflowSteps && skill.workflowSteps.length > 0 && (
+          <div className={`rounded-2xl border p-3 text-xs ${subSurface}`}>
+            <div className="font-semibold mb-1.5">Workflow &amp; execution order</div>
+            <ol className={`space-y-1 list-decimal list-inside ${muted}`}>
+              {skill.workflowSteps.map((step, idx) => (
+                <li key={idx}>{step}</li>
+              ))}
+            </ol>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div className={`rounded-2xl border p-3 ${subSurface}`}>
             <div className="font-semibold mb-1">Input expectations</div>
@@ -183,6 +240,62 @@ export const SkillDetailsPanel: React.FC<SkillDetailsPanelProps> = ({
                 <li key={idx}>{task}</li>
               ))}
             </ul>
+          </div>
+        )}
+
+        {skill.collaboratesWith && skill.collaboratesWith.length > 0 && (
+          <div className={`rounded-2xl border p-3 text-xs ${subSurface}`}>
+            <div className="font-semibold mb-1.5">Common collaborations</div>
+            <div className="flex flex-wrap gap-1.5">
+              {skill.collaboratesWith.map((collabId) => {
+                const target = getBuiltinSkillById(collabId);
+                return (
+                  <span
+                    key={collabId}
+                    className={`px-2 py-0.5 rounded-md text-[11px] border ${
+                      isDarkMode
+                        ? "border-blue-400/25 bg-blue-500/10 text-blue-200"
+                        : "border-blue-200 bg-blue-50 text-blue-800"
+                    }`}
+                  >
+                    {target ? target.name : collabId}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {skill.limitations && skill.limitations.length > 0 && (
+          <div className={`rounded-2xl border p-3 text-xs ${subSurface}`}>
+            <div className="font-semibold mb-1.5">Limitations &amp; honesty guardrails</div>
+            <ul className={`space-y-1 list-disc list-inside ${muted}`}>
+              {skill.limitations.map((lim, idx) => (
+                <li key={idx}>{lim}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {skill.referenceFiles && skill.referenceFiles.length > 0 && (
+          <div className={`rounded-2xl border p-3 text-xs ${subSurface}`}>
+            <div className="font-semibold mb-1.5">
+              Attached reference files ({skill.referenceFiles.length})
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {skill.referenceFiles.map((ref) => (
+                <span
+                  key={ref.path}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${
+                    isDarkMode
+                      ? "border-white/10 text-zinc-300"
+                      : "border-slate-200 text-slate-700"
+                  }`}
+                >
+                  {ref.path}
+                </span>
+              ))}
+            </div>
           </div>
         )}
 
@@ -282,7 +395,7 @@ export const SkillDetailsPanel: React.FC<SkillDetailsPanelProps> = ({
         </div>
 
         <div>
-          <div className="text-xs font-semibold mb-1.5">SKILL.md Instructions</div>
+          <div className="text-xs font-semibold mb-1.5">Knowledge Specification Preview</div>
           <pre
             className={`rounded-2xl border p-3 text-[11px] leading-relaxed whitespace-pre-wrap font-mono max-h-56 overflow-y-auto ${codeBg}`}
           >

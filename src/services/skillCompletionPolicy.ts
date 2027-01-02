@@ -14,7 +14,9 @@ export interface SkillCompletionContext {
   hasGeneratedImages?: boolean;
   generatedImagesCount?: number;
   hasGeneratedVideos?: boolean;
+  generatedVideosCount?: number;
   hasGeneratedAudios?: boolean;
+  generated3dCount?: number;
   generatedArtifactsCount?: number;
   hasAttachments?: boolean;
   datasetProcessed?: boolean;
@@ -22,6 +24,10 @@ export interface SkillCompletionContext {
   codeExecutionVerified?: boolean;
   playableBuildProduced?: boolean;
   promptOnlyImageRequest?: boolean;
+  securityScanExecuted?: boolean;
+  dbToolExecuted?: boolean;
+  deployToolExecuted?: boolean;
+  calculationsVerified?: boolean;
 }
 
 export interface SkillCompletionEvaluation {
@@ -44,6 +50,15 @@ function inferPolicyId(skill?: Partial<SkillDefinition>, skillId?: string): Skil
   if (id === "adi-multilingual") return "multilingual";
   if (id === "adi-astra-codex") return "codex";
   if (id === "adi-web-developer") return "web";
+  if (id === "adi-academic-expert") return "academic";
+  if (id === "adi-cybersecurity-expert") return "security";
+  if (id === "adi-3d-artist") return "three_d";
+  if (id === "adi-video-director") return "video";
+  if (id === "adi-database-architect") return "database";
+  if (id === "adi-cloud-devops") return "cloud";
+  if (id === "adi-english-coach") return "coaching";
+  if (id === "adi-uiux-designer") return "design";
+  if (id === "adi-technical-docs") return "docs";
   if (skill && skill.source !== "builtin") return "custom";
   return "instruction";
 }
@@ -102,11 +117,14 @@ export function evaluateSkillCompletion(
   if (ctx.hasGeneratedImages || (ctx.generatedImagesCount || 0) > 0) {
     pushUnique(actualToolCalls, "image_generation");
   }
-  if (ctx.hasGeneratedVideos) {
+  if (ctx.hasGeneratedVideos || (ctx.generatedVideosCount || 0) > 0) {
     pushUnique(actualToolCalls, "video_generation");
   }
   if (ctx.hasGeneratedAudios) {
     pushUnique(actualToolCalls, "audio_generation");
+  }
+  if ((ctx.generated3dCount || 0) > 0) {
+    pushUnique(actualToolCalls, "three_d");
   }
   if ((ctx.generatedArtifactsCount || 0) > 0) {
     pushUnique(actualToolCalls, "document_generation");
@@ -180,6 +198,44 @@ export function evaluateSkillCompletion(
       };
     }
 
+    case "three_d": {
+      const modelCount = ctx.generated3dCount || 0;
+      if (modelCount > 0) {
+        pushUnique(verifiedOutputs, `${modelCount} generated 3D ${modelCount === 1 ? "model" : "models"}`);
+        return {
+          status: "completed",
+          contributionSummary: `Generated ${modelCount} 3D ${modelCount === 1 ? "asset" : "assets"} with technical look-dev guidance.`,
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Applied 3D look-dev, topology, material, and lighting guidance (no mesh file generated).",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "three_d"),
+        verifiedOutputs,
+      };
+    }
+
+    case "video": {
+      const videoCount = ctx.generatedVideosCount || (ctx.hasGeneratedVideos ? 1 : 0);
+      if (videoCount > 0) {
+        pushUnique(verifiedOutputs, `${videoCount} generated ${videoCount === 1 ? "video" : "videos"}`);
+        return {
+          status: "completed",
+          contributionSummary: `Directed and generated ${videoCount} video ${videoCount === 1 ? "clip" : "clips"}.`,
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Applied cinematography, storyboard, pacing, and sound-design guidance (no video clip rendered).",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "video_generation"),
+        verifiedOutputs,
+      };
+    }
+
     case "document": {
       const artifactCount = ctx.generatedArtifactsCount || 0;
       if (artifactCount > 0) {
@@ -204,6 +260,123 @@ export function evaluateSkillCompletion(
         status: "applied",
         contributionSummary: "Provided document structure and drafting guidance (no file exported).",
         actualToolCalls: actualToolCalls.filter((t) => t !== "document_generation" && t !== "file_read"),
+        verifiedOutputs,
+      };
+    }
+
+    case "docs": {
+      if ((ctx.generatedArtifactsCount || 0) > 0 || ctx.hasAttachments) {
+        pushUnique(verifiedOutputs, ctx.hasAttachments ? "Source-grounded docs" : "Generated doc artifact");
+        return {
+          status: "completed",
+          contributionSummary: "Authored technical documentation grounded in attached source/spec.",
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Applied technical documentation structure and API/README guidance.",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "document_generation" && t !== "file_read"),
+        verifiedOutputs,
+      };
+    }
+
+    case "academic": {
+      if (ctx.hasAttachments) {
+        pushUnique(verifiedOutputs, "Chapter/document study guide");
+        return {
+          status: "completed",
+          contributionSummary: "Generated syllabus-aligned academic notes/evaluation from attached material.",
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Applied NCERT/CBSE/ICSE academic explanation, note, or exam-prep guidance.",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "file_read"),
+        verifiedOutputs,
+      };
+    }
+
+    case "security": {
+      if (ctx.securityScanExecuted) {
+        pushUnique(verifiedOutputs, "Security scan completed");
+        return {
+          status: "completed",
+          contributionSummary: "Completed defensive security scan and reported prioritized remediations.",
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Performed static defensive security review and hardening guidance (no live scanner run).",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "code_execution"),
+        verifiedOutputs,
+      };
+    }
+
+    case "database": {
+      if (ctx.dbToolExecuted) {
+        pushUnique(verifiedOutputs, "Database check executed");
+        return {
+          status: "completed",
+          contributionSummary: "Executed database validation/query check and returned verified findings.",
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Applied schema, RLS, indexing, and migration guidance (no live DB query executed).",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "code_execution"),
+        verifiedOutputs,
+      };
+    }
+
+    case "cloud": {
+      if (ctx.deployToolExecuted) {
+        pushUnique(verifiedOutputs, "Deployment action verified");
+        return {
+          status: "completed",
+          contributionSummary: "Completed cloud/deployment action with verified output.",
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Applied cloud, CI/CD, Docker, and production debugging guidance (no live deploy executed).",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "code_execution"),
+        verifiedOutputs,
+      };
+    }
+
+    case "coaching": {
+      return {
+        status: "applied",
+        contributionSummary: "Provided natural English conversation, phrasing polish, and coaching feedback.",
+        actualToolCalls: [],
+        verifiedOutputs,
+      };
+    }
+
+    case "design": {
+      if (ctx.hasAttachments) {
+        pushUnique(verifiedOutputs, "UI/UX audit of attached screen");
+        return {
+          status: "completed",
+          contributionSummary: "Audited attached UI/screenshot for hierarchy, responsiveness, and accessibility.",
+          actualToolCalls,
+          verifiedOutputs,
+        };
+      }
+      return {
+        status: "applied",
+        contributionSummary: "Applied UI/UX architecture, design token, and WCAG accessibility guidance.",
+        actualToolCalls: actualToolCalls.filter((t) => t !== "file_read"),
         verifiedOutputs,
       };
     }
@@ -254,7 +427,7 @@ export function evaluateSkillCompletion(
     }
 
     case "codex": {
-      if (ctx.codeExecutionVerified) {
+      if (ctx.codeExecutionVerified || ctx.calculationsVerified) {
         pushUnique(verifiedOutputs, "Sandbox execution passed");
         return {
           status: "completed",

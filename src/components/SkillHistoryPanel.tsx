@@ -167,6 +167,35 @@ export const SkillHistoryPanel: React.FC<SkillHistoryPanelProps> = ({
                   </p>
                 )}
 
+                {(rec.workflowStage || rec.complexity || (rec.loadedKnowledgeModules && rec.loadedKnowledgeModules.length > 0)) && (
+                  <div className={`flex flex-wrap items-center gap-1.5 text-[10px] ${mutedText}`}>
+                    {rec.workflowStage && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded capitalize ${
+                          isDarkMode ? "bg-white/5 text-zinc-300" : "bg-slate-200/70 text-slate-700"
+                        }`}
+                      >
+                        Stage: {rec.workflowStage}
+                      </span>
+                    )}
+                    {rec.complexity && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded capitalize ${
+                          isDarkMode ? "bg-white/5 text-zinc-300" : "bg-slate-200/70 text-slate-700"
+                        }`}
+                      >
+                        {rec.complexity}
+                      </span>
+                    )}
+                    {rec.loadedKnowledgeModules && rec.loadedKnowledgeModules.length > 0 && (
+                      <span>
+                        {rec.loadedKnowledgeModules.length} knowledge{" "}
+                        {rec.loadedKnowledgeModules.length === 1 ? "module" : "modules"} loaded
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {rec.actualToolCalls && rec.actualToolCalls.length > 0 && (
                   <div className="flex flex-wrap gap-1">
                     {rec.actualToolCalls.map((t) => (

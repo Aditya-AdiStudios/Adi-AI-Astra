@@ -32,17 +32,18 @@ import {
   Moon,
   Monitor,
   Lock,
-  Plus,
-  Trash2,
-  Eye,
-  EyeOff,
-  ArrowUp,
   Bell,
   AudioLines,
+  Music,
+  Film,
+  KeyRound,
   Settings as SettingsIcon,
 } from "lucide-react";
 import { NotificationsSettingsPage } from "./NotificationsSettingsPage";
 import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
+import { EnvironmentSecretsPanel } from "./EnvironmentSecretsPanel";
+import { MusicGenerationPanel } from "./MusicGenerationPanel";
+import { MusicStudioModal } from "./MusicStudioModal";
 import { getBrowserNotificationPermissionState } from "../services/notificationsClient";
 import { motion, AnimatePresence } from "motion/react";
 import { apiFetch } from "../config/api";
@@ -63,16 +64,6 @@ import { VOICE_OPTIONS, normalizeVoiceId } from "../utils/voice";
 
 import { PuterModelSelector } from "./PuterModelSelector";
 import { PWAInstallButton } from "./PWAInstallButton";
-import {
-  GEMINI_KEY_SLOT_LABELS,
-  MAX_USER_GEMINI_KEYS,
-  USER_GEMINI_KEYS_CHANGED_EVENT,
-  addUserGeminiApiKey,
-  getUserGeminiApiKeys,
-  maskGeminiApiKey,
-  promoteUserGeminiApiKeyToPrimary,
-  removeUserGeminiApiKey,
-} from "../utils/geminiApiKeys";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -893,14 +884,41 @@ export default function SettingsModal({
   onOpenImageStudio,
   initialSection = null,
 }: SettingsModalProps) {
-  const [expandedSection, setExpandedSection] = useState<string | null>(initialSection || null);
+  const [expandedSection, setExpandedSection] = useState<string | null>(() => {
+    if (initialSection === "imageapi" || initialSection === "videoapi") return "engine";
+    return initialSection || null;
+  });
+  const [generalSubSection, setGeneralSubSection] = useState<
+    null | "engines" | "images" | "songs" | "videos" | "environment"
+  >(() => {
+    if (initialSection === "imageapi") return "images";
+    if (initialSection === "videoapi") return "videos";
+    return null;
+  });
+  const [isMusicStudioOpen, setIsMusicStudioOpen] = useState(false);
 
   React.useEffect(() => {
     if (isOpen && initialSection) {
-      setExpandedSection(initialSection);
+      if (initialSection === "imageapi") {
+        setExpandedSection("engine");
+        setGeneralSubSection("images");
+      } else if (initialSection === "videoapi") {
+        setExpandedSection("engine");
+        setGeneralSubSection("videos");
+      } else if (initialSection === "musicapi" || initialSection === "songapi") {
+        setExpandedSection("engine");
+        setGeneralSubSection("songs");
+      } else if (initialSection === "environment" || initialSection === "env") {
+        setExpandedSection("engine");
+        setGeneralSubSection("environment");
+      } else {
+        setExpandedSection(initialSection);
+        setGeneralSubSection(null);
+      }
       setIsFullScreen(true);
     } else if (!isOpen) {
       setExpandedSection(null);
+      setGeneralSubSection(null);
     }
   }, [isOpen, initialSection]);
   const [showNextGenInfo, setShowNextGenInfo] = useState(false);
@@ -919,12 +937,6 @@ export default function SettingsModal({
       typeof window !== "undefined" &&
       (document.documentElement.classList.contains("dark") ||
         window.matchMedia?.("(prefers-color-scheme: dark)").matches));
-  const [userGeminiKeys, setUserGeminiKeys] = useState<string[]>(() => getUserGeminiApiKeys());
-  const [isAddingGeminiKey, setIsAddingGeminiKey] = useState(false);
-  const [newGeminiKeyInput, setNewGeminiKeyInput] = useState("");
-  const [showNewGeminiKey, setShowNewGeminiKey] = useState(false);
-  const [revealedGeminiKeySlots, setRevealedGeminiKeySlots] = useState<Record<number, boolean>>({});
-  const [geminiKeyError, setGeminiKeyError] = useState("");
   const [memoryEnabled, setMemoryEnabled] = useState<boolean>(() => {
     try {
       return (
@@ -935,39 +947,6 @@ export default function SettingsModal({
       return true;
     }
   });
-
-  React.useEffect(() => {
-    const syncKeys = () => setUserGeminiKeys(getUserGeminiApiKeys());
-    syncKeys();
-    window.addEventListener(USER_GEMINI_KEYS_CHANGED_EVENT, syncKeys);
-    return () => window.removeEventListener(USER_GEMINI_KEYS_CHANGED_EVENT, syncKeys);
-  }, [isOpen]);
-
-  const handleSaveNewGeminiKey = () => {
-    const res = addUserGeminiApiKey(newGeminiKeyInput);
-    if (!res.ok) {
-      setGeminiKeyError(res.error || "Could not add Gemini API key.");
-      return;
-    }
-    setUserGeminiKeys(res.keys);
-    setNewGeminiKeyInput("");
-    setShowNewGeminiKey(false);
-    setGeminiKeyError("");
-    setIsAddingGeminiKey(false);
-  };
-
-  const handleRemoveGeminiKey = (slotIndex: number) => {
-    const updated = removeUserGeminiApiKey(slotIndex);
-    setUserGeminiKeys(updated);
-    setRevealedGeminiKeySlots({});
-    setGeminiKeyError("");
-  };
-
-  const handlePromoteGeminiKey = (slotIndex: number) => {
-    const updated = promoteUserGeminiApiKeyToPrimary(slotIndex);
-    setUserGeminiKeys(updated);
-    setRevealedGeminiKeySlots({});
-  };
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -1014,7 +993,8 @@ export default function SettingsModal({
       label: "General",
       icon: SettingsIcon,
       badge: adiEngine === "puter" ? "Puter" : adiEngine === "adi_ai" ? "Adi AI" : "Gemini",
-      keywords: "general engine adi astra gemini puter api key memory default",
+      keywords:
+        "general engine engines adi astra gemini puter api key environment secret keys image song music video generation provider cloudflare supabase pollinations musicapi acestep",
     },
     {
       id: "appearance",
@@ -1050,20 +1030,6 @@ export default function SettingsModal({
       icon: Brain,
       badge: adiEngine === "adi_ai" ? (adiAstraModel || "Auto") : nonAdiModelBadge,
       keywords: "model models thinking reasoning lite flux pro astra puter",
-    },
-    {
-      id: "imageapi",
-      label: "Image generation",
-      icon: ImageIcon,
-      badge: imageApiModel,
-      keywords: "image picture art generation model api",
-    },
-    {
-      id: "videoapi",
-      label: "Video generation",
-      icon: Zap,
-      badge: videoApiModel,
-      keywords: "video animation generation model api",
     },
     {
       id: "notifications",
@@ -1128,6 +1094,16 @@ export default function SettingsModal({
     : SETTINGS_NAV;
 
   const getSectionTitle = (sec: string | null) => {
+    if (sec === "engine" && generalSubSection) {
+      const subTitles: Record<Exclude<typeof generalSubSection, null>, string> = {
+        engines: "Engines",
+        images: "Image Generations",
+        songs: "Song Generations",
+        videos: "Video Generations",
+        environment: "Environment",
+      };
+      return subTitles[generalSubSection];
+    }
     const found = SETTINGS_NAV.find((n) => n.id === sec);
     return found ? found.label : "Settings";
   };
@@ -1135,8 +1111,12 @@ export default function SettingsModal({
   const toggleSection = (section: string) => {
     if (expandedSection === section) {
       setExpandedSection(null);
+      setGeneralSubSection(null);
     } else {
       setExpandedSection(section);
+      if (section !== "engine") {
+        setGeneralSubSection(null);
+      }
       setIsFullScreen(true);
     }
   };
@@ -1144,6 +1124,7 @@ export default function SettingsModal({
   const isEffectiveFullScreen = isFullScreen || expandedSection !== null;
 
   return (
+    <>
     <AnimatePresence>
       {isOpen && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-0 md:p-4">
@@ -1171,15 +1152,30 @@ export default function SettingsModal({
               <button
                 type="button"
                 onClick={() => {
-                  if (expandedSection !== null) {
+                  if (expandedSection === "engine" && generalSubSection !== null) {
+                    setGeneralSubSection(null);
+                  } else if (expandedSection !== null) {
                     setExpandedSection(null);
+                    setGeneralSubSection(null);
                   } else {
                     onClose();
                   }
                 }}
                 className="w-11 h-11 rounded-full bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.09] shadow-[0_2px_10px_rgba(0,0,0,0.05)] hover:bg-slate-50 dark:hover:bg-[#1f222b] flex items-center justify-center text-slate-900 dark:text-zinc-100 transition-colors cursor-pointer shrink-0"
-                title={expandedSection !== null ? "Back to Settings" : "Close Settings"}
-                aria-label={expandedSection !== null ? "Back to Settings" : "Close Settings"}
+                title={
+                  expandedSection === "engine" && generalSubSection !== null
+                    ? "Back to General"
+                    : expandedSection !== null
+                    ? "Back to Settings"
+                    : "Close Settings"
+                }
+                aria-label={
+                  expandedSection === "engine" && generalSubSection !== null
+                    ? "Back to General"
+                    : expandedSection !== null
+                    ? "Back to Settings"
+                    : "Close Settings"
+                }
               >
                 <ArrowLeft className="w-[19px] h-[19px]" strokeWidth={2} />
               </button>
@@ -1229,6 +1225,7 @@ export default function SettingsModal({
                             nav.action();
                           } else {
                             setExpandedSection(nav.id);
+                            setGeneralSubSection(null);
                           }
                         }}
                         className={`w-full flex items-center justify-between px-3 py-2.5 rounded-2xl text-left transition-all cursor-pointer ${
@@ -1310,339 +1307,385 @@ export default function SettingsModal({
                     </>
                   )}
 
-                  {/* General / Adi Engine Option */}
-                  <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'engine' ? 'block' : 'hidden'}`}>
-                    <button
-                      type="button"
-                      onClick={() => toggleSection('engine')}
-                      className="hidden"
-                    >
-                  <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 rounded-lg bg-premium-blue/15 border border-premium-blue/30 flex items-center justify-center text-premium-blue">
-                      <Cpu className="w-4 h-4" />
-                    </div>
-                    <div className="text-left">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-[15px] block text-premium-text">Adi Engine</span>
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${adiEngine === 'puter' ? 'text-teal-400 bg-teal-500/10 border border-teal-500/30' : adiEngine === 'adi_ai' ? 'text-purple-400 bg-purple-500/10 border border-purple-500/30' : 'text-blue-400 bg-blue-500/10 border border-blue-500/30'}`}>
-                          {adiEngine === 'puter' ? 'Puter' : adiEngine === 'adi_ai' ? 'Adi AI' : 'Gemini'}
-                        </span>
-                      </div>
-                      <span className="text-xs text-premium-text-dim">
-                        Select core AI engine for response, image, video & 3D generations
-                      </span>
-                    </div>
-                  </div>
-                  <ChevronDown className={`w-5 h-5 text-premium-text-dim transition-transform duration-200 ${expandedSection === 'engine' ? 'rotate-180' : ''}`} />
-                </button>
-                {expandedSection === 'engine' && (
-                  <div className="p-4 pt-0 flex flex-col gap-3 border-t border-premium-border/40 mt-1">
-                    <p className="text-xs text-premium-text-dim leading-relaxed pt-2">
-                      Choose which engine powers Adi AI: Adi AI (Adi Astra models), Gemini (Google Gemini API), or Puter (Puter.js Universal API).
-                    </p>
-
-                    {/* Adi AI Option */}
-                    <button
-                      type="button"
-                      onClick={() => onAdiEngineChange?.('adi_ai')}
-                      className={`text-left p-3.5 rounded-xl flex flex-col gap-1.5 transition-all cursor-pointer relative overflow-hidden border ${
-                        adiEngine === 'adi_ai'
-                          ? 'bg-purple-500/15 border-purple-500/80 shadow-md shadow-purple-500/10'
-                          : 'bg-premium-dark/40 hover:bg-premium-border/40 border-premium-border/60'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div className={`w-6 h-6 rounded-md flex items-center justify-center text-xs font-black ${
-                            adiEngine === 'adi_ai' ? 'bg-purple-500 text-white' : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
-                          }`}>
-                            A
-                          </div>
-                          <div>
-                            <span className={`font-bold text-[14px] ${adiEngine === 'adi_ai' ? 'text-purple-400' : 'text-premium-text'}`}>
-                              Adi AI
-                            </span>
-                            <span className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300">
-                              Adi AI Models Technology
-                            </span>
-                          </div>
-                        </div>
-                        {adiEngine === 'adi_ai' && (
-                          <div className="flex items-center gap-1 text-[11px] font-bold text-green-400 bg-green-500/10 px-2 py-0.5 rounded-full border border-green-500/20">
-                            <Check className="w-3 h-3" />
-                            <span>Active</span>
-                          </div>
-                        )}
-                      </div>
-                      <p className="text-xs text-premium-text-dim pl-8.5">
-                        Uses Adi Astra model families (Adi Lite, Adi Flux, Adi Pro) powered by {userGeminiKeys.length > 0 ? `your ${userGeminiKeys.length} Gemini API key${userGeminiKeys.length > 1 ? 's' : ''} (with automatic fallback)` : 'server environment Gemini API keys'} and Puter-backed image generation.
-                      </p>
-                    </button>
-
-                    {/* Gemini Option */}
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onAdiEngineChange?.('gemini')}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onAdiEngineChange?.('gemini');
-                        }
-                      }}
-                      className={`text-left p-3.5 rounded-xl flex flex-col gap-2 transition-all cursor-pointer relative overflow-hidden border ${
-                        adiEngine === 'gemini'
-                          ? 'bg-blue-500/15 border-blue-500/80 shadow-md shadow-blue-500/10'
-                          : 'bg-premium-dark/40 hover:bg-premium-border/40 border-premium-border/60'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5 flex-wrap">
-                          <div className={`w-6 h-6 rounded-md flex items-center justify-center text-xs font-black ${
-                            adiEngine === 'gemini' ? 'bg-blue-500 text-white' : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
-                          }`}>
-                            G
-                          </div>
-                          <div className="flex items-center flex-wrap gap-1.5">
-                            <span className={`font-bold text-[14px] ${adiEngine === 'gemini' ? 'text-blue-400' : 'text-premium-text'}`}>
-                              Gemini
-                            </span>
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300">
-                              Google Gemini API
-                            </span>
-                            <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
-                              userGeminiKeys.length > 0
-                                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                                : 'bg-zinc-500/10 text-premium-text-dim border-premium-border/60'
-                            }`}>
-                              {userGeminiKeys.length > 0
-                                ? `${userGeminiKeys.length}/${MAX_USER_GEMINI_KEYS} Custom Keys`
-                                : 'Env API Key'}
-                            </span>
-                          </div>
-                        </div>
-                        {adiEngine === 'gemini' && (
-                          <div className="flex items-center gap-1 text-[11px] font-bold text-green-400 bg-green-500/10 px-2 py-0.5 rounded-full border border-green-500/20 shrink-0">
-                            <Check className="w-3 h-3" />
-                            <span>Active</span>
-                          </div>
-                        )}
-                      </div>
-                      <p className="text-xs text-premium-text-dim pl-8.5">
-                        Uses Gemini API for responses, video, 3D generation, Live Call, and Adi Codex. {userGeminiKeys.length === 0 ? 'Uses environment variables automatically when no custom key is added.' : 'Automatically fails over across Primary → Fallback 1 → Fallback 2 on quota, rate limit, or high-demand errors.'}
-                      </p>
-
-                      {/* User Gemini API Keys Manager (up to 3 keys: Primary, Fallback 1, Fallback 2) */}
-                      <div
-                        className="pl-8.5 pt-1 flex flex-col gap-2"
-                        onClick={(e) => e.stopPropagation()}
-                        onKeyDown={(e) => e.stopPropagation()}
-                      >
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          {userGeminiKeys.length < MAX_USER_GEMINI_KEYS ? (
+                  {/* General Hub & Sub-sections */}
+                  <div className={`rounded-[24px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] ${expandedSection === 'engine' ? 'block' : 'hidden'}`}>
+                    {expandedSection === 'engine' && generalSubSection === null && (
+                      <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                        {(
+                          [
+                            {
+                              id: "engines" as const,
+                              title: "Engines",
+                              description: "Choose Adi AI, Gemini, or Puter",
+                              icon: Cpu,
+                              value: adiEngine === "puter" ? "Puter" : adiEngine === "adi_ai" ? "Adi AI" : "Gemini",
+                            },
+                            {
+                              id: "images" as const,
+                              title: "Image Generations",
+                              description: "Select image generation providers",
+                              icon: ImageIcon,
+                              value: imageApiModel,
+                            },
+                            {
+                              id: "songs" as const,
+                              title: "Song Generations",
+                              description: "Manage music and song providers",
+                              icon: Music,
+                              value: "Studio",
+                            },
+                            {
+                              id: "videos" as const,
+                              title: "Video Generations",
+                              description: "Select video generation providers",
+                              icon: Film,
+                              value: videoApiModel,
+                            },
+                            {
+                              id: "environment" as const,
+                              title: "Environment",
+                              description: "Secret API keys and service endpoints",
+                              icon: KeyRound,
+                              value: "Encrypted",
+                            },
+                          ] as const
+                        ).map((row) => {
+                          const RowIcon = row.icon;
+                          return (
                             <button
+                              key={row.id}
                               type="button"
-                              onClick={() => {
-                                setIsAddingGeminiKey((prev) => !prev);
-                                setGeminiKeyError('');
-                              }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/40 transition-colors cursor-pointer"
+                              onClick={() => setGeneralSubSection(row.id)}
+                              className="w-full px-5 py-4 flex items-center justify-between gap-3 text-left hover:bg-black/[0.025] dark:hover:bg-white/[0.03] transition-colors cursor-pointer"
                             >
-                              <Plus className="w-3.5 h-3.5" />
-                              <span>Add Gemini API</span>
-                            </button>
-                          ) : (
-                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                              <Key className="w-3 h-3" />
-                              <span>All 3 API key slots configured (Primary + 2 Fallbacks)</span>
-                            </span>
-                          )}
-                          <span className="text-[11px] text-premium-text-dim">
-                            {userGeminiKeys.length}/{MAX_USER_GEMINI_KEYS} keys added
-                          </span>
-                        </div>
-
-                        {userGeminiKeys.length > 0 && (
-                          <div className="flex flex-col gap-1.5 mt-0.5">
-                            {userGeminiKeys.map((apiKeyVal, idx) => {
-                              const slotLabel = GEMINI_KEY_SLOT_LABELS[idx] || `Fallback ${idx}`;
-                              const isRevealed = Boolean(revealedGeminiKeySlots[idx]);
-                              return (
-                                <div
-                                  key={`${idx}-${apiKeyVal.slice(-6)}`}
-                                  className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-premium-surface/80 border border-premium-border/60"
-                                >
-                                  <div className="min-w-0 flex items-center gap-2 flex-wrap">
-                                    <span
-                                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border shrink-0 ${
-                                        idx === 0
-                                          ? 'bg-blue-500/15 text-blue-300 border-blue-500/40'
-                                          : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
-                                      }`}
-                                    >
-                                      {idx + 1}. {slotLabel}
-                                    </span>
-                                    <code className="text-xs font-mono text-premium-text truncate max-w-[190px] sm:max-w-[260px]">
-                                      {isRevealed ? apiKeyVal : maskGeminiApiKey(apiKeyVal)}
-                                    </code>
+                              <div className="flex items-center gap-3.5 min-w-0">
+                                <div className="w-9 h-9 rounded-xl bg-black/[0.04] dark:bg-white/[0.06] flex items-center justify-center text-slate-700 dark:text-zinc-200 shrink-0">
+                                  <RowIcon className="w-[18px] h-[18px]" strokeWidth={1.9} />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="text-[15px] font-medium text-slate-900 dark:text-white truncate">
+                                    {row.title}
                                   </div>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setRevealedGeminiKeySlots((prev) => ({ ...prev, [idx]: !prev[idx] }))
-                                      }
-                                      className="p-1.5 rounded-md hover:bg-premium-border/50 text-premium-text-dim hover:text-premium-text transition-colors cursor-pointer"
-                                      title={isRevealed ? 'Hide API key' : 'Show API key'}
-                                    >
-                                      {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                                    </button>
-                                    {idx > 0 && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handlePromoteGeminiKey(idx)}
-                                        className="p-1.5 rounded-md hover:bg-blue-500/15 text-premium-text-dim hover:text-blue-300 transition-colors cursor-pointer"
-                                        title="Set as Primary API"
-                                      >
-                                        <ArrowUp className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRemoveGeminiKey(idx)}
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 transition-colors cursor-pointer"
-                                      title="Remove Gemini API key"
-                                    >
-                                      <Trash2 className="w-3 h-3" />
-                                      <span>Remove</span>
-                                    </button>
+                                  <div className="text-[12px] text-slate-500 dark:text-zinc-400 truncate mt-0.5">
+                                    {row.description}
                                   </div>
                                 </div>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {isAddingGeminiKey && userGeminiKeys.length < MAX_USER_GEMINI_KEYS && (
-                          <div className="p-2.5 rounded-lg bg-premium-surface/90 border border-blue-500/40 flex flex-col gap-2">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[11px] font-semibold text-blue-300">
-                                Add {GEMINI_KEY_SLOT_LABELS[userGeminiKeys.length] || `Fallback ${userGeminiKeys.length}`} Key
-                              </span>
-                              <span className="text-[10px] text-premium-text-dim">
-                                Saved locally & used by Adi AI, Gemini &amp; Codex
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <div className="relative flex-1">
-                                <input
-                                  type={showNewGeminiKey ? 'text' : 'password'}
-                                  value={newGeminiKeyInput}
-                                  onChange={(e) => {
-                                    setNewGeminiKeyInput(e.target.value);
-                                    if (geminiKeyError) setGeminiKeyError('');
-                                  }}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      handleSaveNewGeminiKey();
-                                    } else if (e.key === 'Escape') {
-                                      setIsAddingGeminiKey(false);
-                                      setNewGeminiKeyInput('');
-                                      setGeminiKeyError('');
-                                    }
-                                  }}
-                                  placeholder="Paste your Gemini API key (e.g. AIzaSy...)"
-                                  autoComplete="off"
-                                  spellCheck={false}
-                                  className="w-full pr-8 pl-2.5 py-1.5 text-xs font-mono rounded-lg bg-premium-dark border border-premium-border/70 text-premium-text focus:outline-none focus:border-blue-500"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => setShowNewGeminiKey((v) => !v)}
-                                  className="absolute right-2 top-1/2 -translate-y-1/2 text-premium-text-dim hover:text-premium-text cursor-pointer"
-                                  title={showNewGeminiKey ? 'Hide key' : 'Show key'}
-                                >
-                                  {showNewGeminiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                                </button>
                               </div>
-                              <button
-                                type="button"
-                                onClick={handleSaveNewGeminiKey}
-                                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer shrink-0"
-                              >
-                                Save
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setIsAddingGeminiKey(false);
-                                  setNewGeminiKeyInput('');
-                                  setGeminiKeyError('');
-                                }}
-                                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-premium-border/40 hover:bg-premium-border/70 text-premium-text-dim transition-colors cursor-pointer shrink-0"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                            {geminiKeyError && (
-                              <p className="text-[11px] text-rose-400">{geminiKeyError}</p>
-                            )}
-                          </div>
-                        )}
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[12px] text-slate-400 dark:text-zinc-500 truncate max-w-[96px] hidden sm:inline">
+                                  {row.value}
+                                </span>
+                                <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500" />
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
-                    </div>
+                    )}
 
-                    {/* Puter Option */}
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onAdiEngineChange?.('puter')}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onAdiEngineChange?.('puter');
-                        }
-                      }}
-                      className={`text-left p-3.5 rounded-xl flex flex-col gap-1.5 transition-all cursor-pointer relative overflow-hidden border ${
-                        adiEngine === 'puter'
-                          ? 'bg-teal-500/15 border-teal-500/80 shadow-md shadow-teal-500/10'
-                          : 'bg-premium-dark/40 hover:bg-premium-border/40 border-premium-border/60'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div className={`w-6 h-6 rounded-md flex items-center justify-center text-xs font-black ${
-                            adiEngine === 'puter' ? 'bg-teal-500 text-white' : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
-                          }`}>
-                            P
-                          </div>
-                          <div>
-                            <span className={`font-bold text-[14px] ${adiEngine === 'puter' ? 'text-teal-400' : 'text-premium-text'}`}>
-                              Puter
-                            </span>
-                            <span className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300">
-                              Puter.js Universal API
-                            </span>
-                          </div>
+                    {/* General → Engines */}
+                    {expandedSection === 'engine' && generalSubSection === 'engines' && (
+                      <div className="p-4 sm:p-5 flex flex-col gap-3">
+                        <p className="text-[12px] text-slate-500 dark:text-zinc-400">
+                          Choose the primary AI engine for chat and media generation.
+                        </p>
+                        <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07] rounded-2xl border border-black/[0.07] dark:border-white/[0.08] overflow-hidden">
+                          {(
+                            [
+                              {
+                                id: "adi_ai" as const,
+                                letter: "A",
+                                name: "Adi AI",
+                                description: "Adi Astra models with automatic routing and fallback.",
+                              },
+                              {
+                                id: "gemini" as const,
+                                letter: "G",
+                                name: "Gemini",
+                                description: "Google Gemini models for chat, vision, code, and live voice.",
+                              },
+                              {
+                                id: "puter" as const,
+                                letter: "P",
+                                name: "Puter",
+                                description: "Puter.js universal API for chat, images, video, and music.",
+                              },
+                            ] as const
+                          ).map((eng) => {
+                            const selected = adiEngine === eng.id;
+                            return (
+                              <button
+                                key={eng.id}
+                                type="button"
+                                onClick={() => onAdiEngineChange?.(eng.id)}
+                                className={`w-full p-4 flex items-start justify-between gap-3 text-left transition-colors cursor-pointer ${
+                                  selected
+                                    ? "bg-slate-900/[0.04] dark:bg-white/[0.06]"
+                                    : "hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
+                                }`}
+                              >
+                                <div className="flex items-start gap-3 min-w-0">
+                                  <div
+                                    className={`w-8 h-8 rounded-lg flex items-center justify-center text-xs font-semibold shrink-0 mt-0.5 ${
+                                      selected
+                                        ? "bg-slate-900 text-white dark:bg-white dark:text-slate-950"
+                                        : "bg-black/[0.05] text-slate-600 dark:bg-white/[0.08] dark:text-zinc-300"
+                                    }`}
+                                  >
+                                    {eng.letter}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="text-[14px] font-semibold text-slate-900 dark:text-white">
+                                      {eng.name}
+                                    </div>
+                                    <div className="text-[12px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                                      {eng.description}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div
+                                  className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-1 border transition-colors ${
+                                    selected
+                                      ? "bg-slate-900 border-slate-900 text-white dark:bg-white dark:border-white dark:text-slate-950"
+                                      : "border-black/[0.18] dark:border-white/[0.2]"
+                                  }`}
+                                >
+                                  {selected && <Check className="w-3 h-3" strokeWidth={2.5} />}
+                                </div>
+                              </button>
+                            );
+                          })}
                         </div>
-                        {adiEngine === 'puter' && (
-                          <div className="flex items-center gap-1 text-[11px] font-bold text-green-400 bg-green-500/10 px-2 py-0.5 rounded-full border border-green-500/20">
-                            <Check className="w-3 h-3" />
-                            <span>Active</span>
+                        <button
+                          type="button"
+                          onClick={() => setGeneralSubSection("environment")}
+                          className="self-start inline-flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer pt-1"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          <span>Manage API keys in Environment</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* General → Image Generations */}
+                    {expandedSection === 'engine' && generalSubSection === 'images' && (
+                      <div className="p-4 sm:p-5 flex flex-col gap-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-black/[0.06] dark:border-white/[0.07]">
+                          <div>
+                            <div className="text-[13px] font-semibold text-slate-900 dark:text-white">
+                              Adi Image Studio
+                            </div>
+                            <div className="text-[12px] text-slate-500 dark:text-zinc-400">
+                              Custom aspect ratios, 256–1920px dimensions, and reference editing.
+                            </div>
                           </div>
-                        )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              if (onOpenImageStudio) onOpenImageStudio();
+                              else window.dispatchEvent(new CustomEvent("adi-open-image-studio"));
+                            }}
+                            className="px-3.5 py-2 rounded-xl bg-slate-900 text-white dark:bg-white dark:text-slate-950 text-[12px] font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
+                          >
+                            Open Studio
+                          </button>
+                        </div>
+
+                        <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07] rounded-2xl border border-black/[0.07] dark:border-white/[0.08] overflow-hidden">
+                          {[
+                            { id: 'auto', name: 'Auto Smart Routing', meta: 'Recommended', subtitle: 'Automatically picks the fastest ready image provider.' },
+                            { id: 'cloudflare-flux', name: 'Cloudflare FLUX.1 Schnell', meta: 'Workers AI', subtitle: 'Fast 1:1 text-to-image generation with daily free Neurons.' },
+                            { id: 'cloudflare-flux-2-klein-4b', name: 'Cloudflare FLUX.2 Klein 4B', meta: 'Workers AI', subtitle: '13 ratios, custom 256–1920px, and up to 4 reference images.' },
+                            { id: 'puter', name: 'Puter AI · Flux Schnell', meta: 'Puter.js', subtitle: 'Fast generation through your connected Puter account.' },
+                            { id: 'puter-dalle-3', name: 'Puter AI · DALL-E 3 / GPT Image', meta: 'Puter.js', subtitle: 'High-precision prompt comprehension via Puter.' },
+                            { id: 'puter-flux-dev', name: 'Puter AI · Flux Dev', meta: 'Puter.js', subtitle: 'Detailed photorealistic renders via Puter.' },
+                            { id: 'puter-sdxl', name: 'Puter AI · Stable Diffusion XL', meta: 'Puter.js', subtitle: 'Atmospheric lighting and cinematic compositions via Puter.' },
+                            { id: 'adi_imagen_1', name: 'Adi Imagen 1', meta: 'SVG / Code', subtitle: 'Crisp vector graphics and logos rendered directly.' },
+                            { id: 'pollinations', name: 'Pollinations AI · Free Flux', meta: 'No key needed', subtitle: 'Instant text-to-image without requiring an API key.' },
+                            { id: 'pollinations-sana', name: 'Pollinations AI · Sana', meta: 'Classic · 768px', subtitle: 'No-key classic endpoint with live model discovery.' },
+                          ].map((p) => {
+                            const selected = imageApiModel === p.id;
+                            return (
+                              <div
+                                key={p.id}
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => onImageApiModelChange(p.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    onImageApiModelChange(p.id);
+                                  }
+                                }}
+                                className={`p-3.5 flex flex-col gap-1.5 transition-colors cursor-pointer ${
+                                  selected
+                                    ? 'bg-slate-900/[0.04] dark:bg-white/[0.06]'
+                                    : 'hover:bg-black/[0.02] dark:hover:bg-white/[0.03]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div
+                                      className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                                        selected
+                                          ? 'bg-slate-900 border-slate-900 text-white dark:bg-white dark:border-white dark:text-slate-950'
+                                          : 'border-black/[0.2] dark:border-white/[0.22]'
+                                      }`}
+                                    >
+                                      {selected && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="text-[13px] font-semibold text-slate-900 dark:text-white truncate">
+                                        {p.name}
+                                        <span className="ml-2 text-[11px] font-normal text-slate-400 dark:text-zinc-500">
+                                          · {p.meta}
+                                        </span>
+                                      </div>
+                                      <div className="text-[12px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                                        {p.subtitle}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="shrink-0">
+                                    <ProviderStatusBadge providerId={p.id} />
+                                  </div>
+                                </div>
+                                {(p.id === 'puter' || p.id === 'puter-flux-dev' || p.id === 'puter-sdxl' || p.id === 'puter-dalle-3') && (
+                                  <div className="pl-6.5 pt-1" onClick={(e) => e.stopPropagation()}>
+                                    <PuterAccountButton inline={true} />
+                                  </div>
+                                )}
+                                {p.id === 'pollinations-sana' && selected && (
+                                  <div className="pl-0 sm:pl-6.5 pt-1" onClick={(e) => e.stopPropagation()}>
+                                    <PollinationsImagePanel />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                      <p className="text-xs text-premium-text-dim pl-8.5">
-                        Uses Puter API for all works: responses, image generation, video, and 3D model generations.
-                      </p>
-                      <div className="mt-1 pl-8.5" onClick={(e) => e.stopPropagation()}>
-                        <PuterAccountButton />
+                    )}
+
+                    {/* General → Song Generations */}
+                    {expandedSection === 'engine' && generalSubSection === 'songs' && (
+                      <div className="p-4 sm:p-5">
+                        <MusicGenerationPanel
+                          onOpenEnvironment={() => setGeneralSubSection("environment")}
+                          onOpenMusicStudio={() => setIsMusicStudioOpen(true)}
+                        />
                       </div>
-                    </div>
+                    )}
+
+                    {/* General → Video Generations */}
+                    {expandedSection === 'engine' && generalSubSection === 'videos' && (
+                      <div className="p-4 sm:p-5 flex flex-col gap-3">
+                        <p className="text-[12px] text-slate-500 dark:text-zinc-400">
+                          Choose a provider for AI video clips (5–8s) and synced audio.
+                        </p>
+                        <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07] rounded-2xl border border-black/[0.07] dark:border-white/[0.08] overflow-hidden">
+                          {[
+                            {
+                              id: "auto",
+                              name: "Auto Smart Routing",
+                              meta: "Recommended",
+                              subtitle: "Automatically picks your ready Puter, Pollinations, or FLUX 3 video engine.",
+                              badgeId: "auto",
+                            },
+                            {
+                              id: "flux-3-video",
+                              name: "FLUX 3 Video & Audio",
+                              meta: "5–8s",
+                              subtitle: "Dedicated FLUX 3 short-clip video and audio generation engine.",
+                              badgeId: "flux-3-video",
+                            },
+                            {
+                              id: "puter",
+                              name: "Puter AI · Video & Music",
+                              meta: "Puter.js",
+                              subtitle: "Generates 5–8s video via your connected Puter account.",
+                              badgeId: "puter-video",
+                            },
+                            {
+                              id: "pollinations",
+                              name: "Pollinations AI · Wan / Veo / Seedance",
+                              meta: "API key optional",
+                              subtitle: "Generates 5–8s clips using Pollinations video models.",
+                              badgeId: "pollinations-video",
+                            },
+                          ].map((v) => {
+                            const selected = videoApiModel === v.id;
+                            return (
+                              <div
+                                key={v.id}
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => onVideoApiModelChange(v.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    onVideoApiModelChange(v.id);
+                                  }
+                                }}
+                                className={`p-3.5 flex flex-col gap-1.5 transition-colors cursor-pointer ${
+                                  selected
+                                    ? 'bg-slate-900/[0.04] dark:bg-white/[0.06]'
+                                    : 'hover:bg-black/[0.02] dark:hover:bg-white/[0.03]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div
+                                      className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                                        selected
+                                          ? 'bg-slate-900 border-slate-900 text-white dark:bg-white dark:border-white dark:text-slate-950'
+                                          : 'border-black/[0.2] dark:border-white/[0.22]'
+                                      }`}
+                                    >
+                                      {selected && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="text-[13px] font-semibold text-slate-900 dark:text-white truncate">
+                                        {v.name}
+                                        <span className="ml-2 text-[11px] font-normal text-slate-400 dark:text-zinc-500">
+                                          · {v.meta}
+                                        </span>
+                                      </div>
+                                      <div className="text-[12px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                                        {v.subtitle}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="shrink-0">
+                                    <ProviderStatusBadge providerId={v.badgeId} />
+                                  </div>
+                                </div>
+                                {v.id === 'puter' && (
+                                  <div className="pl-6.5 pt-1" onClick={(e) => e.stopPropagation()}>
+                                    <PuterAccountButton inline={!selected} mode="video" />
+                                  </div>
+                                )}
+                                {v.id === 'pollinations' && (
+                                  <div className="pl-6.5 pt-1" onClick={(e) => e.stopPropagation()}>
+                                    <PollinationsVideoKeyConfig inline={!selected} />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* General → Environment (Secret API keys) */}
+                    {expandedSection === 'engine' && generalSubSection === 'environment' && (
+                      <div className="p-4 sm:p-5">
+                        <EnvironmentSecretsPanel />
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
 
               {/* 1. Accent Color */}
               <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'accent' ? 'block' : 'hidden'}`}>
@@ -2187,209 +2230,7 @@ export default function SettingsModal({
                 )}
               </div>
 
-              {/* 6. Image API */}
-              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'imageapi' ? 'block' : 'hidden'}`}>
-                <button onClick={() => toggleSection('imageapi')} className="hidden">
-                  <div className="flex items-center gap-3">
-                    <ImageIcon className="w-5 h-5 text-premium-blue" />
-                    <span className="font-medium text-[15px]">6. Image API</span>
-                  </div>
-                  <ChevronDown className={`w-5 h-5 transition-transform ${expandedSection === 'imageapi' ? 'rotate-180' : ''}`} />
-                </button>
-                {expandedSection === 'imageapi' && (
-                  <div className="p-4 pt-0 flex flex-col gap-3">
-                    {/* Puter Account Authentication Card */}
-                    <div className="p-3.5 rounded-xl bg-gradient-to-r from-blue-500/10 via-purple-500/10 to-pink-500/10 border border-blue-500/20 flex flex-col gap-2.5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-8 h-8 rounded-lg bg-blue-500/20 text-blue-400 flex items-center justify-center font-bold text-sm shadow-sm border border-blue-500/30">
-                            P
-                          </div>
-                          <div>
-                            <h4 className="text-xs font-semibold text-premium-text flex items-center gap-1.5">
-                              Puter Account Image Generation
-                              <span className="text-[10px] font-medium bg-blue-500/20 text-blue-400 px-1.5 py-0.2 rounded-full border border-blue-500/30">Official Puter.js</span>
-                            </h4>
-                            <p className="text-[11px] text-premium-text/70">Sign in to your Puter account for fast, high-quality Flux & SDXL image generation</p>
-                          </div>
-                        </div>
-                      </div>
-                      <PuterAccountButton />
-                    </div>
-
-                    {/* Image Studio Quick Launcher */}
-                    <div className="p-3 rounded-xl bg-premium-border/30 border border-premium-border/60 flex items-center justify-between gap-3">
-                      <div>
-                        <div className="text-xs font-semibold text-premium-text">Adi Image Studio</div>
-                        <div className="text-[11px] text-premium-text/65">
-                          Use custom aspect ratios, custom dimensions (256–1920), and up to 4 reference images with FLUX.2 Klein 4B
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          if (onOpenImageStudio) onOpenImageStudio();
-                          else window.dispatchEvent(new CustomEvent("adi-open-image-studio"));
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-premium-blue text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
-                      >
-                        Open Studio
-                      </button>
-                    </div>
-
-                    {/* Image Models List */}
-                    {(() => {
-                      const pList = [
-                        { id: 'auto', name: 'Auto (Puter AI Smart Routing)', badge: '(Recommended)', subtitle: 'Automatically chooses the fastest and highest quality Puter AI engine' },
-                        { id: 'cloudflare-flux', name: '1. Cloudflare FLUX.1 Schnell', badge: 'FLUX.1 Schnell', subtitle: 'Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell) • Text-to-image only (native 1:1, daily free Neurons)' },
-                        { id: 'cloudflare-flux-2-klein-4b', name: '2. Cloudflare FLUX.2 Klein 4B', badge: 'FLUX.2 Klein 4B', subtitle: 'Cloudflare Workers AI (@cf/black-forest-labs/flux-2-klein-4b) • 13 ratios, custom 256–1920px, 4-step, multi-reference editing (up to 4 images <512×512)' },
-                        { id: 'puter', name: 'Puter AI (Flux Schnell)', badge: 'Puter AI', subtitle: 'Ultra-fast, high-resolution generation powered by official Puter account & Flux Schnell' },
-                        { id: 'puter-dalle-3', name: 'Puter AI (DALL-E 3 / GPT Image)', badge: 'GPT Image', subtitle: 'OpenAI DALL-E 3 high-precision prompt comprehension & artistic rendering via Puter' },
-                        { id: 'puter-flux-dev', name: 'Puter AI (Flux Dev)', badge: 'Puter AI Pro', subtitle: 'Maximum fidelity, complex prompt comprehension, and photorealistic rendering via Puter' },
-                        { id: 'puter-sdxl', name: 'Puter AI (Stable Diffusion XL)', badge: 'Puter AI', subtitle: 'High dynamic range, rich atmospheric lighting, and cinematic compositions via Puter' },
-                        { id: 'adi_imagen_1', name: 'Adi Imagen 1', badge: 'HTML / Code', subtitle: 'Creates visual images and logos rendered using HTML/SVG code without showing code' },
-                        { id: 'pollinations', name: 'Pollinations.ai (Free Flux)', badge: 'Free Fallback', subtitle: 'Free, uncapped, instant AI image generation without keys' },
-                        { id: 'pollinations-sana', name: 'Pollinations AI (sana)', badge: 'Free Classic • 768px', subtitle: 'Official Classic Sana endpoint (no key required, 1 img / 45s per IP, max 768×768 area) + live free-model discovery & optional key' },
-                      ];
-                      return pList.map(p => (
-                        <div
-                          key={p.id}
-                          role="button"
-                          tabIndex={0}
-                          onClick={() => onImageApiModelChange(p.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              onImageApiModelChange(p.id);
-                            }
-                          }}
-                          className={`text-left px-3 py-3 rounded-lg flex flex-col gap-1 transition-colors relative overflow-hidden cursor-pointer ${imageApiModel === p.id ? 'bg-premium-blue/10 border border-premium-blue' : 'hover:bg-premium-border/50 border border-transparent'}`}
-                        >
-                          <div className="flex items-center gap-2">
-                            {imageApiModel === p.id ? (
-                              <div className="w-4 h-4 text-premium-blue">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
-                              </div>
-                            ) : (
-                              <div className="w-4 h-4 rounded-full border border-premium-border" />
-                            )}
-                            <span className={`font-bold ${imageApiModel === p.id ? 'text-premium-blue' : 'text-premium-text'}`}>
-                              {p.name} {p.badge && <span className="ml-1 text-[10px] bg-premium-blue/20 text-premium-blue px-1.5 py-0.5 rounded-md">{p.badge}</span>}
-                            </span>
-                            {imageApiModel === p.id && <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">Active</span>}
-                            <div className="ml-auto"><ProviderStatusBadge providerId={p.id} /></div>
-                          </div>
-                          <div className="ml-6 text-xs text-premium-text/60">{p.subtitle}</div>
-                          {(p.id === 'puter' || p.id === 'puter-flux-dev' || p.id === 'puter-sdxl' || p.id === 'puter-dalle-3') && (
-                            <div className="ml-6 mt-1 flex items-center gap-2">
-                              <PuterAccountButton inline={true} />
-                            </div>
-                          )}
-                          {p.id === 'pollinations-sana' && imageApiModel === 'pollinations-sana' && (
-                            <div className="ml-0 sm:ml-6">
-                              <PollinationsImagePanel />
-                            </div>
-                          )}
-                        </div>
-                      ));
-                    })()}
-
-                  </div>
-                )}
-              </div>
-
-              {/* 8. Video API */}
-              <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'videoapi' ? 'block' : 'hidden'}`}>
-                <button onClick={() => toggleSection('videoapi')} className="hidden">
-                  <div className="flex items-center gap-3">
-                    <ImageIcon className="w-5 h-5 text-premium-blue" />
-                    <span className="font-medium text-[15px]">7. Video API</span>
-                  </div>
-                  <ChevronDown className={`w-5 h-5 transition-transform ${expandedSection === 'videoapi' ? 'rotate-180' : ''}`} />
-                </button>
-                {expandedSection === 'videoapi' && (
-                  <div className="p-4 pt-0 flex flex-col gap-3">
-                    <div className="text-xs text-premium-text/70 px-1">
-                      Select a dedicated provider below for AI Video (5–8s) & Music generation. Each provider uses only its own configured account or API key.
-                    </div>
-
-                    <button onClick={() => onVideoApiModelChange('auto')} className={`text-left px-3 py-3 rounded-lg flex flex-col gap-1 transition-colors relative overflow-hidden cursor-pointer ${videoApiModel === 'auto' ? 'bg-premium-blue/10 border border-premium-blue' : 'hover:bg-premium-border/50 border border-transparent'}`}>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className={`font-bold ${videoApiModel === 'auto' ? 'text-premium-blue' : 'text-premium-text'}`}>Auto (Smart Video & Music Routing) ⭐</span>
-                        <div className="flex items-center gap-2">
-                          {videoApiModel === 'auto' && <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">Active</span>}
-                          <ProviderStatusBadge providerId="auto" />
-                        </div>
-                      </div>
-                      <span className="text-xs text-premium-text-dim">Automatically selects your configured Puter, Pollinations, or FLUX 3 provider for video (5–8s) and music.</span>
-                    </button>
-
-                    <button onClick={() => onVideoApiModelChange('flux-3-video')} className={`text-left px-3 py-3 rounded-lg flex flex-col gap-1 transition-colors relative overflow-hidden cursor-pointer ${videoApiModel === 'flux-3-video' ? 'bg-premium-blue/10 border border-premium-blue' : 'hover:bg-premium-border/50 border border-transparent'}`}>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className={`font-bold ${videoApiModel === 'flux-3-video' ? 'text-premium-blue' : 'text-premium-text'}`}>FLUX 3 Video & Audio</span>
-                        <div className="flex items-center gap-2">
-                          {videoApiModel === 'flux-3-video' && <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">Active</span>}
-                          <ProviderStatusBadge providerId="flux-3-video" />
-                        </div>
-                      </div>
-                      <span className="text-xs text-premium-text-dim">FLUX 3 Video (5–8s) & Audio Generation Engine</span>
-                    </button>
-
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onVideoApiModelChange('puter')}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onVideoApiModelChange('puter');
-                        }
-                      }}
-                      className={`text-left px-3 py-3 rounded-lg flex flex-col gap-1.5 transition-colors relative overflow-hidden cursor-pointer ${videoApiModel === 'puter' ? 'bg-premium-blue/10 border border-premium-blue' : 'hover:bg-premium-border/50 border border-transparent'}`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className={`font-bold ${videoApiModel === 'puter' ? 'text-premium-blue' : 'text-premium-text'}`}>Adi Flux 2.2 Video & Music (Puter.js)</span>
-                        <div className="flex items-center gap-2">
-                          {videoApiModel === 'puter' && <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">Active</span>}
-                          <ProviderStatusBadge providerId="puter-video" />
-                        </div>
-                      </div>
-                      <span className="text-xs text-premium-text-dim">Uses your Puter account exclusively for AI video (5–8s) & music (Lyria 3).</span>
-                      <div className="mt-0.5">
-                        <PuterAccountButton inline={videoApiModel !== 'puter'} mode="video" />
-                      </div>
-                    </div>
-
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onVideoApiModelChange('pollinations')}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onVideoApiModelChange('pollinations');
-                        }
-                      }}
-                      className={`text-left px-3 py-3 rounded-lg flex flex-col gap-1.5 transition-colors relative overflow-hidden cursor-pointer ${videoApiModel === 'pollinations' ? 'bg-premium-blue/10 border border-premium-blue' : 'hover:bg-premium-border/50 border border-transparent'}`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className={`font-bold ${videoApiModel === 'pollinations' ? 'text-premium-blue' : 'text-premium-text'}`}>Adi Nano 2.1 Flux Video & Music (Pollinations AI)</span>
-                        <div className="flex items-center gap-2">
-                          {videoApiModel === 'pollinations' && <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">Active</span>}
-                          <ProviderStatusBadge providerId="pollinations-video" />
-                        </div>
-                      </div>
-                      <span className="text-xs text-premium-text-dim">Uses Pollinations AI exclusively for video (5–8s, Wan / Veo / Seedance) & music (Lyria 3 / Music).</span>
-                      <div className="mt-0.5">
-                        <PollinationsVideoKeyConfig inline={videoApiModel !== 'pollinations'} />
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-
+              {/* Image & Video provider settings now live under General → Image Generations / Video Generations */}
               {/* Notifications & Web Push */}
               <div className={`rounded-[28px] bg-white dark:bg-[#171920] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden shadow-[0_2px_18px_rgba(0,0,0,0.04)] p-2 ${expandedSection === 'notifications' ? 'block' : 'hidden'}`}>
                 <button onClick={() => toggleSection('notifications')} className="hidden">
@@ -2660,5 +2501,15 @@ export default function SettingsModal({
       )}
 
     </AnimatePresence>
+
+    <MusicStudioModal
+      isOpen={isMusicStudioOpen}
+      onClose={() => setIsMusicStudioOpen(false)}
+      onOpenSettings={() => {
+        setExpandedSection("engine");
+        setGeneralSubSection("environment");
+      }}
+    />
+    </>
   );
 }

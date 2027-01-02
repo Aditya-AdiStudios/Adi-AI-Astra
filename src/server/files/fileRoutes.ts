@@ -5,14 +5,18 @@ import { emitBackendNotificationSafe } from '../notifications/notificationServic
 import { buildProjectZipBuffer } from './codeFileEngine.js';
 import { annotatePdfFile, compressPdfFile, editUserFile, mergePdfFiles, splitPdfFile } from './fileEditingService.js';
 import {
-  appendUploadChunk, buildStructuredFilePreview, cancelUploadChunk, cleanupStaleUploadChunks, compareDocuments, convertUserFile, createZipArchiveFromUserFiles,
+  appendUploadChunkSafe, buildStructuredFilePreview, cancelUploadChunk, cleanupStaleUploadChunks, compareDocuments, convertUserFile, createZipArchiveFromUserFiles,
   deleteUserFile, enqueueFileJob, extractFullDocumentText, generateDocumentFile, getFileJob, getUserFileRecord,
-  getUserFileStream, listUserFiles, readFilePaginated, renameUserFile, saveUserFileBuffer, searchInsideDocument,
+  getUserFileStream, isDurableVaultStorage, listUserFiles, readFilePaginated, renameUserFile, saveUserFileBuffer, searchInsideDocument,
 } from './fileIntelligenceEngine.js';
 import {
+  acquireUploadSlot,
   buildContentDisposition,
-  checkUploadRateLimit,
+  checkDistributedUploadRateLimit,
+  isUploadAbuseBlocked,
   mintSignedDownloadToken,
+  recordUploadFailure,
+  releaseUploadSlot,
   sanitizeSvgContent,
   validateUploadedFile,
   verifySignedDownloadToken,
@@ -43,8 +47,11 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
     if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
-    const rate = checkUploadRateLimit(`vault:${caller.userId}`, 60);
-    if (!rate.allowed) return res.status(429).json({ error: `Too many uploads. Retry in ${rate.retryAfterSec}s.` });
+    const abuse = isUploadAbuseBlocked(caller.userId);
+    if (abuse.blocked) return res.status(429).json({ error: `Uploads temporarily paused after repeated failures. Retry in ${abuse.retryAfterSec}s.` });
+    const rate = await checkDistributedUploadRateLimit(caller.userId, 'vault_upload', 60);
+    if (!rate.allowed) return res.status(429).json({ error: `Too many uploads. Retry in ${rate.retryAfterSec}s.`, distributed: rate.distributed });
+    if (!acquireUploadSlot(caller.userId, 6)) return res.status(429).json({ error: 'Too many concurrent uploads. Please wait for current uploads to finish.' });
     try {
       const body = req.body || {};
       const filename = body.filename || body.fileName;
@@ -58,21 +65,32 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
       }
       if (body.uploadId) {
         const expectedSize = typeof body.expectedSize === 'number' && body.expectedSize > 0 ? body.expectedSize : undefined;
-        const chunkRes = appendUploadChunk(caller.userId, String(body.uploadId), validated.safeFilename, buffer, body.isFinal !== false, body.mimeType || validated.mimeType, { expectedSize });
-        return res.json({ success: true, ...chunkRes, ...(chunkRes.record ? { file: attachDownloadMeta(chunkRes.record, caller.userId) } : {}) });
+        const chunkIndex = typeof body.chunkIndex === 'number' && body.chunkIndex >= 0 ? body.chunkIndex : undefined;
+        const totalChunks = typeof body.totalChunks === 'number' && body.totalChunks > 0 ? body.totalChunks : undefined;
+        const expectedSha256 = typeof body.expectedSha256 === 'string' ? body.expectedSha256 : undefined;
+        const chunkRes = await appendUploadChunkSafe(caller.userId, String(body.uploadId), validated.safeFilename, buffer, body.isFinal !== false, body.mimeType || validated.mimeType, { expectedSize, chunkIndex, totalChunks, expectedSha256 });
+        return res.json({ success: true, durable: isDurableVaultStorage(), ...chunkRes, ...(chunkRes.record ? { file: attachDownloadMeta(chunkRes.record, caller.userId) } : {}) });
       }
       const record = saveUserFileBuffer(caller.userId, validated.safeFilename, buffer, { mimeType: body.mimeType || validated.mimeType, folder: body.folder });
       emitBackendNotificationSafe({ userId: caller.userId, eventId: `file_up_${record.id}`, category: 'library', eventType: 'upload_completed', title: 'File uploaded', body: `${record.filename} is ready in your Library.`, deepLink: '/?view=gallery', metadata: { fileId: record.id } });
-      return res.status(201).json({ success: true, file: attachDownloadMeta(record, caller.userId) });
-    } catch (err: any) { return res.status(400).json({ error: err?.message || 'File upload failed' }); }
+      return res.status(201).json({ success: true, durable: isDurableVaultStorage(), file: attachDownloadMeta(record, caller.userId) });
+    } catch (err: any) {
+      recordUploadFailure(caller.userId);
+      return res.status(400).json({ error: err?.message || 'File upload failed' });
+    } finally {
+      releaseUploadSlot(caller.userId);
+    }
   });
 
   router.post('/api/files/upload-stream', express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
     if (caller.authType !== 'firebase') return res.status(401).json({ error: 'Sign in required to save uploaded files.' });
-    const rate = checkUploadRateLimit(`stream:${caller.userId}`, 120);
-    if (!rate.allowed) return res.status(429).json({ error: `Too many upload chunks. Retry in ${rate.retryAfterSec}s.` });
+    const abuse = isUploadAbuseBlocked(caller.userId);
+    if (abuse.blocked) return res.status(429).json({ error: `Uploads temporarily paused after repeated failures. Retry in ${abuse.retryAfterSec}s.` });
+    const rate = await checkDistributedUploadRateLimit(caller.userId, 'vault_stream', 120);
+    if (!rate.allowed) return res.status(429).json({ error: `Too many upload chunks. Retry in ${rate.retryAfterSec}s.`, distributed: rate.distributed });
+    if (!acquireUploadSlot(caller.userId, 8)) return res.status(429).json({ error: 'Too many concurrent uploads. Please wait.' });
     try {
       const uploadId = String(req.headers['x-upload-id'] || '');
       const rawFileName = String(req.headers['x-file-name'] || 'upload.bin');
@@ -83,29 +101,48 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
       let buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
       const expectedSizeRaw = Number(req.headers['x-expected-size'] || 0);
       const expectedSize = Number.isFinite(expectedSizeRaw) && expectedSizeRaw > 0 ? expectedSizeRaw : undefined;
-      const chunkIndexRaw = Number(req.headers['x-chunk-index'] || 0);
+      const chunkIndexHeader = req.headers['x-chunk-index'];
+      const chunkIndexRaw = chunkIndexHeader !== undefined ? Number(chunkIndexHeader) : NaN;
       const chunkIndex = Number.isFinite(chunkIndexRaw) && chunkIndexRaw >= 0 ? chunkIndexRaw : undefined;
+      const totalChunksHeader = req.headers['x-chunk-total'];
+      const totalChunksRaw = totalChunksHeader !== undefined ? Number(totalChunksHeader) : NaN;
+      const totalChunks = Number.isFinite(totalChunksRaw) && totalChunksRaw > 0 ? totalChunksRaw : undefined;
+      const expectedSha256 = typeof req.headers['x-expected-sha256'] === 'string' ? req.headers['x-expected-sha256'] : undefined;
       const validated = validateUploadedFile(rawFileName, buf.length, { buffer: buf });
       const rawMimeHeader = String(req.headers['x-file-mime'] || '');
       const mimeType = rawMimeHeader && rawMimeHeader !== 'application/octet-stream'
         ? rawMimeHeader
         : validated.mimeType;
-      const isSingleSvg = (!uploadId || (chunkIndex === 0 && req.headers['x-upload-final'] !== 'false')) &&
-        (mimeType === 'image/svg+xml' || validated.safeFilename.toLowerCase().endsWith('.svg'));
+      const isSingleSvg = !uploadId && (mimeType === 'image/svg+xml' || validated.safeFilename.toLowerCase().endsWith('.svg'));
       if (isSingleSvg) {
         buf = Buffer.from(sanitizeSvgContent(buf.toString('utf8')), 'utf8');
       }
       if (uploadId) {
         const isFinal = req.headers['x-upload-final'] !== 'false';
-        const chunkRes = appendUploadChunk(caller.userId, uploadId, validated.safeFilename, buf, isFinal, mimeType, { expectedSize, chunkIndex });
+        const chunkRes = await appendUploadChunkSafe(caller.userId, uploadId, validated.safeFilename, buf, isFinal, mimeType, {
+          expectedSize,
+          chunkIndex,
+          totalChunks,
+          expectedSha256,
+        });
         return res.json({
           success: true,
+          durable: isDurableVaultStorage(),
           ...chunkRes,
           ...(chunkRes.record ? { file: attachDownloadMeta(chunkRes.record, caller.userId) } : {}),
         });
       }
-      return res.status(201).json({ success: true, file: attachDownloadMeta(saveUserFileBuffer(caller.userId, validated.safeFilename, buf, { mimeType }), caller.userId) });
-    } catch (err: any) { return res.status(400).json({ error: err?.message || 'Streaming upload failed' }); }
+      return res.status(201).json({
+        success: true,
+        durable: isDurableVaultStorage(),
+        file: attachDownloadMeta(saveUserFileBuffer(caller.userId, validated.safeFilename, buf, { mimeType }), caller.userId),
+      });
+    } catch (err: any) {
+      recordUploadFailure(caller.userId);
+      return res.status(400).json({ error: err?.message || 'Streaming upload failed' });
+    } finally {
+      releaseUploadSlot(caller.userId);
+    }
   });
 
   router.post('/api/files/:fileId/preview', async (req, res) => {
@@ -290,6 +327,8 @@ export function createFileRoutes(options: FileRoutesOptions = {}): Router {
   router.post('/api/files/:fileId/signed-url', async (req, res) => {
     const caller = await requireAuthenticatedCaller(req, res, authAdmin);
     if (!caller) return;
+    const rate = await checkDistributedUploadRateLimit(caller.userId, 'vault_sign', 120);
+    if (!rate.allowed) return res.status(429).json({ error: `Too many sign requests. Retry in ${rate.retryAfterSec}s.` });
     const rec = getUserFileRecord(caller.userId, req.params.fileId);
     if (!rec) return res.status(404).json({ error: 'File not found or access denied.' });
     const { token, expiresAt } = mintSignedDownloadToken(caller.userId, rec.id, typeof req.body?.ttlMs === 'number' ? req.body.ttlMs : undefined);

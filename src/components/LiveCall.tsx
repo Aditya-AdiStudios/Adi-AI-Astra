@@ -147,8 +147,8 @@ interface LiveCallProps {
   adiType?: string;
   adiEngine?: "adi_ai" | "gemini" | "puter";
   model?: "auto" | "lite" | "flux" | "flash" | "standard" | "pro" | "codex";
-  liveModelMode?: "live" | "live_deep";
-  onLiveModelModeChange?: (mode: "live" | "live_deep") => void;
+  liveModelMode?: "live" | "live_34" | "live_deep";
+  onLiveModelModeChange?: (mode: "live" | "live_34" | "live_deep") => void;
   children?: React.ReactNode;
 }
 
@@ -255,9 +255,7 @@ function LiveCallComponent({
   >("initializing");
   const [isSearchingWeb, setIsSearchingWeb] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
-  const [verifiedModel, setVerifiedModel] = useState<
-    "gemini-3.8-live" | "gemini-3.8-live-extended-thinking"
-  >("gemini-3.8-live");
+  const [verifiedModel, setVerifiedModel] = useState<string>("gemini-3.8-live");
   const [, setAudioState] = useState<AudioState>("NO_AUDIO");
 
   const isMicrophoneMuted = !isMicOn;
@@ -273,6 +271,7 @@ function LiveCallComponent({
   const memoriesEnabledRef = useRef<boolean>(memoriesEnabled);
   const verifiedModelRef = useRef(verifiedModel);
   const thinkingLevelRef = useRef(thinkingLevel);
+  const liveModelModeRef = useRef(liveModelMode);
   const adiEngineRef = useRef(adiEngine);
   const onUpsertMessageRef = useRef(onUpsertMessage);
   const sessionsRef = useRef(sessions);
@@ -284,6 +283,7 @@ function LiveCallComponent({
   statusRef.current = status;
   verifiedModelRef.current = verifiedModel;
   thinkingLevelRef.current = thinkingLevel;
+  liveModelModeRef.current = liveModelMode;
   adiEngineRef.current = adiEngine;
   onUpsertMessageRef.current = onUpsertMessage;
   sessionsRef.current = sessions;
@@ -430,7 +430,9 @@ function LiveCallComponent({
   const flushOpenAiTurn = useCallback((finalize: boolean = true) => {
     const text = currentAiTurnRef.current.trim();
     if (currentAiMsgIdRef.current && text) {
-      const isDeepLive = thinkingLevelRef.current === "extended";
+      const activeLiveMode = thinkingLevelRef.current === "extended" ? "live_deep" : liveModelModeRef.current;
+      const isDeepLive = activeLiveMode === "live_deep";
+      const isLive34 = activeLiveMode === "live_34";
       recordLiveMessage(
         {
           id: currentAiMsgIdRef.current,
@@ -439,8 +441,12 @@ function LiveCallComponent({
           timestamp: currentAiTimestampRef.current || new Date(),
           isGenerating: !finalize,
           actualModelUsed: verifiedModelRef.current,
-          responseMode: isDeepLive ? "Astra 3.5 Live Deep" : "Astra 3.2 Live",
-          responseModelPublicId: isDeepLive ? "adi-astra-3.5-live-deep" : "adi-astra-3.2-live",
+          responseMode: isDeepLive ? "Astra 3.5 Live Deep" : isLive34 ? "Astra 3.4 Live" : "Astra 3.2 Live",
+          responseModelPublicId: isDeepLive
+            ? "adi-astra-3.5-live-deep"
+            : isLive34
+              ? "adi-astra-3.4-live"
+              : "adi-astra-3.2-live",
           adiEngineUsed: adiEngineRef.current === "gemini" ? "gemini" : "adi_ai",
         },
         finalize
@@ -568,7 +574,11 @@ function LiveCallComponent({
     }
     if (!startChimePlayedRef.current) {
       startChimePlayedRef.current = true;
-      playCallStartSound();
+      const outCtx = outputAudioCtxRef.current;
+      if (outCtx && outCtx.state === "suspended") {
+        outCtx.resume().catch(() => {});
+      }
+      playCallStartSound(outCtx);
     }
   }, []);
 
@@ -903,14 +913,19 @@ function LiveCallComponent({
     const canonicalAdiVoice = normalizeVoiceId(selectedVoice);
     const voiceName = resolveLiveVoiceName(canonicalAdiVoice);
     const langMeta = getLanguageById(selectedLanguage || getUserVoiceLanguageSettings().language);
+    const activeLiveMode = thinkingLevel === "extended" ? "live_deep" : liveModelMode;
     const liveModel =
-      thinkingLevel === "extended"
+      activeLiveMode === "live_deep"
         ? "gemini-3.8-live-extended-thinking"
-        : "gemini-3.8-live";
+        : activeLiveMode === "live_34"
+          ? "gemini-4-live"
+          : "gemini-3.8-live";
     const adiLiveModelId =
-      thinkingLevel === "extended"
+      activeLiveMode === "live_deep"
         ? "adi-astra-3.5-live-deep"
-        : "adi-astra-3.2-live";
+        : activeLiveMode === "live_34"
+          ? "adi-astra-3.4-live"
+          : "adi-astra-3.2-live";
     const wsUrl = resolveWsUrl(
       `/live?voice=${encodeURIComponent(
         voiceName
@@ -919,7 +934,7 @@ function LiveCallComponent({
       )}&adiModel=${encodeURIComponent(adiLiveModelId)}&engine=${encodeURIComponent(
         adiEngine === "gemini" ? "gemini" : "adi_ai"
       )}&thinkingLevel=${encodeURIComponent(
-        thinkingLevel
+        activeLiveMode === "live_34" ? "live_34" : thinkingLevel
       )}&language=${encodeURIComponent(langMeta.id)}&languageCode=${encodeURIComponent(
         langMeta.bcp47
       )}&languageScript=${encodeURIComponent(langMeta.script)}`
@@ -1059,7 +1074,9 @@ function LiveCallComponent({
           );
           const trimmedAi = currentAiTurnRef.current.trim();
           if (trimmedAi) {
-            const isDeepLive = thinkingLevelRef.current === "extended";
+            const activeLiveMode = thinkingLevelRef.current === "extended" ? "live_deep" : liveModelModeRef.current;
+            const isDeepLive = activeLiveMode === "live_deep";
+            const isLive34 = activeLiveMode === "live_34";
             recordLiveMessage(
               {
                 id: currentAiMsgIdRef.current,
@@ -1068,8 +1085,12 @@ function LiveCallComponent({
                 timestamp: currentAiTimestampRef.current || new Date(),
                 isGenerating: true,
                 actualModelUsed: verifiedModelRef.current,
-                responseMode: isDeepLive ? "Astra 3.5 Live Deep" : "Astra 3.2 Live",
-                responseModelPublicId: isDeepLive ? "adi-astra-3.5-live-deep" : "adi-astra-3.2-live",
+                responseMode: isDeepLive ? "Astra 3.5 Live Deep" : isLive34 ? "Astra 3.4 Live" : "Astra 3.2 Live",
+                responseModelPublicId: isDeepLive
+                  ? "adi-astra-3.5-live-deep"
+                  : isLive34
+                    ? "adi-astra-3.4-live"
+                    : "adi-astra-3.2-live",
                 adiEngineUsed: adiEngineRef.current === "gemini" ? "gemini" : "adi_ai",
               },
               false
@@ -1690,7 +1711,7 @@ function LiveCallComponent({
 
   useEffect(() => {
     isTerminatedRef.current = false;
-    lastLiveConfigKeyRef.current = `${selectedVoice}|${selectedLanguage}|${thinkingLevel}`;
+    lastLiveConfigKeyRef.current = `${selectedVoice}|${selectedLanguage}|${thinkingLevel}|${liveModelMode}`;
     startMedia();
     return () => {
       stopAll();
@@ -1698,13 +1719,13 @@ function LiveCallComponent({
   }, []);
 
   useEffect(() => {
-    const nextKey = `${selectedVoice}|${selectedLanguage}|${thinkingLevel}`;
+    const nextKey = `${selectedVoice}|${selectedLanguage}|${thinkingLevel}|${liveModelMode}`;
     if (!lastLiveConfigKeyRef.current || lastLiveConfigKeyRef.current === nextKey) return;
     lastLiveConfigKeyRef.current = nextKey;
     if (!isTerminatedRef.current && wsRef.current) {
       connectLiveAPI(false);
     }
-  }, [selectedVoice, selectedLanguage, thinkingLevel]);
+  }, [selectedVoice, selectedLanguage, thinkingLevel, liveModelMode]);
 
   const handleToggleMic = () => {
     const nextState = !isMicOn;
@@ -2269,12 +2290,16 @@ function LiveCallComponent({
                         <p className="text-sm font-semibold">2. Thinking Levels</p>
                         <p className="text-xs opacity-70">
                           {adiEngine !== "gemini"
-                            ? thinkingLevel === "standard"
-                              ? "Fast (Adi Astra 3.2 Live)"
-                              : "Deep (Adi Astra 3.5 Live Deep)"
-                            : thinkingLevel === "standard"
-                              ? "Fast (Gemini Live)"
-                              : "High (Gemini Live Deep)"}
+                            ? thinkingLevel === "extended"
+                              ? "Deep (Adi Astra 3.5 Live Deep)"
+                              : liveModelMode === "live_34"
+                                ? "Combined (Adi Astra 3.4 Live)"
+                                : "Fast (Adi Astra 3.2 Live)"
+                            : thinkingLevel === "extended"
+                              ? "High (Gemini Live Deep)"
+                              : liveModelMode === "live_34"
+                                ? "Gemini 4 Live"
+                                : "Fast (Gemini Live)"}
                         </p>
                       </div>
                     </div>
@@ -2480,8 +2505,8 @@ function LiveCallComponent({
                       onLiveModelModeChange?.("live");
                       setActiveSettingsTab("menu");
                     }}
-                    className={`w-full p-4 rounded-2xl border text-left flex items-start justify-between transition-all cursor-pointer ${
-                      thinkingLevel === "standard"
+                      className={`w-full p-4 rounded-2xl border text-left flex items-start justify-between transition-all cursor-pointer ${
+                      thinkingLevel === "standard" && liveModelMode !== "live_34"
                         ? "bg-blue-500/15 border-blue-500/50"
                         : isDarkMode
                           ? "bg-white/5 hover:bg-white/10 border-white/10"
@@ -2499,7 +2524,38 @@ function LiveCallComponent({
                         Ultra-low latency duplex voice &amp; live camera replies.
                       </p>
                     </div>
-                    {thinkingLevel === "standard" && <Check className="w-5 h-5 text-blue-500 shrink-0 mt-0.5" />}
+                    {thinkingLevel === "standard" && liveModelMode !== "live_34" && <Check className="w-5 h-5 text-blue-500 shrink-0 mt-0.5" />}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setThinkingLevel("standard");
+                      onLiveModelModeChange?.("live_34");
+                      setActiveSettingsTab("menu");
+                    }}
+                    className={`w-full p-4 rounded-2xl border text-left flex items-start justify-between transition-all cursor-pointer ${
+                      thinkingLevel === "standard" && liveModelMode === "live_34"
+                        ? "bg-indigo-500/15 border-indigo-500/50"
+                        : isDarkMode
+                          ? "bg-white/5 hover:bg-white/10 border-white/10"
+                          : "bg-slate-50 hover:bg-slate-100 border-slate-200"
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold">Next-Gen Live</span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white">
+                          {adiEngine !== "gemini" ? "Adi Astra 3.4 Live" : "Gemini 4 Live"}
+                        </span>
+                      </div>
+                      <p className="text-xs opacity-75 mt-1">
+                        {adiEngine !== "gemini"
+                          ? "Combined live LLM models with custom real-time engineering."
+                          : "Gemini 4 Live with Live 1 & Live Duplex 1 fallback."}
+                      </p>
+                    </div>
+                    {thinkingLevel === "standard" && liveModelMode === "live_34" && <Check className="w-5 h-5 text-indigo-500 shrink-0 mt-0.5" />}
                   </button>
 
                   <button

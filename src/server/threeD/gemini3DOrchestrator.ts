@@ -4,10 +4,9 @@ import { classifyObjectCategory, getCategoryTemplateDefinition } from "./tools/a
 import type { Gemini3DSpec, ThreeDGenerationMode, ThreeDQualityLevel } from "./types.js";
 
 const ANALYZER_CANDIDATE_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
-  "gemini-3.1-flash-lite",
+  "gemini-helium",
   "gemini-4-hydrogen",
+  "gemini-3-flash-preview",
 ];
 
 const SPEC_RESPONSE_SCHEMA = {
@@ -161,28 +160,25 @@ ${isHighDetail ? "- Emphasize fine mechanical bevels, panel seams, surface grain
   const tStart = Date.now();
   for (const modelName of ANALYZER_CANDIDATE_MODELS) {
     if (isModelExhausted(modelName)) continue;
-    if (Date.now() - tStart > 20000) break;
+    if (Date.now() - tStart > 32000) break;
 
     try {
-      const isGemini4 = modelName.startsWith("gemini-4-");
-      const isFlashLite31 = modelName === "gemini-3.1-flash-lite";
+      const isGemini4OrHelium = modelName.startsWith("gemini-4") || modelName === "gemini-helium";
       const response: any = await Promise.race([
         ai.models.generateContent({
           model: modelName,
           contents: [{ role: "user", parts }],
           config: {
             systemInstruction,
-            ...(isGemini4
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : isFlashLite31
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }, temperature: 0.3 }
-              : { temperature: 0.3 }),
+            ...(isGemini4OrHelium
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+              : { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM }, temperature: 0.3 }),
             responseMimeType: "application/json",
             responseSchema: SPEC_RESPONSE_SCHEMA,
           },
         }),
         new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`Gemini 3D analysis timeout (${modelName})`)), 14000)
+          setTimeout(() => reject(new Error(`Gemini 3D analysis timeout (${modelName})`)), 18000)
         ),
       ]);
 

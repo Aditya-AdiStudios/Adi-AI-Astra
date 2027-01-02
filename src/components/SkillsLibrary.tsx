@@ -11,13 +11,14 @@ import {
 import {
   SKILL_CATEGORY_LABELS,
   SKILL_LIMITS,
+  SKILL_SYSTEM_VERSION,
   type SkillCategory,
   type SkillDefinition,
   type SkillExecutionRecord,
   type SkillPreferences,
   type SkillToolPermission,
 } from "../types/skills";
-import { getAllSkills } from "../skills/registry";
+import { getAllSkills, getSkillSubCategories } from "../skills/registry";
 import { resolveRuntimeCapabilities } from "../services/capabilityResolver";
 import {
   clearSkillExecutionHistory,
@@ -47,6 +48,7 @@ export type SkillLibraryFilter =
   | "all"
   | "enabled"
   | "disabled"
+  | "new_v3"
   | "builtin"
   | "imported"
   | "custom";
@@ -56,6 +58,7 @@ export type SkillLibrarySort = "recommended" | "alphabetical" | "recently_used" 
 export interface SkillFilterOptions {
   query: string;
   category: SkillCategoryTabValue;
+  subCategory?: string;
   filter: SkillLibraryFilter;
   sort: SkillLibrarySort;
   disabledIds: ReadonlySet<string>;
@@ -72,11 +75,14 @@ export function filterAndSortSkills(
   opts: SkillFilterOptions
 ): SkillDefinition[] {
   const q = (opts.query || "").trim().toLowerCase();
+  const sub = (opts.subCategory || "").trim().toLowerCase();
   const filtered = skills.filter((s) => {
     if (opts.category !== "all" && s.category !== opts.category) return false;
+    if (sub && sub !== "all" && (s.subCategory || "").toLowerCase() !== sub) return false;
     const isEnabled = !opts.disabledIds.has(s.id);
     if (opts.filter === "enabled" && !isEnabled) return false;
     if (opts.filter === "disabled" && isEnabled) return false;
+    if (opts.filter === "new_v3" && !s.isNewV3) return false;
     if (opts.filter === "builtin" && s.source !== "builtin") return false;
     if (opts.filter === "imported" && s.source !== "imported") return false;
     if (opts.filter === "custom" && s.source !== "custom" && s.category !== "custom") return false;
@@ -88,12 +94,15 @@ export function filterAndSortSkills(
     ]
       .join(" ")
       .toLowerCase();
+    const domainText = (s.knowledgeDomains || []).join(" ").toLowerCase();
     return (
       s.name.toLowerCase().includes(q) ||
       s.shortDescription.toLowerCase().includes(q) ||
       s.description.toLowerCase().includes(q) ||
+      (s.subCategory || "").toLowerCase().includes(q) ||
       SKILL_CATEGORY_LABELS[s.category].toLowerCase().includes(q) ||
       s.keywords.some((k) => k.toLowerCase().includes(q)) ||
+      domainText.includes(q) ||
       capText.includes(q)
     );
   });
@@ -118,6 +127,9 @@ export function filterAndSortSkills(
         const aPref = opts.preferredCategories?.has(a.category) ? 1 : 0;
         const bPref = opts.preferredCategories?.has(b.category) ? 1 : 0;
         if (bPref !== aPref) return bPref - aPref;
+        const aFeat = a.featured ? 1 : 0;
+        const bFeat = b.featured ? 1 : 0;
+        if (bFeat !== aFeat) return bFeat - aFeat;
         const aRecent = opts.lastUsedMap.get(a.id) ? 1 : 0;
         const bRecent = opts.lastUsedMap.get(b.id) ? 1 : 0;
         if (bRecent !== aRecent) return bRecent - aRecent;
@@ -127,15 +139,6 @@ export function filterAndSortSkills(
   });
   return sorted;
 }
-
-const FEATURED_SKILL_IDS = new Set([
-  "adi-astra-codex",
-  "adi-astra-research",
-  "adi-web-developer",
-  "adi-multilingual",
-  "adi-image-director",
-  "adi-document-expert",
-]);
 
 interface SkillsLibraryProps {
   isOpen: boolean;
@@ -164,6 +167,7 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
   );
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryTab, setCategoryTab] = useState<SkillCategoryTabValue>("all");
+  const [subCategoryFilter, setSubCategoryFilter] = useState<string>("all");
   const [filter, setFilter] = useState<SkillLibraryFilter>("all");
   const [sort, setSort] = useState<SkillLibrarySort>("recommended");
   const [inspectedSkill, setInspectedSkill] = useState<SkillDefinition | null>(null);
@@ -224,6 +228,15 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
     return new Set<SkillCategory>(top);
   }, [allSkills, history]);
 
+  const availableSubCategories = useMemo(
+    () =>
+      getSkillSubCategories(
+        categoryTab === "all" ? undefined : categoryTab,
+        customSkills
+      ),
+    [categoryTab, customSkills]
+  );
+
   const liveCapabilityReport = useMemo(() => {
     return resolveRuntimeCapabilities({
       engine: activeEngine,
@@ -255,17 +268,33 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
       filterAndSortSkills(allSkills, {
         query: searchQuery,
         category: categoryTab,
+        subCategory: subCategoryFilter,
         filter,
         sort,
         disabledIds: disabledSet,
         lastUsedMap,
         preferredCategories,
       }),
-    [allSkills, searchQuery, categoryTab, filter, sort, disabledSet, lastUsedMap, preferredCategories]
+    [
+      allSkills,
+      searchQuery,
+      categoryTab,
+      subCategoryFilter,
+      filter,
+      sort,
+      disabledSet,
+      lastUsedMap,
+      preferredCategories,
+    ]
+  );
+
+  const newV3Skills = useMemo(
+    () => allSkills.filter((s) => s.isNewV3),
+    [allSkills]
   );
 
   const featuredSkills = useMemo(
-    () => allSkills.filter((s) => FEATURED_SKILL_IDS.has(s.id)),
+    () => allSkills.filter((s) => s.featured && !s.isNewV3),
     [allSkills]
   );
 
@@ -278,7 +307,7 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
 
   const recommendedSkills = useMemo(() => {
     return allSkills
-      .filter((s) => !disabledSet.has(s.id) && (preferredCategories.has(s.category) || FEATURED_SKILL_IDS.has(s.id)))
+      .filter((s) => !disabledSet.has(s.id) && (preferredCategories.has(s.category) || s.featured))
       .filter((s) => !lastUsedMap.has(s.id))
       .slice(0, 4);
   }, [allSkills, disabledSet, preferredCategories, lastUsedMap]);
@@ -330,6 +359,7 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
   const resetFilters = () => {
     setSearchQuery("");
     setCategoryTab("all");
+    setSubCategoryFilter("all");
     setFilter("all");
     setSort("recommended");
   };
@@ -388,12 +418,12 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
         <div className={`px-4 sm:px-6 py-4 border-b shrink-0 space-y-3 ${headerSurface}`}>
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="p-1.5 rounded-xl bg-gradient-to-br from-blue-600 to-pink-500 text-white shrink-0">
                   <Sparkles className="w-4 h-4" />
                 </span>
                 <h2 className="text-base sm:text-lg font-bold tracking-tight truncate">
-                  Adi Astra Skills Library
+                  Adi Astra Skills {SKILL_SYSTEM_VERSION.split(".")[0]}.0 Library
                 </h2>
                 <span
                   className={`text-[10px] font-bold px-2 py-0.5 rounded-md hidden sm:inline ${
@@ -404,8 +434,7 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
                 </span>
               </div>
               <p className={`text-xs mt-1 leading-relaxed ${mutedText}`}>
-                Enabled skills are available to Adi AI when relevant. Adi AI automatically selects
-                suitable skills for your request.
+                Domain-expert skills with progressive knowledge loading and collaborative routing.
               </p>
             </div>
 
@@ -471,21 +500,37 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
           {section === "discover" && (
             <>
-              <section className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold">Featured Skills</h3>
-                  <button
-                    type="button"
-                    onClick={() => setSection("all")}
-                    className="text-xs font-semibold text-blue-500 hover:underline cursor-pointer"
-                  >
-                    Browse all {allSkills.length} →
-                  </button>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                  {featuredSkills.map(renderCard)}
-                </div>
-              </section>
+              {newV3Skills.length > 0 && (
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold">New in Skills 3.0</h3>
+                      <p className={`text-xs ${mutedText}`}>
+                        10 specialist domain experts with deep modular knowledge packs.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSection("all")}
+                      className="text-xs font-semibold text-blue-500 hover:underline cursor-pointer shrink-0"
+                    >
+                      Browse all {allSkills.length} →
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                    {newV3Skills.map(renderCard)}
+                  </div>
+                </section>
+              )}
+
+              {featuredSkills.length > 0 && (
+                <section className="space-y-3">
+                  <h3 className="text-sm font-bold">Core Featured Skills</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                    {featuredSkills.map(renderCard)}
+                  </div>
+                </section>
+              )}
 
               {recentlyUsedSkills.length > 0 && (
                 <section className="space-y-3">
@@ -514,13 +559,16 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
             <div className="space-y-4">
               <SkillCategoryTabs
                 activeCategory={categoryTab}
-                onChange={setCategoryTab}
+                onChange={(next) => {
+                  setCategoryTab(next);
+                  setSubCategoryFilter("all");
+                }}
                 counts={categoryCounts}
                 isDarkMode={isDarkMode}
               />
 
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                <div className="relative sm:col-span-6">
+                <div className="relative sm:col-span-5">
                   <Search
                     className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${mutedText}`}
                   />
@@ -528,33 +576,47 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search name, description, keywords, or capabilities..."
+                    placeholder="Search name, domain, keywords, or capabilities..."
                     className={`w-full rounded-xl border pl-9 pr-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${inputBg}`}
                   />
                 </div>
                 <select
+                  value={subCategoryFilter}
+                  onChange={(e) => setSubCategoryFilter(e.target.value)}
+                  aria-label="Filter by subcategory"
+                  className={`sm:col-span-3 rounded-xl border px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${inputBg}`}
+                >
+                  <option value="all">All specialties</option>
+                  {availableSubCategories.map((sub) => (
+                    <option key={sub} value={sub}>
+                      {sub}
+                    </option>
+                  ))}
+                </select>
+                <select
                   value={filter}
                   onChange={(e) => setFilter(e.target.value as SkillLibraryFilter)}
                   aria-label="Filter skills"
-                  className={`sm:col-span-3 rounded-xl border px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${inputBg}`}
+                  className={`sm:col-span-2 rounded-xl border px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${inputBg}`}
                 >
-                  <option value="all">All statuses &amp; sources</option>
-                  <option value="enabled">Enabled only</option>
-                  <option value="disabled">Disabled only</option>
-                  <option value="builtin">Built-in only</option>
-                  <option value="imported">Imported only</option>
-                  <option value="custom">Custom only</option>
+                  <option value="all">All sources</option>
+                  <option value="new_v3">New in 3.0</option>
+                  <option value="enabled">Enabled</option>
+                  <option value="disabled">Disabled</option>
+                  <option value="builtin">Built-in</option>
+                  <option value="imported">Imported</option>
+                  <option value="custom">Custom</option>
                 </select>
                 <select
                   value={sort}
                   onChange={(e) => setSort(e.target.value as SkillLibrarySort)}
                   aria-label="Sort skills"
-                  className={`sm:col-span-3 rounded-xl border px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${inputBg}`}
+                  className={`sm:col-span-2 rounded-xl border px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500/40 ${inputBg}`}
                 >
-                  <option value="recommended">Sort: Recommended</option>
-                  <option value="alphabetical">Sort: Alphabetical</option>
-                  <option value="recently_used">Sort: Recently used</option>
-                  <option value="category">Sort: Category</option>
+                  <option value="recommended">Recommended</option>
+                  <option value="alphabetical">A–Z</option>
+                  <option value="recently_used">Recent</option>
+                  <option value="category">Category</option>
                 </select>
               </div>
 
@@ -568,7 +630,7 @@ export const SkillsLibrary: React.FC<SkillsLibraryProps> = ({
                 >
                   <p className={`text-sm font-semibold`}>No skills match your filters.</p>
                   <p className={`text-xs ${mutedText}`}>
-                    Try clearing your search or resetting the category and status filters.
+                    Try clearing your search or resetting the category and specialty filters.
                   </p>
                   <button
                     type="button"

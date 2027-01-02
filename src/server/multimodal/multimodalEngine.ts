@@ -713,7 +713,7 @@ export async function analyzeAudioWithGemini(params: {
       : `Analyze this audio${langNote}: provide speaker tone/context, key topics discussed, and accurate transcript.`);
 
   let lastErr: any;
-  for (const model of ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]) {
+  for (const model of ["gemini-transcribe-1", "gemini-3.5-transcribe", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]) {
     try {
       const resp = await ai.models.generateContent({
         model,

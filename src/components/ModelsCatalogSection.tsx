@@ -463,10 +463,10 @@ export const ModelsCatalogSection: React.FC<ModelsCatalogSectionProps> = ({
                   <td className="py-3 text-pink-400 font-semibold">Coming Soon (Not yet routable)</td>
                 </tr>
                 <tr>
-                  <td className={`py-3 pr-4 font-semibold ${titleText}`}>Live Call (3.2 Live / 3.5 Live Deep)</td>
+                  <td className={`py-3 pr-4 font-semibold ${titleText}`}>Live Call (3.2 / 3.4 / 3.5 Deep)</td>
                   <td className={`py-3 pr-4 ${dimText}`}>Real-time duplex voice &amp; live camera calls</td>
-                  <td className={`py-3 pr-4 ${dimText}`}>Adi Astra 3.5 Live Deep</td>
-                  <td className={`py-3 ${dimText}`}>Real-time audio/video streaming</td>
+                  <td className={`py-3 pr-4 ${dimText}`}>Adi Astra 3.4 Live &amp; 3.5 Live Deep</td>
+                  <td className={`py-3 ${dimText}`}>Real-time audio/video streaming with automatic failover</td>
                 </tr>
                 <tr>
                   <td className={`py-3 pr-4 font-semibold ${titleText}`}>Specialized Suite (5 models)</td>

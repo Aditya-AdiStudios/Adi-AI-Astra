@@ -1,6 +1,7 @@
 import { ref as storageRef, uploadBytesResumable, getDownloadURL } from "firebase/storage";
 import { storage, auth, ensureFirebaseAuth } from "./firebase";
-import { cacheMediaBlob, cacheMediaBlobDeduped, getCachedMediaBlob } from "./indexedDBCache";
+import { cacheMediaBlob, cacheMediaBlobDeduped, getCachedMediaBlob, markMediaSyncStatus } from "./indexedDBCache";
+import { classifyMediaKind } from "./storageAuditCore";
 import {
   dataUrlToBlobFast,
   downscaleImageToBlob,
@@ -31,6 +32,9 @@ import {
   logAttachmentEvent,
   registerOriginalBlob,
   resolveAccurateMime,
+  resolveAttachmentForAI,
+  type AttachmentAiProvider,
+  type ResolveAttachmentForAIResult,
 } from "./attachmentPipeline";
 
 export interface UploadMediaOptions {
@@ -305,12 +309,27 @@ export async function uploadMediaFile(
   try {
     const stored = await cacheMediaBlobDeduped(activeBlob, {
       mimeType,
+      mediaKind: classifyMediaKind(mimeType),
+      syncStatus: "unsynced",
       width: finalWidth,
       height: finalHeight,
       thumbnailBlob: thumbBlob,
     });
     mediaId = stored.mediaId; // canonical `sha256:<hex>`
     localRef = stored.ref; // lightweight `idb-media:sha256:<hex>`
+    if (stored.error) {
+      logAttachmentEvent(
+        {
+          attachmentId: options.attachmentId || mediaId,
+          fileName: options.fileName,
+          mimeType,
+          originalSize: activeBlob.size,
+          uploadStage: "indexeddb_cache",
+          failureReason: stored.error,
+        },
+        "warn"
+      );
+    }
     storageProvider = "indexeddb";
     if (options.onProgress) options.onProgress(40);
   } catch (cacheErr) {
@@ -367,11 +386,7 @@ export async function uploadMediaFile(
         storagePath = supaResult.storagePath || storagePath;
         storageProvider = "supabase";
         remoteUploaded = true;
-        cacheMediaBlobDeduped(activeBlob, {
-          mimeType,
-          downloadURL: supaResult.publicUrl,
-          skipEviction: true,
-        }).catch(() => {});
+        markMediaSyncStatus(mediaId, "synced", { downloadURL: supaResult.publicUrl }).catch(() => {});
       }
     }
 
@@ -396,15 +411,16 @@ export async function uploadMediaFile(
             storagePath = chunkedRes.storagePath;
             uploadedFileId = chunkedRes.fileId || undefined;
             storageProvider = "server_vault";
-            remoteUploaded = true;
-            cacheMediaBlobDeduped(activeBlob, {
-              mimeType,
-              downloadURL: chunkedRes.downloadURL,
-              alias: uploadedFileId,
-              skipEviction: true,
-            }).catch(() => {});
+            // Only mark as durably cloud-ready when backend confirms durable storage (not os.tmpdir())
+            remoteUploaded = chunkedRes.durable !== false;
+            if (remoteUploaded) {
+              markMediaSyncStatus(mediaId, "synced", { downloadURL: chunkedRes.downloadURL }).catch(() => {});
+            } else {
+              markMediaSyncStatus(mediaId, "local_only").catch(() => {});
+            }
           } catch (chunkErr: any) {
             if (chunkErr?.name === "AbortError") throw chunkErr;
+            markMediaSyncStatus(mediaId, "failed", { lastError: chunkErr?.message || String(chunkErr) }).catch(() => {});
             logAttachmentEvent(
               {
                 attachmentId: options.attachmentId || mediaId,
@@ -420,7 +436,6 @@ export async function uploadMediaFile(
           }
         }
 
-        // Small image fallback to /api/media/save (preserves Gallery persistence), then chunked vault
         if (!remoteUploaded && activeBlob.size <= 2.5 * 1024 * 1024) {
           try {
             const serverRes = await uploadViaBackendProxy(activeBlob, fileName, uid, type, options.model, (pct) => {
@@ -431,13 +446,10 @@ export async function uploadMediaFile(
               storagePath = serverRes.storagePath || storagePath;
               storageProvider = "server_vault";
               remoteUploaded = true;
-              cacheMediaBlobDeduped(activeBlob, {
-                mimeType,
-                downloadURL: serverRes.downloadURL,
-                skipEviction: true,
-              }).catch(() => {});
+              markMediaSyncStatus(mediaId, "synced", { downloadURL: serverRes.downloadURL }).catch(() => {});
             }
           } catch (proxyErr: any) {
+            markMediaSyncStatus(mediaId, "failed", { lastError: proxyErr?.message || String(proxyErr) }).catch(() => {});
             logAttachmentEvent(
               {
                 attachmentId: options.attachmentId || mediaId,
@@ -455,7 +467,8 @@ export async function uploadMediaFile(
       }
     }
   } catch (supaErr: any) {
-    if (supaErr?.name === "AbortError") throw supaErr;
+    if (supaErr?.name === "AbortError" || supaErr?.__uploadRejected) throw supaErr;
+    markMediaSyncStatus(mediaId, "failed", { lastError: supaErr?.message || String(supaErr) }).catch(() => {});
     logAttachmentEvent(
       {
         attachmentId: options.attachmentId || mediaId,
@@ -470,6 +483,10 @@ export async function uploadMediaFile(
   }
 
   if (options.onProgress) options.onProgress(100);
+
+  if (!remoteUploaded && storageProvider === "indexeddb") {
+    markMediaSyncStatus(mediaId, "local_only").catch(() => {});
+  }
 
   const finalUploadStatus: MediaMetadata["uploadStatus"] = remoteUploaded ? "ready" : "local_only";
 
@@ -739,46 +756,61 @@ export async function getMediaBase64ForGemini(
     if (String(e?.message || "").includes("Blocked unsafe binary")) throw e;
   }
 
-  // 3. Direct fetch (blob:, Supabase/HTTP URLs, or internal authenticated vault endpoints)
+  // 3. Direct fetch (blob:, Supabase/HTTP URLs, internal vault endpoints, or bare Supabase storagePath)
   const isRemoteHttp = urlOrMediaId.startsWith("http://") || urlOrMediaId.startsWith("https://");
-  if (
-    urlOrMediaId.startsWith("blob:") ||
-    isRemoteHttp ||
-    urlOrMediaId.startsWith("/")
-  ) {
-    const tryFetch = async (targetUrl: string) => {
-      const fetchUrl = targetUrl.startsWith("/") ? resolveApiUrl(targetUrl) : targetUrl;
-      const isInternalApi =
-        targetUrl.startsWith("/api/media/") ||
-        targetUrl.startsWith("/api/files/") ||
-        fetchUrl.includes("/api/media/") ||
-        fetchUrl.includes("/api/files/");
+  const isBareSupabasePath =
+    !isRemoteHttp &&
+    !urlOrMediaId.startsWith("/") &&
+    !urlOrMediaId.startsWith("blob:") &&
+    !urlOrMediaId.startsWith("idb-") &&
+    !urlOrMediaId.startsWith("local-att:") &&
+    !urlOrMediaId.startsWith("data:") &&
+    !urlOrMediaId.startsWith("users/") &&
+    urlOrMediaId.includes("/");
+  const candidateStoragePath =
+    hintMeta?.storagePath &&
+    !hintMeta.storagePath.startsWith("users/") &&
+    !hintMeta.storagePath.startsWith("memory-only") &&
+    !hintMeta.storagePath.startsWith("inline-data")
+      ? hintMeta.storagePath
+      : isBareSupabasePath
+      ? urlOrMediaId
+      : "";
 
-      const headers: Record<string, string> = {};
-      if (isInternalApi) {
-        try {
-          const token = await getSignedInIdToken();
-          if (token) headers["Authorization"] = `Bearer ${token}`;
-        } catch {}
-      }
+  const tryFetch = async (targetUrl: string) => {
+    const fetchUrl = targetUrl.startsWith("/") ? resolveApiUrl(targetUrl) : targetUrl;
+    const isInternalApi =
+      targetUrl.startsWith("/api/media/") ||
+      targetUrl.startsWith("/api/files/") ||
+      fetchUrl.includes("/api/media/") ||
+      fetchUrl.includes("/api/files/");
 
-      const res = await fetch(fetchUrl, Object.keys(headers).length > 0 ? { headers } : undefined);
-      if (!res.ok) return null;
-      const blob = await res.blob();
-      if (!blob || blob.size <= 0) return null;
+    const headers: Record<string, string> = {};
+    if (isInternalApi) {
+      try {
+        const token = await getSignedInIdToken();
+        if (token) headers["Authorization"] = `Bearer ${token}`;
+      } catch {}
+    }
 
-      const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim() || "";
-      const encoded = await encodeValidatedBlob(blob, hintMeta?.mimeType || blob.type || headerMime, hintMeta?.fileName);
-      if (!encoded) return null;
+    const res = await fetch(fetchUrl, Object.keys(headers).length > 0 ? { headers } : undefined);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size <= 0) return null;
 
-      // Cache in IndexedDB (deduped by SHA-256) for subsequent visits if not already blob
-      if (!urlOrMediaId.startsWith("blob:")) {
-        const alias = urlOrMediaId.split("/").pop()?.split("?")[0];
-        cacheMediaBlobDeduped(blob, { mimeType: encoded.mimeType, downloadURL: urlOrMediaId, alias }).catch(() => {});
-      }
-      return encoded;
-    };
+    const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim() || "";
+    const encoded = await encodeValidatedBlob(blob, hintMeta?.mimeType || blob.type || headerMime, hintMeta?.fileName);
+    if (!encoded) return null;
 
+    // Cache in IndexedDB (deduped by SHA-256) for subsequent visits if not already blob
+    if (!targetUrl.startsWith("blob:")) {
+      const alias = targetUrl.split("/").pop()?.split("?")[0];
+      cacheMediaBlobDeduped(blob, { mimeType: encoded.mimeType, downloadURL: urlOrMediaId, alias }).catch(() => {});
+    }
+    return encoded;
+  };
+
+  if (urlOrMediaId.startsWith("blob:") || isRemoteHttp || urlOrMediaId.startsWith("/")) {
     try {
       const direct = await tryFetch(urlOrMediaId);
       if (direct && direct.data) return direct;
@@ -794,66 +826,78 @@ export async function getMediaBase64ForGemini(
       );
       if (String(fetchErr?.message || "").includes("Blocked unsafe binary")) throw fetchErr;
     }
+  }
 
-    // Auto-resign expired Supabase signed URLs using storagePath
-    if (
-      hintMeta?.storagePath &&
-      !hintMeta.storagePath.startsWith("users/") &&
-      !hintMeta.storagePath.startsWith("memory-only") &&
-      !hintMeta.storagePath.startsWith("inline-data") &&
-      isUserSignedInForStorage()
-    ) {
-      try {
-        const token = await getSignedInIdToken();
-        if (token) {
-          const signRes = await fetch(resolveApiUrl("/api/supabase/bridge/media/sign"), {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ storagePath: hintMeta.storagePath, expiresInSeconds: 3600 }),
-          });
-          if (signRes.ok) {
-            const signJson = await signRes.json();
-            if (signJson?.signedUrl) {
-              const resigned = await tryFetch(signJson.signedUrl);
-              if (resigned && resigned.data) return resigned;
-            }
+  // Auto-resign expired Supabase signed URLs or resolve bare Supabase storagePath
+  if (candidateStoragePath && isUserSignedInForStorage()) {
+    try {
+      const token = await getSignedInIdToken();
+      if (token) {
+        const signRes = await fetch(resolveApiUrl("/api/supabase/bridge/media/sign"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ storagePath: candidateStoragePath, expiresInSeconds: 3600 }),
+        });
+        if (signRes.ok) {
+          const signJson = await signRes.json();
+          if (signJson?.signedUrl) {
+            const resigned = await tryFetch(signJson.signedUrl);
+            if (resigned && resigned.data) return resigned;
           }
         }
-      } catch (signErr: any) {
-        logAttachmentEvent(
-          {
-            attachmentId: hintMeta?.attachmentId || "resign",
-            fileName: hintMeta?.fileName,
-            extractionStage: "supabase_resign",
-            failureReason: signErr?.message || String(signErr),
-          },
-          "warn"
-        );
       }
+    } catch (signErr: any) {
+      logAttachmentEvent(
+        {
+          attachmentId: hintMeta?.attachmentId || "resign",
+          fileName: hintMeta?.fileName,
+          extractionStage: "supabase_resign",
+          failureReason: signErr?.message || String(signErr),
+        },
+        "warn"
+      );
     }
+  }
 
-    if (isRemoteHttp && typeof window !== "undefined") {
-      try {
-        const proxied = await tryFetch(resolveApiUrl(`/api/image/proxy?url=${encodeURIComponent(urlOrMediaId)}`));
-        if (proxied && proxied.data) return proxied;
-      } catch (proxyErr: any) {
-        logAttachmentEvent(
-          {
-            attachmentId: hintMeta?.attachmentId || "proxy_fetch",
-            fileName: hintMeta?.fileName,
-            extractionStage: "proxy_fetch",
-            failureReason: proxyErr?.message || String(proxyErr),
-          },
-          "warn"
-        );
-      }
+  if (isRemoteHttp && typeof window !== "undefined") {
+    try {
+      const proxied = await tryFetch(resolveApiUrl(`/api/image/proxy?url=${encodeURIComponent(urlOrMediaId)}`));
+      if (proxied && proxied.data) return proxied;
+    } catch (proxyErr: any) {
+      logAttachmentEvent(
+        {
+          attachmentId: hintMeta?.attachmentId || "proxy_fetch",
+          fileName: hintMeta?.fileName,
+          extractionStage: "proxy_fetch",
+          failureReason: proxyErr?.message || String(proxyErr),
+        },
+        "warn"
+      );
     }
   }
 
   return null;
+}
+
+/**
+ * Authoritative central attachment resolver wired to Adi AI storage backends
+ * (ephemeral registry, IndexedDB cache, Supabase signed URL auto-resign, and backend vault).
+ * Every AI provider path (Gemini, Puter, AMAI normal & resume, Title generation) routes here.
+ */
+export async function resolveVerifiedAttachment(
+  input: string | File | Blob,
+  hintMeta?: { fileName?: string; mimeType?: string; attachmentId?: string; storagePath?: string },
+  options?: { provider?: AttachmentAiProvider; maxBytes?: number; enforceProviderMime?: boolean }
+): Promise<ResolveAttachmentForAIResult> {
+  return resolveAttachmentForAI(input, hintMeta, {
+    provider: options?.provider ?? "generic",
+    maxBytes: options?.maxBytes,
+    enforceProviderMime: options?.enforceProviderMime,
+    fetchBase64: (ref, meta) => getMediaBase64ForGemini(ref, meta),
+  });
 }
 
 /**

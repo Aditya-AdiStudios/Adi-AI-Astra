@@ -239,13 +239,13 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     category: "chat",
     shortDescription: "Flagship balanced reasoning, coding & research model",
     description:
-      "The primary model in the Adi Astra Flux family, engineered by Adi Studios with intelligent orchestration to balance speed with multi-step reasoning, web-grounded synthesis, full-stack coding, and sharp visual comprehension.",
+      "The primary model in the Adi Astra Flux family, engineered by Adi Studios with intelligent orchestration to balance speed with multi-step reasoning, web-grounded synthesis, full-stack coding, Deep Thinking (up to XHigh), and sharp visual comprehension.",
     bestFor: "Daily workhorse tasks, coding, web research, visual inspection, and complex writing",
     capabilities: [
-      "Balanced speed & multi-step reasoning",
-      "Full-stack coding & debugging",
-      "Cited web search synthesis",
-      "Visual, chart & PDF comprehension",
+      "Balanced speed & adaptive multi-step reasoning",
+      "Full-stack coding with High thinking",
+      "XHigh Deep Thinking mode support",
+      "Cited web search, chart & PDF comprehension",
     ],
     contextWindowTokens: 1_048_576,
     contextWindowLabel: "1M tokens",
@@ -259,9 +259,9 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     statusBadge: "Available",
     priorityOrder: 1,
     supportsDeepThinking: true,
-    maxThinkingLevel: "HIGH",
+    maxThinkingLevel: "XHIGH",
     defaultThinkingLevel: "MEDIUM",
-    providerModelId: "gemini-3.8-flash",
+    providerModelId: "gemini-4-hydrogen",
   },
   {
     publicId: "adi-astra-2.5-flux",
@@ -292,7 +292,7 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     supportsDeepThinking: true,
     maxThinkingLevel: "HIGH",
     defaultThinkingLevel: "MEDIUM",
-    providerModelId: "gemini-3.7-flash",
+    providerModelId: "gemini-3.8-flash",
   },
   {
     publicId: "adi-astra-2.2-flux",
@@ -334,10 +334,10 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     category: "chat",
     shortDescription: "Primary Pro flagship for deep analytical reasoning & STEM",
     description:
-      "Adi Studios' primary deep-reasoning model in the Adi Astra family, built for intricate STEM derivations, mathematical proofs, rigorous software architecture, multi-file root-cause debugging, and careful verification.",
+      "Adi Studios' primary deep-reasoning model in the Adi Astra family, built for intricate STEM derivations, mathematical proofs, rigorous software architecture, multi-file root-cause debugging, and XHigh Deep Thinking verification.",
     bestFor: "Advanced STEM, math proofs, system design, complex debugging, and deep research",
     capabilities: [
-      "Deep multi-step analytical reasoning",
+      "Deep multi-step analytical reasoning (XHigh supported)",
       "Complex STEM, math & proofs",
       "Production software architecture",
       "Deep Thinking & verification",
@@ -354,9 +354,9 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     statusBadge: "Available",
     priorityOrder: 1,
     supportsDeepThinking: true,
-    maxThinkingLevel: "HIGH",
+    maxThinkingLevel: "XHIGH",
     defaultThinkingLevel: "HIGH",
-    providerModelId: "gemini-3.1-pro-preview",
+    providerModelId: "gemini-helium",
   },
   {
     publicId: "adi-astra-3.1-pro",
@@ -427,13 +427,13 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     displayName: "Adi Codex 2.0",
     family: "codex",
     category: "specialized",
-    shortDescription: "Full-stack software engineering orchestrator for Adi Codex Studio",
+    shortDescription: "Full-stack software engineering & 3D mesh reasoning orchestrator",
     description:
-      "Dedicated software engineering model engineered by Adi Studios using combined coding model orchestration and custom build verification pipelines. Built to navigate multi-file repositories, isolate root causes, refactor safely, and ship verified apps in Codex Studio.",
-    bestFor: "Multi-file app engineering, automated debugging, refactoring, and build verification",
+      "Dedicated engineering model built by Adi Studios with combined reasoning orchestration and custom build verification pipelines. Built to navigate multi-file repositories, isolate root causes, generate complex 3D mesh architecture, and ship verified apps in Codex Studio.",
+    bestFor: "Multi-file app engineering, 3D mesh synthesis, automated debugging, and build verification",
     capabilities: [
       "Multi-file workspace engineering",
-      "XHigh deep architectural reasoning",
+      "High/XHigh reasoning for code & 3D meshes",
       "Root-cause debugging & verification",
       "Live sandbox preview integration",
     ],
@@ -443,7 +443,7 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     maxOutputLabel: "Up to 65.5K tokens",
     processingLimit: "78K–110K chars compacted workspace context",
     supportedInputs: ["Text", "Code", "Project Files", "Images"],
-    supportedOutputs: ["Code", "File Patches", "Text"],
+    supportedOutputs: ["Code", "File Patches", "3D Mesh Specs", "Text"],
     availability: "available",
     isSelectableInChat: false,
     isAvailableInApi: false,
@@ -451,6 +451,7 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     supportsDeepThinking: true,
     maxThinkingLevel: "XHIGH",
     defaultThinkingLevel: "HIGH",
+    providerModelId: "gemini-helium",
   },
   {
     publicId: "adi-astra-3.2-live",
@@ -483,6 +484,37 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     maxThinkingLevel: "LOW",
     defaultThinkingLevel: "LOW",
     providerModelId: "gemini-3.8-live",
+  },
+  {
+    publicId: "adi-astra-3.4-live",
+    displayName: "Adi Astra 3.4 Live",
+    family: "live",
+    category: "specialized",
+    shortDescription: "Combined live LLM voice & camera model with custom engineering",
+    description:
+      "Developed by Adi Studios using combined live LLM models with custom engineering, Adi Astra 3.4 Live delivers responsive duplex voice conversations, live camera understanding, seamless interruption handling, and multi-tier real-time failover.",
+    bestFor: "Next-gen real-time voice conversations, live visual reasoning, and resilient duplex calls",
+    capabilities: [
+      "Powered by combined live LLM models",
+      "Custom real-time voice & camera engineering",
+      "Automatic Live-tier quota & error failover",
+      "Non-blocking web search & memory integration",
+    ],
+    contextWindowTokens: 131_072,
+    contextWindowLabel: "128K tokens",
+    maxOutputTokens: null,
+    maxOutputLabel: "Real-time audio stream",
+    processingLimit: "Real-time 16 kHz input / 24 kHz output audio + 1 FPS camera",
+    supportedInputs: ["Live Audio (PCM 16kHz)", "Live Camera (JPEG)", "Text"],
+    supportedOutputs: ["Live Audio (PCM 24kHz)", "Live Transcript"],
+    availability: "available",
+    isSelectableInChat: false,
+    isAvailableInApi: false,
+    statusBadge: "Available",
+    supportsDeepThinking: true,
+    maxThinkingLevel: "HIGH",
+    defaultThinkingLevel: "MINIMAL",
+    providerModelId: "gemini-4-live",
   },
   {
     publicId: "adi-astra-3.5-live-deep",
@@ -554,22 +586,22 @@ export const ADI_ASTRA_MODELS: AdiAstraModelSpec[] = [
     displayName: "Adi Astra 3.1 STT/Transcribe",
     family: "stt",
     category: "specialized",
-    shortDescription: "Accurate multilingual speech-to-text & transcription model",
+    shortDescription: "Accurate multilingual STT powered by many combined STT models",
     description:
-      "Real-time voice dictation and audio transcription pipeline developed by Adi Studios, converting spoken audio across global and regional languages into clean, punctuated, editable text inside chat and developer API workflows.",
-    bestFor: "Voice dictation, meeting note capture, multilingual transcription, and STT API apps",
+      "Powered by many combined STT models orchestrated by Adi Studios, Adi Astra 3.1 STT/Transcribe delivers real-time streaming dictation and uploaded audio transcription with full support for all 22 official Indian languages alongside major global languages.",
+    bestFor: "Voice dictation, 22 Indian language transcription, meeting capture, and STT API apps",
     capabilities: [
-      "Real-time browser voice dictation",
-      "Uploaded audio clip transcription",
-      "Multilingual BCP-47 language routing",
-      "Clean punctuation & interim cleanup",
+      "Powered by many combined STT models",
+      "All 22 official Indian languages supported",
+      "Real-time streaming & file transcription",
+      "Multilingual BCP-47 punctuation & cleanup",
     ],
     aliases: ["adi-astra-1.0-stt"],
     contextWindowTokens: null,
     contextWindowLabel: "Streaming audio input",
     maxOutputTokens: null,
     maxOutputLabel: "Transcribed text",
-    processingLimit: "Standard short-to-medium audio clips & live dictation",
+    processingLimit: "Real-time 16kHz PCM stream & uploaded audio clips",
     supportedInputs: ["Audio (WAV / MP3 / WebM / PCM)"],
     supportedOutputs: ["Text Transcript"],
     availability: "available",
@@ -825,9 +857,15 @@ export function getAdiAstraFamilyChain(family: AdiAstraChatFamily): AdiAstraMode
 }
 
 export function getProviderModelsForFamily(family: AdiAstraChatFamily): string[] {
-  return getAdiAstraFamilyChain(family)
+  const chainModels = getAdiAstraFamilyChain(family)
     .map((m) => m.providerModelId!)
     .filter(Boolean);
+  if (family === "flux" && !chainModels.includes("gemma-4-26b-a4b-it")) {
+    chainModels.push("gemma-4-26b-a4b-it");
+  } else if (family === "pro" && !chainModels.includes("gemma-4-31b-it")) {
+    chainModels.push("gemma-4-31b-it");
+  }
+  return Array.from(new Set(chainModels));
 }
 
 export function resolveCanonicalAdiAstraId(publicId: string): string {
@@ -850,6 +888,20 @@ export function resolveAdiAstraPublicByProviderModel(
 ): AdiAstraModelSpec | undefined {
   const norm = (providerModelId || "").toLowerCase().trim();
   if (!norm) return undefined;
+  if (norm === "gemma-4-26b-a4b-it") {
+    return getAdiAstraModelByPublicId("adi-astra-2.8-flux");
+  }
+  if (norm === "gemma-4-31b-it") {
+    return getAdiAstraModelByPublicId("adi-astra-3.5-pro");
+  }
+  if (
+    norm === "gemini-3.1-flash-live-preview" ||
+    norm === "gemini-2.5-flash-native-audio-latest" ||
+    norm === "gemini-live-1" ||
+    norm === "gemini-live-duplex-1"
+  ) {
+    return getAdiAstraModelByPublicId("adi-astra-3.4-live");
+  }
   const matches = ADI_ASTRA_MODELS.filter(
     (m) => m.providerModelId && m.providerModelId.toLowerCase() === norm
   );
@@ -947,6 +999,14 @@ export function resolveAdiAstraApiModel(requestedModel: string): AdiAstraApiReso
 
 export function resolveAdiAstraLiveModel(thinkingLevel?: string | null): AdiAstraModelSpec {
   const norm = (thinkingLevel || "").toLowerCase().trim();
+  const isLive34 =
+    norm === "live_34" ||
+    norm === "3.4" ||
+    norm === "adi-astra-3.4-live" ||
+    norm === "gemini-4-live";
+  if (isLive34) {
+    return ADI_ASTRA_MODELS.find((m) => m.publicId === "adi-astra-3.4-live") || ADI_ASTRA_MODELS[0];
+  }
   const isExtended =
     norm === "extended" ||
     norm === "deep" ||

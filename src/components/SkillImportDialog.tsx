@@ -19,7 +19,7 @@ import {
   parseAndValidateSkillMarkdown,
   parseAndValidateSkillZip,
 } from "../skills/skillImporter";
-import { saveCustomSkill } from "../services/skillStorage";
+import { loadCustomSkills, saveCustomSkill } from "../services/skillStorage";
 
 interface SkillImportDialogProps {
   userId?: string | null;
@@ -46,8 +46,9 @@ export const SkillImportDialog: React.FC<SkillImportDialogProps> = ({
     return parseAndValidateSkillMarkdown(importText, {
       source: "imported",
       approvedToolPermissions: approvedTools,
+      existingCustomSkills: loadCustomSkills(userId),
     });
-  }, [importText, approvedTools, zipValidation]);
+  }, [importText, approvedTools, zipValidation, userId]);
 
   const activeValidation: SkillImportValidationResult | null = useMemo(() => {
     if (!zipValidation) return mdValidation;
@@ -78,6 +79,7 @@ export const SkillImportDialog: React.FC<SkillImportDialogProps> = ({
         const res = await parseAndValidateSkillZip(file, {
           source: "imported",
           approvedToolPermissions: [],
+          existingCustomSkills: loadCustomSkills(userId),
         });
         setZipValidation(res);
       } catch {
@@ -327,11 +329,48 @@ export const SkillImportDialog: React.FC<SkillImportDialogProps> = ({
             </div>
           )}
 
+          {activeValidation.referenceFiles && activeValidation.referenceFiles.length > 0 && (
+            <div className={`text-[11px] ${mutedText}`}>
+              <div className="font-semibold mb-1">
+                Safe reference files ({activeValidation.referenceFiles.length})
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {activeValidation.referenceFiles.map((ref) => (
+                  <span
+                    key={ref.path}
+                    className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                      isDarkMode ? "bg-emerald-500/10 text-emerald-300" : "bg-emerald-50 text-emerald-800"
+                    }`}
+                  >
+                    {ref.path}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {activeValidation.missingDependencies && activeValidation.missingDependencies.length > 0 && (
+            <div
+              className={`rounded-xl border p-2 text-[11px] ${
+                isDarkMode
+                  ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                  : "border-amber-200 bg-amber-50 text-amber-800"
+              }`}
+            >
+              <strong>Missing dependencies:</strong> {activeValidation.missingDependencies.join(", ")}
+            </div>
+          )}
+
           {activeValidation.valid && activeValidation.parsedSkill && (
             <div className={`pt-2 border-t space-y-1 ${isDarkMode ? "border-white/10" : "border-slate-200"}`}>
               <div className="flex items-center gap-1.5 text-emerald-400 text-[11px] font-semibold">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 Preview ready: {activeValidation.parsedSkill.name} ({activeValidation.parsedSkill.id})
+                {activeValidation.duplicateOfSkillId && (
+                  <span className="text-[10px] font-normal text-amber-400">
+                    (replaces existing {activeValidation.duplicateOfSkillId})
+                  </span>
+                )}
               </div>
               <p className={`text-[11px] ${mutedText}`}>
                 {activeValidation.parsedSkill.description}

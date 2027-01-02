@@ -3,7 +3,7 @@ import express from "express";
 import fs from "fs";
 import http from "http";
 import path from "path";
-import { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import { Behavior, FunctionResponseScheduling, type LiveServerMessage, Modality, Type } from "@google/genai";
 
 async function startServer() {
@@ -108,6 +108,8 @@ async function startServer() {
     { createMailRoutes },
     { createCelebrationRoutes },
     { startCelebrationScheduler },
+    { createSecretsRoutes },
+    { createMusicRoutes },
   ] = await Promise.all([
     import("./src/server/plugins/pluginRoutes.js"),
     import("./src/server/codexRoutes.js"),
@@ -147,6 +149,8 @@ async function startServer() {
     import("./src/server/routes/mailRoutes.js"),
     import("./src/server/celebrations/celebrationRoutes.js"),
     import("./src/server/celebrations/celebrationNotificationService.js"),
+    import("./src/server/routes/secretsRoutes.js"),
+    import("./src/server/music/musicRoutes.js"),
   ]).catch((err) => {
     bootstrapError = err instanceof Error ? err : new Error(String(err));
     isBootstrapped = true;
@@ -216,6 +220,8 @@ async function startServer() {
   app.use(createNotificationRoutes({ authAdmin: resolvedAuthAdmin }));
   app.use(createMailRoutes({ authAdmin: resolvedAuthAdmin, dbAdmin }));
   app.use(createCelebrationRoutes({ authAdmin: resolvedAuthAdmin }));
+  app.use(createSecretsRoutes({ authAdmin: resolvedAuthAdmin }));
+  app.use(createMusicRoutes({ authAdmin: resolvedAuthAdmin }));
   startNotificationScheduler();
   startLifecycleScheduler({ authAdmin: resolvedAuthAdmin, dbAdmin });
   startCelebrationScheduler({ authAdmin: resolvedAuthAdmin });
@@ -303,6 +309,7 @@ async function startServer() {
   resolveReady();
 
   const wss = new WebSocketServer({ noServer: true });
+  const sttWss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (request, socket, head) => {
     try {
@@ -313,6 +320,10 @@ async function startServer() {
       if (parsedUrl.pathname === "/live") {
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit("connection", ws, request);
+        });
+      } else if (parsedUrl.pathname === "/stt") {
+        sttWss.handleUpgrade(request, socket, head, (ws) => {
+          sttWss.emit("connection", ws, request);
         });
       } else if (isProduction) {
         socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
@@ -364,8 +375,8 @@ async function startServer() {
       const languageScript = liveURL.searchParams.get("languageScript") || "";
       const requestedThinking = liveURL.searchParams.get("thinkingLevel") || "standard";
 
-      // Verify exact model mapping (Adi Astra 3.2 Live / 3.5 Live Deep -> verified Live API endpoints)
-      if (
+      // Verify exact model mapping (Adi Astra 3.2 Live / 3.4 Live / 3.5 Live Deep)
+      const isExtendedThinkingRequested =
         requestedModel === "gemini-3.8-live-extended-thinking" ||
         requestedModel === "adi-astra-3.5-live-deep" ||
         requestedModel === "adi-astra-2.5-live-extended" ||
@@ -373,9 +384,19 @@ async function startServer() {
         requestedAdiModel === "adi-astra-3.5-live-deep" ||
         requestedAdiModel === "adi-astra-2.5-live-extended" ||
         requestedAdiModel === "adi-astra-live-deep" ||
-        requestedThinking === "extended"
-      ) {
+        requestedThinking === "extended";
+
+      const isLive34Requested =
+        !isExtendedThinkingRequested &&
+        (requestedModel === "gemini-4-live" ||
+          requestedModel === "adi-astra-3.4-live" ||
+          requestedAdiModel === "adi-astra-3.4-live" ||
+          requestedThinking === "live_34");
+
+      if (isExtendedThinkingRequested) {
         currentModelId = "gemini-3.8-live-extended-thinking";
+      } else if (isLive34Requested) {
+        currentModelId = "gemini-4-live";
       } else {
         currentModelId = "gemini-3.8-live";
       }
@@ -429,24 +450,47 @@ async function startServer() {
         throw new Error("No Gemini API key is configured for Live Call.");
       }
 
-      const isExtendedThinking = currentModelId === "gemini-3.8-live-extended-thinking";
+      const isExtendedThinking = isExtendedThinkingRequested;
+      const isLive34 = isLive34Requested;
       const liveEngine = requestedEngine === "gemini" ? "gemini" : "adi_ai";
-      const astraLivePublicId = isExtendedThinking ? "adi-astra-3.5-live-deep" : "adi-astra-3.2-live";
+      const astraLivePublicId = isExtendedThinking
+        ? "adi-astra-3.5-live-deep"
+        : isLive34
+          ? "adi-astra-3.4-live"
+          : "adi-astra-3.2-live";
       const astraLiveDisplayName = isExtendedThinking
         ? "Adi Astra 3.5 Live Deep"
-        : "Adi Astra 3.2 Live";
+        : isLive34
+          ? "Adi Astra 3.4 Live"
+          : "Adi Astra 3.2 Live";
+
+      const liveModelCandidates =
+        liveEngine === "gemini"
+          ? isLive34
+            ? ["gemini-4-live", "gemini-live-1", "gemini-live-duplex-1"]
+            : isExtendedThinking
+              ? ["gemini-3.8-live-extended-thinking", "gemini-4-live", "gemini-live-1", "gemini-live-duplex-1"]
+              : ["gemini-3.8-live", "gemini-4-live", "gemini-live-1", "gemini-live-duplex-1"]
+          : isLive34
+            ? ["gemini-4-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-latest"]
+            : isExtendedThinking
+              ? ["gemini-3.8-live-extended-thinking", "gemini-4-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-latest"]
+              : ["gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-latest"];
+
       const liveBackendDescription =
         liveEngine === "adi_ai"
-          ? `${astraLiveDisplayName} (${astraLivePublicId}, developed by Adi Studios through combined model technologies, custom engineering, and real-time voice orchestration)`
+          ? `${astraLiveDisplayName} (${astraLivePublicId}, developed by Adi Studios through combined live LLM models with custom engineering and real-time voice orchestration)`
           : isExtendedThinking
-            ? "Gemini 4.2 Live Extended"
-            : "Gemini 4.2 Live";
+            ? "Gemini Live Extended"
+            : isLive34
+              ? "Gemini 4 Live"
+              : "Gemini Live";
       const isLiveTemp = Boolean(initPayload.isTemporaryChat);
       const isLiveUnpersonalized = Boolean(initPayload.isUnpersonalized);
       const liveMemoriesEnabled = initPayload.memoriesEnabled !== false;
 
       let liveSystemInstruction = buildAdiSystemInstructionSync({
-        modelType: isExtendedThinking ? "live_deep" : "live",
+        modelType: isExtendedThinking ? "live_deep" : isLive34 ? "live_34" : "live",
         thinkingLevel: isExtendedThinking ? "deep" : "auto",
         engine: liveEngine,
         actualBackendModel: liveBackendDescription,
@@ -542,6 +586,7 @@ async function startServer() {
 
       const sendLiveToolResponse = (callId: string, callName: string, responsePayload: any) => {
         if (!session) return;
+        const allowScheduling = isExtendedThinking && currentModelId !== "gemini-4-live";
         if (typeof session.sendToolResponse === "function") {
           session.sendToolResponse({
             functionResponses: [
@@ -549,7 +594,7 @@ async function startServer() {
                 id: callId,
                 name: callName,
                 response: responsePayload,
-                ...(isExtendedThinking ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+                ...(allowScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
               },
             ],
           });
@@ -790,43 +835,182 @@ async function startServer() {
         },
       };
 
-      const connectLiveWithKey = (apiKey: string, apiVersion: "v1beta" | "v1alpha") =>
-        Promise.race([
+      const connectLiveDuplexInteraction = (apiKey: string, modelId: string): Promise<any> =>
+        new Promise((resolve, reject) => {
+          const upstreamWs = new WebSocket("wss://generativelanguage.googleapis.com/v1beta/interactions/live", {
+            headers: {
+              "x-goog-api-key": apiKey,
+              "api-revision": "2026-05-20",
+            },
+          });
+          let settled = false;
+          const timeout = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try { upstreamWs.close(); } catch {}
+              reject(new Error("Live Duplex session handshake timed out."));
+            }
+          }, 12000);
+
+          const duplexSessionAdapter = {
+            sendRealtimeInput: (payload: { audio?: { data: string; mimeType?: string }; video?: { data: string; mimeType?: string } }) => {
+              if (upstreamWs.readyState !== WebSocket.OPEN) return;
+              const content: any[] = [];
+              if (payload.audio?.data) {
+                content.push({ type: "audio", data: payload.audio.data, mime_type: "audio/pcm", sample_rate: 16000, channels: 1 });
+              }
+              if (payload.video?.data) {
+                content.push({ type: "image", data: payload.video.data, mime_type: "image/jpeg" });
+              }
+              if (content.length > 0) {
+                upstreamWs.send(JSON.stringify({ events: [{ event_type: "input", content }] }));
+              }
+            },
+            sendClientContent: (payload: { turns?: Array<{ parts?: any[] }> }) => {
+              if (upstreamWs.readyState !== WebSocket.OPEN) return;
+              const content: any[] = [];
+              for (const turn of payload?.turns || []) {
+                for (const p of turn?.parts || []) {
+                  if (p?.text) content.push({ type: "text", text: p.text });
+                  if (p?.inlineData?.data) {
+                    content.push({ type: "image", data: p.inlineData.data, mime_type: p.inlineData.mimeType || "image/jpeg" });
+                  }
+                }
+              }
+              if (content.length > 0) {
+                upstreamWs.send(JSON.stringify({ events: [{ event_type: "input", content }] }));
+              }
+            },
+            close: () => {
+              try { upstreamWs.close(); } catch {}
+            },
+          };
+
+          upstreamWs.on("open", () => {
+            upstreamWs.send(
+              JSON.stringify({
+                events: [
+                  {
+                    event_type: "interaction.create",
+                    model: modelId,
+                    store: false,
+                    response_modalities: ["audio"],
+                    system_instruction: liveSystemInstruction,
+                  },
+                ],
+              })
+            );
+          });
+
+          upstreamWs.on("message", (raw: any) => {
+            try {
+              const packet = JSON.parse(raw.toString());
+              const events = Array.isArray(packet?.events) ? packet.events : [packet];
+              for (const ev of events) {
+                if (!ev) continue;
+                if (ev.event_type === "interaction.created" && !settled) {
+                  settled = true;
+                  clearTimeout(timeout);
+                  resolve(duplexSessionAdapter);
+                } else if (ev.event_type === "step.delta" && !isClientClosed && clientWs.readyState === 1) {
+                  const delta = ev.delta || {};
+                  if (delta.type === "audio" && delta.data) {
+                    clientWs.send(JSON.stringify({ audio: delta.data, model: currentModelId }));
+                  } else if (delta.type === "text" && delta.text) {
+                    clientWs.send(JSON.stringify({ outputTranscript: delta.text, model: currentModelId }));
+                  }
+                } else if (ev.event_type === "step.stop" && !isClientClosed && clientWs.readyState === 1) {
+                  clientWs.send(JSON.stringify({ turnComplete: true, interactionStatus: "IDLE", audioState, model: currentModelId }));
+                } else if (ev.event_type === "error") {
+                  const errMsg = ev.message || ev.error?.message || "Live Duplex error";
+                  if (!settled) {
+                    settled = true;
+                    clearTimeout(timeout);
+                    try { upstreamWs.close(); } catch {}
+                    reject(new Error(errMsg));
+                  } else {
+                    liveCallbacks.onerror({ message: errMsg });
+                  }
+                }
+              }
+            } catch {}
+          });
+
+          upstreamWs.on("error", (err: any) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              reject(err);
+            } else {
+              liveCallbacks.onerror(err);
+            }
+          });
+
+          upstreamWs.on("close", (code: number, reasonBuf: Buffer) => {
+            const reason = reasonBuf?.toString?.() || "";
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              reject(new Error(`Live Duplex closed (${code}): ${reason}`));
+            } else {
+              liveCallbacks.onclose({ code, reason });
+            }
+          });
+        });
+
+      const connectLiveWithKey = (apiKey: string, apiVersion: "v1beta" | "v1alpha", modelId: string) => {
+        if (modelId === "gemini-live-duplex-1") {
+          return connectLiveDuplexInteraction(apiKey, modelId);
+        }
+        const modelConfig = { ...configObj };
+        if (modelId !== "gemini-3.8-live-extended-thinking" && modelConfig.thinkingConfig) {
+          delete modelConfig.thinkingConfig;
+        }
+        return Promise.race([
           getLiveAIForKey(apiKey, apiVersion).live.connect({
-            model: currentModelId,
-            config: configObj,
+            model: modelId,
+            config: modelConfig,
             callbacks: liveCallbacks,
           }),
           new Promise((_, reject) =>
             setTimeout(() => reject(new Error("Live session handshake timed out.")), 12000)
           ),
         ]);
+      };
 
       let lastLiveConnectErr: any = null;
-      for (const liveKeyEntry of liveKeyPool) {
-        try {
+      for (const candidateModel of liveModelCandidates) {
+        currentModelId = candidateModel;
+        for (const liveKeyEntry of liveKeyPool) {
           try {
-            session = await connectLiveWithKey(liveKeyEntry.key, "v1beta");
-          } catch (v1betaErr: any) {
-            const errMsg = String(v1betaErr?.message || v1betaErr || "");
-            if (/404|not found|not supported|api version/i.test(errMsg)) {
-              console.warn(`[Live API] v1beta connect failed (${liveKeyEntry.label}), retrying with v1alpha...`);
-              session = await connectLiveWithKey(liveKeyEntry.key, "v1alpha");
-            } else {
-              throw v1betaErr;
+            try {
+              session = await connectLiveWithKey(liveKeyEntry.key, "v1beta", candidateModel);
+            } catch (v1betaErr: any) {
+              const errMsg = String(v1betaErr?.message || v1betaErr || "");
+              if (candidateModel !== "gemini-live-duplex-1" && /404|not found|not supported|api version/i.test(errMsg)) {
+                console.warn(`[Live API] v1beta connect failed on ${candidateModel} (${liveKeyEntry.label}), retrying with v1alpha...`);
+                session = await connectLiveWithKey(liveKeyEntry.key, "v1alpha", candidateModel);
+              } else {
+                throw v1betaErr;
+              }
+            }
+            if (session) break;
+          } catch (liveErr: any) {
+            lastLiveConnectErr = liveErr;
+            console.warn(
+              `[Live API] Connect failed for ${candidateModel} (${liveKeyEntry.label}):`,
+              String(liveErr?.message || liveErr).slice(0, 140)
+            );
+            if (!isKeyFailoverWorthyError(liveErr)) {
+              // Model itself may be unavailable/quota-rejected; break key loop so next candidate fallback model can be tried
+              break;
             }
           }
-          if (session) break;
-        } catch (liveErr: any) {
-          lastLiveConnectErr = liveErr;
-          console.warn(`[Live API] Connect failed for ${liveKeyEntry.label}:`, String(liveErr?.message || liveErr).slice(0, 120));
-          if (!isKeyFailoverWorthyError(liveErr)) {
-            throw liveErr;
-          }
         }
+        if (session) break;
       }
       if (!session) {
-        throw lastLiveConnectErr || new Error("Unable to establish Live API session with any configured Gemini API key.");
+        throw lastLiveConnectErr || new Error("Unable to establish Live API session with any configured Live model or Gemini API key.");
       }
       isLiveSessionReady = true;
 
@@ -885,6 +1069,7 @@ async function startServer() {
           }
         } else if (parsed.functionResult) {
           const fr = parsed.functionResult;
+          const allowScheduling = isExtendedThinking && currentModelId !== "gemini-4-live";
           if (typeof session.sendToolResponse === "function") {
             session.sendToolResponse({
               functionResponses: [
@@ -892,7 +1077,7 @@ async function startServer() {
                   id: fr.id,
                   name: fr.name,
                   response: fr.response || { result: "Done" },
-                  ...(isExtendedThinking ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
+                  ...(allowScheduling ? { scheduling: FunctionResponseScheduling.WHEN_IDLE } : {}),
                 },
               ],
             });
@@ -945,6 +1130,171 @@ async function startServer() {
         );
       } catch {}
       clientWs.close();
+    }
+  });
+
+  // Real-time Live STT WebSocket (/stt) powered by gemini-transcribe-live-1 -> gemini-3.5-transcribe-live
+  sttWss.on("connection", async (clientWs, req) => {
+    let sttSession: any = null;
+    let isClientClosed = false;
+    let currentSttModel = "gemini-transcribe-live-1";
+
+    clientWs.on("close", () => {
+      isClientClosed = true;
+      try { sttSession?.close?.(); } catch {}
+    });
+
+    try {
+      const sttURL = new URL(req.url || "", `http://${req.headers.host || "localhost"}`);
+      const language = sttURL.searchParams.get("language") || "Auto Detect";
+      const languageCode = sttURL.searchParams.get("languageCode") || "";
+
+      const earlySttQueue: any[] = [];
+      let sttInitKeys: string[] = [];
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clientWs.off("message", onInit);
+          resolve();
+        };
+        const timer = setTimeout(finish, 180);
+        const onInit = (raw: any) => {
+          try {
+            const parsed = JSON.parse(raw.toString());
+            if (parsed?.type === "init") {
+              sttInitKeys = normalizeGeminiKeysList(parsed.geminiApiKeys);
+              finish();
+              return;
+            }
+            earlySttQueue.push(parsed);
+          } catch {}
+        };
+        clientWs.on("message", onInit);
+      });
+
+      if (isClientClosed) return;
+
+      const keyPool = resolveGeminiKeyPool(sttInitKeys);
+      if (keyPool.length === 0) {
+        throw new Error("No Gemini API key configured for live transcription.");
+      }
+
+      const indianMeta = resolveIndianLanguageMeta(language) || resolveIndianLanguageMeta(languageCode);
+      const langDirective = indianMeta
+        ? `Target spoken language: ${indianMeta.name} (${indianMeta.native}, ${indianMeta.bcp47}, ${indianMeta.script} script). Transcribe verbatim in accurate native script or exact spoken words.`
+        : language && !/^auto/i.test(language)
+          ? `Target spoken language: ${language}${languageCode ? ` (${languageCode})` : ""}. Transcribe accurately verbatim.`
+          : "Auto-detect the spoken language (including any of the 22 official Indian languages or global languages) and transcribe accurately verbatim.";
+
+      const sttCallbacks = {
+        onmessage: (msg: LiveServerMessage) => {
+          if (isClientClosed || clientWs.readyState !== 1) return;
+          const sc: any = msg.serverContent;
+          if (sc?.inputTranscription?.text) {
+            clientWs.send(
+              JSON.stringify({
+                transcript: sc.inputTranscription.text,
+                final: Boolean(sc.turnComplete),
+                model: currentSttModel,
+              })
+            );
+          }
+          const parts = sc?.modelTurn?.parts;
+          if (Array.isArray(parts)) {
+            for (const p of parts) {
+              if (p?.text && !(p as any).thought) {
+                clientWs.send(
+                  JSON.stringify({
+                    transcript: p.text,
+                    final: Boolean(sc.turnComplete),
+                    model: currentSttModel,
+                  })
+                );
+              }
+            }
+          }
+        },
+        onerror: (err: any) => {
+          if (!isClientClosed && clientWs.readyState === 1) {
+            clientWs.send(JSON.stringify({ error: err?.message || "Live STT session error", model: currentSttModel }));
+          }
+        },
+        onclose: () => {
+          if (!isClientClosed && clientWs.readyState === 1) {
+            try { clientWs.close(); } catch {}
+          }
+        },
+      };
+
+      const sttCandidates = ["gemini-transcribe-live-1", "gemini-3.5-transcribe-live"];
+      let lastSttErr: any = null;
+      for (const candidateModel of sttCandidates) {
+        currentSttModel = candidateModel;
+        for (const keyEntry of keyPool) {
+          try {
+            sttSession = await Promise.race([
+              getLiveAIForKey(keyEntry.key, "v1beta").live.connect({
+                model: candidateModel,
+                config: {
+                  responseModalities: [Modality.TEXT],
+                  inputAudioTranscription: {},
+                  systemInstruction:
+                    `You are Adi Astra 3.1 STT/Transcribe (powered by many combined STT models). Listen to the incoming audio stream and transcribe speech cleanly and verbatim without conversational replies. ${langDirective}`,
+                },
+                callbacks: sttCallbacks,
+              }),
+              new Promise((_, reject) => setTimeout(() => reject(new Error("STT live handshake timeout")), 10000)),
+            ]);
+            if (sttSession) break;
+          } catch (err: any) {
+            lastSttErr = err;
+            if (!isKeyFailoverWorthyError(err)) break;
+          }
+        }
+        if (sttSession) break;
+      }
+
+      if (!sttSession) {
+        throw lastSttErr || new Error("Unable to start live transcription session.");
+      }
+
+      clientWs.send(
+        JSON.stringify({
+          connected: true,
+          model: currentSttModel,
+          publicModelId: "adi-astra-3.1-stt",
+        })
+      );
+
+      const handleSttClientMsg = (parsed: any) => {
+        if (!sttSession || !parsed) return;
+        if (parsed.audio) {
+          sttSession.sendRealtimeInput({
+            audio: { data: parsed.audio, mimeType: parsed.mimeType || "audio/pcm;rate=16000" },
+          });
+        }
+      };
+
+      while (earlySttQueue.length > 0) {
+        handleSttClientMsg(earlySttQueue.shift());
+      }
+
+      clientWs.on("message", (raw) => {
+        try {
+          handleSttClientMsg(JSON.parse(raw.toString()));
+        } catch {}
+      });
+    } catch (err: any) {
+      console.error("[Live STT] Connect error:", err?.message || err);
+      try {
+        if (clientWs.readyState === 1) {
+          clientWs.send(JSON.stringify({ error: err?.message || "Failed to start live STT", model: currentSttModel }));
+          clientWs.close();
+        }
+      } catch {}
     }
   });
 

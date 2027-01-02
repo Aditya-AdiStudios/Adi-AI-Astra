@@ -148,8 +148,8 @@ function resolveThinkingLevel(
   level: "none" | "low" | "medium" | "high" | "very_high" | undefined,
   modelId: string
 ): ThinkingLevel | undefined {
-  if (!level || level === "none") return undefined;
-  const isGemini4 = modelId.startsWith("gemini-4");
+  if (!level || level === "none" || modelId.startsWith("gemma-")) return undefined;
+  const isGemini4OrHelium = modelId.startsWith("gemini-4") || modelId === "gemini-helium";
   const is31FlashLite = modelId === "gemini-3.1-flash-lite";
   if (level === "low") {
     // Per Gemini API guide, gemini-3.1-flash-lite uses MINIMAL as its fast low-latency default
@@ -157,7 +157,7 @@ function resolveThinkingLevel(
   }
   if (level === "medium") return ThinkingLevel.MEDIUM;
   if (level === "very_high") {
-    return isGemini4 ? ThinkingLevel.XHIGH : ThinkingLevel.HIGH;
+    return isGemini4OrHelium ? ThinkingLevel.XHIGH : ThinkingLevel.HIGH;
   }
   return ThinkingLevel.HIGH;
 }
@@ -171,7 +171,9 @@ const VERIFIED_FAST_CODEX_MODELS = new Set([
   "gemini-3.1-flash-lite",
   "gemini-3.5-flash-lite",
   "gemini-3-flash-preview",
+  "gemini-3.8-flash",
   "gemini-4-hydrogen",
+  "gemini-helium",
 ]);
 
 function buildModelCandidates(modelNameRaw?: string): {
@@ -184,25 +186,29 @@ function buildModelCandidates(modelNameRaw?: string): {
   const info = CODEX_MODEL_MAPPINGS[canonical];
 
   const extraChain: ModelAttemptTarget[] = [];
-  if (info.family === "codex" || info.family === "flux") {
+  if (info.family === "codex") {
     extraChain.push(
+      { model: "gemini-4-hydrogen", thinking: "high" },
+      { model: "gemini-3-flash-preview", thinking: "high" },
       { model: "gemini-3.5-flash-lite", thinking: "low" },
-      { model: "gemini-3.1-flash-lite", thinking: "low" },
-      { model: "gemini-4-hydrogen", thinking: "low" },
-      { model: "gemini-3-flash-preview", thinking: "low" }
+      { model: "gemini-3.1-flash-lite", thinking: "low" }
+    );
+  } else if (info.family === "flux") {
+    extraChain.push(
+      { model: "gemini-3.8-flash", thinking: "low" },
+      { model: "gemini-3-flash-preview", thinking: "low" },
+      { model: "gemma-4-26b-a4b-it", thinking: "none" }
     );
   } else if (info.family === "pro") {
     extraChain.push(
-      { model: "gemini-3.5-flash-lite", thinking: "low" },
-      { model: "gemini-4-hydrogen", thinking: "low" },
-      { model: "gemini-3.1-flash-lite", thinking: "low" },
-      { model: "gemini-3-flash-preview", thinking: "low" }
+      { model: "gemini-helium", thinking: "high" },
+      { model: "gemini-4-hydrogen", thinking: "high" },
+      { model: "gemma-4-31b-it", thinking: "none" }
     );
   } else {
     extraChain.push(
       { model: "gemini-3.5-flash-lite", thinking: "low" },
       { model: "gemini-3.1-flash-lite", thinking: "low" },
-      { model: "gemini-4-hydrogen", thinking: "low" },
       { model: "gemini-3-flash-preview", thinking: "low" }
     );
   }
@@ -532,6 +538,7 @@ interface CodexTaskProfile {
   useDeepThinking: boolean;
   isSubstantialBuild: boolean;
   isSimpleEdit: boolean;
+  is3DMesh: boolean;
 }
 
 function classifyCodexTaskComplexity(
@@ -547,8 +554,13 @@ function classifyCodexTaskComplexity(
     /^\s*(what|how|why|explain|describe|tell me|summarize|who|hi|hello|hey)\b/i.test(clean) &&
     !/\b(create|build|make|develop|design|implement|write|add|fix|refactor|update|generate)\b/i.test(lower);
 
+  const is3DMesh = /\b(3d|mesh|glb|gltf|three\.?js|threejs|r3f|geometry|procedural|blender|voxel)\b/i.test(
+    lower
+  );
+
   const isComplexDomain =
-    /\b(3d|three\.?js|webgl|shader|physics|simulator|flight|drone|full[-\s]?stack|database|postgres|sql|firebase|auth|oauth|multiplayer|webrtc|websocket|compiler|ast|architecture|algorithm|refactor|debug|fix\s+(?:all|every|broken)|deep|xhigh|spreadsheet|ide|canvas\s+editor|os\b|operating\s+system)\b/i.test(
+    is3DMesh ||
+    /\b(webgl|shader|physics|simulator|flight|drone|full[-\s]?stack|database|postgres|sql|firebase|auth|oauth|multiplayer|webrtc|websocket|compiler|ast|architecture|algorithm|refactor|debug|fix\s+(?:all|every|broken)|deep|xhigh|spreadsheet|ide|canvas\s+editor|os\b|operating\s+system)\b/i.test(
       lower
     );
 
@@ -576,7 +588,7 @@ function classifyCodexTaskComplexity(
     isComplexDomain ||
     (clean.length > 260 && !isSimpleEdit);
 
-  return { useDeepThinking, isSubstantialBuild, isSimpleEdit };
+  return { useDeepThinking, isSubstantialBuild, isSimpleEdit, is3DMesh };
 }
 
 function countGeneratedAppCodeMetrics(files: Record<string, string>): {
@@ -617,33 +629,41 @@ function adjustTurnThinking(
     isRepairTurn: boolean;
   }
 ): ModelAttemptTarget["thinking"] {
+  if (modelId.startsWith("gemma-")) return "none";
   if (baseThinking === "none" || baseThinking === "low") return baseThinking;
   const { canonical, mode, taskProfile, isRepairTurn } = options;
   const isHydrogen = modelId === "gemini-4-hydrogen";
+  const isHelium = modelId === "gemini-helium";
 
-  // Keep Google AI Studio-like cadence across ALL Adi Astra & Adi Codex models:
-  // Avoid 45s-75s+ thinking stalls on standard turns and subsequent tool turns.
   if (taskProfile.isSimpleEdit || elapsedMs > 120000 || turn >= 5) {
     return "low";
   }
 
   if (turn >= 1) {
+    if (taskProfile.is3DMesh && elapsedMs < 90000 && (isHelium || isHydrogen)) return "high";
     if (isRepairTurn && elapsedMs < 75000 && !isHydrogen) return "medium";
     return "low";
   }
 
-  if (isHydrogen) {
-    return mode === "max" || mode === "plan" ? "medium" : "low";
-  }
-
-  // Turn 0 calibration: crisp Google AI Studio latency by default, deeper when complex/advanced/max/plan
+  // Turn 0 calibration
   if (canonical === "Adi Codex 2.0") {
+    if (taskProfile.is3DMesh) {
+      return mode === "max" && (isHelium || isHydrogen) ? "very_high" : "high";
+    }
+    if (isHelium || isHydrogen) {
+      return mode === "max" ? "very_high" : "high";
+    }
     return mode === "max" || mode === "plan" ? "high" : taskProfile.useDeepThinking ? "medium" : "low";
   }
-  if (canonical === "Adi Astra 3.1 Pro" || canonical === "Adi Astra 3.5 Pro") {
-    return mode === "max" || mode === "plan" ? "high" : taskProfile.useDeepThinking ? "medium" : "low";
+  if (canonical === "Adi Astra 3.5 Pro" || canonical === "Adi Astra 3.1 Pro") {
+    if (mode === "max" && (isHelium || isHydrogen)) return "very_high";
+    return taskProfile.isSimpleEdit ? "medium" : "high";
   }
-  if (canonical === "Adi Astra 2.8 Flux" || canonical === "Adi Astra 2.5 Flux" || canonical === "Adi Astra 2.2 Flux") {
+  if (canonical === "Adi Astra 2.8 Flux") {
+    if (mode === "max" && isHydrogen) return "very_high";
+    return mode === "advanced" || mode === "plan" || taskProfile.isSubstantialBuild ? "high" : "medium";
+  }
+  if (canonical === "Adi Astra 2.5 Flux" || canonical === "Adi Astra 2.2 Flux") {
     return mode === "max" ? "high" : mode === "advanced" || mode === "plan" ? "medium" : "low";
   }
   return baseThinking === "very_high" ? "high" : baseThinking;
@@ -806,10 +826,13 @@ async function generateTurnWithFallback({
     ignoreTransientCooldown: boolean,
     forceFastMode: boolean
   ): Promise<{ response: any; modelUsed: string; targetIndex: number; thoughtSummary: string } | null> => {
-    const isGemini4 = target.model.startsWith("gemini-4");
+    const isGemini4OrHelium = target.model.startsWith("gemini-4") || target.model === "gemini-helium";
+    const isGemma = target.model.startsWith("gemma-");
     const isVerifiedFast = VERIFIED_FAST_CODEX_MODELS.has(target.model);
     let effectiveThinking = forceFastMode
-      ? ("low" as const)
+      ? isGemma
+        ? ("none" as const)
+        : ("low" as const)
       : adjustTurnThinking(target.thinking, target.model, turn, elapsedMs, {
           canonical,
           mode,
@@ -822,11 +845,12 @@ async function generateTurnWithFallback({
       return null;
     }
 
-    let includeThinking = true;
+    let includeThinking = !isGemma;
     let includeThoughtStream =
+      !isGemma &&
       !forceFastMode &&
       (effectiveThinking === "medium" || effectiveThinking === "high" || effectiveThinking === "very_high");
-    let includeMaxOutput = !isGemini4;
+    let includeMaxOutput = !isGemini4OrHelium;
     let keyOffset = 0;
     const maxAttemptsForTarget = Math.max(3, healthyKeys.length + 2);
 
@@ -848,13 +872,13 @@ async function generateTurnWithFallback({
         tools: [{ functionDeclarations: declarations }],
       };
 
-      if (!isGemini4) {
+      if (!isGemini4OrHelium) {
         config.temperature = 0.45;
       }
       if (includeMaxOutput) {
         config.maxOutputTokens = 65536;
       }
-      if (includeThinking) {
+      if (includeThinking && !isGemma) {
         const tl = resolveThinkingLevel(effectiveThinking, target.model);
         if (tl) {
           config.thinkingConfig = includeThoughtStream
@@ -863,17 +887,13 @@ async function generateTurnWithFallback({
         }
       }
 
-      // Google AI Studio-like responsive deadlines:
-      // - Fast Lite targets (`3.5-flash-lite`, `3.1-flash-lite`) get 24s first-packet room
-      // - `gemini-4-hydrogen` gets 22s when fallbacks remain, 30s if last
-      // - `gemini-3-flash-preview` fails over in 18s when remaining targets exist (preventing 35s stalls)
       const isLiteModel =
         target.model === "gemini-3.5-flash-lite" || target.model === "gemini-3.1-flash-lite";
       const firstPacketDeadlineMs = !isVerifiedFast && hasRemainingTargets
-        ? 7000
+        ? 12000
         : isLiteModel
         ? 24000
-        : isGemini4
+        : isGemini4OrHelium
         ? hasRemainingTargets
           ? 22000
           : 30000
@@ -885,7 +905,7 @@ async function generateTurnWithFallback({
         ? 18000
         : 28000;
       const activeThinkPayloadDeadlineMs = !isVerifiedFast && hasRemainingTargets
-        ? 12000
+        ? 18000
         : isLiteModel
         ? 45000
         : 48000;

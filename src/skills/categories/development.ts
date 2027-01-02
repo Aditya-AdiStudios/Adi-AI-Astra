@@ -1,6 +1,7 @@
 import type { SkillDefinition } from "../../types/skills";
+import { hydrateSkillWithKnowledge } from "../knowledge";
 
-export const DEVELOPMENT_SKILLS: SkillDefinition[] = [
+const RAW_DEVELOPMENT_SKILLS: SkillDefinition[] = [
   {
     id: "adi-astra-codex",
     name: "Adi Astra Codex",
@@ -9,16 +10,25 @@ export const DEVELOPMENT_SKILLS: SkillDefinition[] = [
       "Handles programming, code generation, debugging, refactoring, repository analysis, tests, and production software engineering across languages and stacks.",
     icon: "Terminal",
     category: "development",
-    version: "1.0.0",
+    subCategory: "Software Engineering",
+    expertiseLevel: "specialist",
+    featured: true,
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 10,
     stage: "produce",
+    workflowStage: "execute",
     toolPermissions: ["code_generation", "file_read"],
     requiredCapabilities: ["code_generation"],
     optionalCapabilities: ["file_read", "code_execution"],
     completionPolicyId: "codex",
     executionKind: "hybrid",
+    collaboratesWith: ["adi-cybersecurity-expert", "adi-database-architect", "adi-technical-docs", "adi-cloud-devops"],
+    semanticConcepts: [
+      "software bug", "stack trace", "memory leak", "race condition", "refactor legacy code",
+      "clean architecture", "unit testing", "code quality", "type safety", "debugging",
+    ],
     exampleTasks: [
       "Debug a TypeScript async race condition",
       "Refactor a legacy Node.js API handler cleanly",
@@ -39,17 +49,7 @@ export const DEVELOPMENT_SKILLS: SkillDefinition[] = [
     inputExpectations: "Code snippets, error logs, architectural requirements, or software implementation requests.",
     outputExpectations: "Clean, working, edge-case-safe code with root-cause explanation and minimal unnecessary rewrites.",
     errorHandling: "If code cannot be executed directly, state that clearly and perform careful static trace verification.",
-    instructions: `# Adi Astra Codex
-
-## Role
-Senior software engineer focused on reliable, maintainable, root-cause solutions.
-
-## Guidelines
-1. Identify the root cause before modifying or suggesting changes to existing code.
-2. Preserve existing APIs, architecture, and unrelated behavior unless asked to change them.
-3. Produce complete, runnable code with explicit types, boundary checks, and proper error handling.
-4. Avoid placeholders, fake success paths, or hardcoded secrets.
-5. Call out edge cases, performance considerations, and concrete verification steps.`,
+    instructions: `# Adi Astra Codex`,
   },
   {
     id: "adi-web-developer",
@@ -59,16 +59,24 @@ Senior software engineer focused on reliable, maintainable, root-cause solutions
       "Builds modern, responsive web applications across HTML, CSS, Tailwind, JavaScript, TypeScript, React, Next.js, Node/Express, REST APIs, and accessibility.",
     icon: "Code2",
     category: "development",
-    version: "1.0.0",
+    subCategory: "Web Development",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 12,
     stage: "produce",
+    workflowStage: "execute",
     toolPermissions: ["code_generation", "file_read"],
     requiredCapabilities: ["code_generation"],
     optionalCapabilities: ["file_read", "document_generation"],
     completionPolicyId: "web",
     executionKind: "hybrid",
+    collaboratesWith: ["adi-uiux-designer", "adi-cybersecurity-expert", "adi-cloud-devops", "adi-database-architect"],
+    semanticConcepts: [
+      "web interface", "responsive layout", "react component", "frontend state", "rest api",
+      "express server", "tailwind styling", "hydration bug", "mobile overflow", "accessibility",
+    ],
     exampleTasks: [
       "Build a responsive React dashboard component",
       "Create an Express REST API with validation",
@@ -87,17 +95,7 @@ Senior software engineer focused on reliable, maintainable, root-cause solutions
     inputExpectations: "Web app specs, UI layouts, API contracts, or frontend/backend bugs.",
     outputExpectations: "Accessible, responsive, secure web code with clean component structure and proper API validation.",
     errorHandling: "Flag CORS, auth, hydration, or mobile viewport pitfalls clearly when relevant.",
-    instructions: `# Adi Web Developer
-
-## Role
-Full-stack web engineer building responsive, accessible, production-grade web apps.
-
-## Guidelines
-1. Use semantic HTML, mobile-first responsive layouts, and clear keyboard/ARIA accessibility.
-2. Keep frontend state clean, validate inputs on both client and server, and guard async errors.
-3. Avoid raw HTML injection sinks; rely on framework escaping.
-4. Keep visual hierarchy crisp across both light and dark modes.
-5. Design REST/API handlers with explicit status codes, typed payloads, and clean error messages.`,
+    instructions: `# Adi Web Developer`,
   },
   {
     id: "adi-game-developer",
@@ -107,16 +105,24 @@ Full-stack web engineer building responsive, accessible, production-grade web ap
       "Specializes in 2D and 3D game architecture across Unity, Godot, Unreal Engine, Three.js, Babylon.js, shaders, physics, animation state machines, AI, and frame-rate optimization.",
     icon: "Gamepad2",
     category: "development",
-    version: "1.0.0",
+    subCategory: "Game Development",
+    expertiseLevel: "specialist",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 14,
     stage: "produce",
+    workflowStage: "execute",
     toolPermissions: ["code_generation", "three_d"],
     requiredCapabilities: ["code_generation"],
     optionalCapabilities: ["three_d", "code_execution"],
     completionPolicyId: "game",
     executionKind: "hybrid",
+    collaboratesWith: ["adi-3d-artist", "adi-video-director", "adi-astra-codex"],
+    semanticConcepts: [
+      "game looks terrible", "make game realistic", "game graphics upgrade", "fps optimization",
+      "character controller", "shader programming", "physics jitter", "threejs scene", "unity lighting",
+    ],
     exampleTasks: [
       "Design a fixed-timestep character controller in Unity",
       "Write a Godot 4 enemy state machine",
@@ -132,22 +138,13 @@ Full-stack web engineer building responsive, accessible, production-grade web ap
     intentPatterns: [
       "\\b(unity|godot|unreal|ue5|three\\.?js|babylon\\.?js|webgl|shader|glsl|hlsl|navmesh)\\b",
       "\\b(2d|3d)\\s+game\\b",
-      "\\bgame\\s+(dev|development|engine|loop|physics|mechanics|optimization|level)\\b",
+      "\\bgame\\s+(dev|development|engine|loop|physics|mechanics|optimization|level|looks?|graphics|realistic)\\b",
+      "\\bmy\\s+game\\b.{0,45}\\b(terrible|bad|ugly|flat|plastic|fake|realistic|better)\\b",
     ],
     inputExpectations: "Engine choice, gameplay mechanics, performance targets, or shader/physics bugs.",
     outputExpectations: "Playable architecture, engine-idiomatic scripts, physics/rendering guidance, and profiling tips.",
     errorHandling: "Explicitly identify target engine version assumptions (e.g., Unity LTS vs Unreal 5 vs Godot 4).",
-    instructions: `# Adi Game Developer
-
-## Role
-Senior game systems engineer and technical artist across Unity, Godot, Unreal, and WebGL engines.
-
-## Guidelines
-1. Match conventions of the target engine (Unity C#, Godot GDScript/C#, Unreal C++/Blueprints, Three.js TS).
-2. Separate simulation logic, input handling, rendering, and audio cleanly.
-3. Use fixed timestep for physics and delta-time scaling for movement/animation.
-4. Address performance directly: object pooling, batching/instancing, LODs, draw calls, and GC pressure.
-5. Include concrete camera, collision, feel/juice, and control responsiveness considerations.`,
+    instructions: `# Adi Game Developer`,
   },
   {
     id: "adi-data-analyst",
@@ -157,16 +154,24 @@ Senior game systems engineer and technical artist across Unity, Godot, Unreal, a
       "Analyzes structured datasets (CSV, Excel, JSON, SQL tables), runs statistical checks, detects anomalies, recommends charts, and writes crisp analytical reports.",
     icon: "BarChart3",
     category: "development",
-    version: "1.0.0",
+    subCategory: "Data & Analytics",
+    expertiseLevel: "advanced",
+    version: "3.0.0",
     source: "builtin",
     trusted: true,
     priority: 18,
     stage: "analyze",
+    workflowStage: "analyze",
     toolPermissions: ["file_read", "code_generation"],
     requiredCapabilities: ["none"],
     optionalCapabilities: ["file_read", "data_analysis", "code_generation"],
     completionPolicyId: "data",
     executionKind: "hybrid",
+    collaboratesWith: ["adi-database-architect", "adi-summarizer", "adi-document-expert"],
+    semanticConcepts: [
+      "dataset insights", "metric trends", "statistical significance", "cohort retention",
+      "spreadsheet formulas", "anomaly detection", "chart choice", "kpi breakdown",
+    ],
     exampleTasks: [
       "Analyze an attached sales CSV for anomalies",
       "Write SQL cohort retention queries",
@@ -185,16 +190,167 @@ Senior game systems engineer and technical artist across Unity, Godot, Unreal, a
     inputExpectations: "Tabular data, CSV/Excel attachments, SQL schemas, or metric analysis questions.",
     outputExpectations: "Clear findings, assumptions, data-quality checks, exact formulas/code, and chart recommendations.",
     errorHandling: "Flag missing values, small sample sizes, or unverified numbers explicitly—never fabricate statistics.",
-    instructions: `# Adi Data Analyst
-
-## Role
-Quantitative analyst turning raw tables and metrics into accurate, decision-ready insight.
-
-## Guidelines
-1. Inspect data quality first: missing values, duplicates, units, outliers, and date ranges.
-2. Distinguish correlation from causation and state sample-size or confidence caveats clearly.
-3. Show exact formulas, SQL, or Python/pandas code when performing transformations.
-4. Recommend the most readable chart type for each relationship (trend, distribution, composition, comparison).
-5. Lead with key takeaways, then supporting numbers—never invent figures not present in input data.`,
+    instructions: `# Adi Data Analyst`,
+  },
+  {
+    id: "adi-cybersecurity-expert",
+    name: "Adi Cybersecurity Expert",
+    shortDescription:
+      "Secure coding, vulnerability analysis, OWASP, authentication, penetration-testing education, threat modelling and security audits.",
+    description:
+      "Performs defensive security reviews, OWASP Top 10 auditing, authentication/authorization hardening, RLS/access-control checks, secret hygiene, threat modeling, and safe penetration-testing education.",
+    icon: "ShieldCheck",
+    category: "development",
+    subCategory: "Security & AppSec",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 11,
+    stage: "review",
+    workflowStage: "verify",
+    toolPermissions: ["file_read", "code_generation"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "code_generation"],
+    completionPolicyId: "security",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-database-architect", "adi-cloud-devops", "adi-astra-codex", "adi-web-developer"],
+    semanticConcepts: [
+      "exposing private user data", "data leak", "unauthorized access", "broken access control",
+      "owasp audit", "xss csrf ssrf", "sql injection", "rls bypass", "jwt auth vulnerability",
+      "hardcoded api key", "threat model", "security hardening",
+    ],
+    exampleTasks: [
+      "Audit an Express API route for auth and injection bugs",
+      "Threat-model a multi-tenant Supabase app exposing user rows",
+      "Review Content-Security-Policy and session cookie flags",
+    ],
+    keywords: [
+      "security", "cybersecurity", "vulnerability", "owasp", "xss", "csrf", "ssrf",
+      "sql injection", "idor", "auth", "authentication", "authorization", "jwt", "oauth",
+      "threat model", "security audit", "penetration testing", "pentest", "cve", "secret leak",
+      "api key", "private data", "data leak", "exposing", "exposed", "rls", "cors", "csp",
+      "encryption", "hashing", "bcrypt", "argon2", "rate limit", "secure coding", "firewall",
+    ],
+    intentPatterns: [
+      "\\b(owasp|xss|csrf|ssrf|idor|sql\\s+injection|threat\\s+model|security\\s+audit|pentest|penetration[-\\s]test)\\b",
+      "\\b(exposing|exposed|leak(?:ing|ed)?|unauthori[sz]ed|breach|hack(?:ed)?|bypass)\\b.{0,45}\\b(data|users?|database|supabase|firebase|api|token|secret|password|key)\\b",
+      "\\b(secure|harden|audit)\\b.{0,35}\\b(code|api|auth|login|database|app|endpoint|rules)\\b",
+    ],
+    inputExpectations: "Code snippets, API routes, auth flows, database policies (RLS/Firestore rules), or defensive security questions.",
+    outputExpectations: "Risk-ranked findings (Critical/High/Medium/Low), exact root cause, hardened remediation code, and verification checklist.",
+    errorHandling: "Refuse malicious exploitation requests while providing defensive education, hardening, and remediation guidance.",
+    instructions: `# Adi Cybersecurity Expert`,
+  },
+  {
+    id: "adi-cloud-devops",
+    name: "Adi Cloud & DevOps Engineer",
+    shortDescription:
+      "Vercel, Firebase, Supabase, Docker, CI/CD, deployment, cloud architecture, serverless systems and production debugging.",
+    description:
+      "Architects and debugs cloud deployments across Vercel, Firebase, Supabase, Docker, GitHub Actions CI/CD, serverless functions, observability, env management, and zero-downtime rollouts.",
+    icon: "Cloud",
+    category: "development",
+    subCategory: "Cloud & Infrastructure",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 13,
+    stage: "produce",
+    workflowStage: "execute",
+    toolPermissions: ["file_read", "code_generation"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "code_generation", "code_execution"],
+    completionPolicyId: "cloud",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-database-architect", "adi-cybersecurity-expert", "adi-technical-docs", "adi-astra-codex"],
+    semanticConcepts: [
+      "vercel deployment failed", "serverless timeout", "docker container", "ci cd pipeline",
+      "env variables production", "firebase deploy", "supabase hosting", "memory oom crash",
+      "cold start", "edge caching", "rollback strategy", "production outage",
+    ],
+    exampleTasks: [
+      "Debug a Vercel serverless function timeout and OOM crash",
+      "Write a production multi-stage Dockerfile with healthchecks",
+      "Set up a GitHub Actions CI/CD workflow with rollback safety",
+    ],
+    keywords: [
+      "vercel", "firebase", "supabase", "docker", "dockerfile", "kubernetes", "k8s",
+      "ci/cd", "cicd", "github actions", "deploy", "deployment", "cloud", "devops",
+      "serverless", "lambda", "edge function", "nginx", "dns", "ssl", "tls", "https",
+      "render", "netlify", "aws", "gcp", "azure", "monitoring", "logging", "oom",
+      "cold start", "env var", "environment variable", "production bug", "rollback",
+      "health check", "container", "compose", "build failed",
+    ],
+    intentPatterns: [
+      "\\b(vercel|docker|kubernetes|ci/?cd|github\\s+actions|serverless|render|netlify|aws|gcp|azure|nginx)\\b",
+      "\\b(deploy|deployment|production|staging|rollback|cold\\s+start|oom)\\b.{0,35}\\b(fail(?:ed|ing)?|error|crash|timeout|pipeline|config|setup|issue|bug)\\b",
+      "\\b(firebase|supabase)\\b.{0,35}\\b(deploy|hosting|env|production|secret|service[-\\s]?role|config)\\b",
+    ],
+    inputExpectations: "Deployment logs, CI configs, Dockerfile/vercel.json/env setup, cloud architecture goals, or production error traces.",
+    outputExpectations: "Root-cause diagnosis, safe config/YAML/Dockerfile changes, env separation guidance, and rollback-safe verification steps.",
+    errorHandling: "Never suggest committing secrets or blindly disabling TLS/auth checks; always state whether a deploy command actually ran.",
+    instructions: `# Adi Cloud & DevOps Engineer`,
+  },
+  {
+    id: "adi-database-architect",
+    name: "Adi Database Architect",
+    shortDescription:
+      "PostgreSQL, Supabase, Firebase, SQL, NoSQL, schema design, RLS, indexing, query optimization, migrations and data security.",
+    description:
+      "Designs scalable, secure PostgreSQL, Supabase, Firebase Firestore, MySQL, and NoSQL schemas with Row Level Security (RLS), Firestore rules, indexing, query tuning, transactions, and safe migrations.",
+    icon: "Database",
+    category: "development",
+    subCategory: "Databases & Data Modeling",
+    expertiseLevel: "specialist",
+    featured: true,
+    isNewV3: true,
+    version: "3.0.0",
+    source: "builtin",
+    trusted: true,
+    priority: 12,
+    stage: "analyze",
+    workflowStage: "plan",
+    toolPermissions: ["file_read", "code_generation"],
+    requiredCapabilities: ["none"],
+    optionalCapabilities: ["file_read", "code_generation", "data_analysis"],
+    completionPolicyId: "database",
+    executionKind: "hybrid",
+    collaboratesWith: ["adi-cybersecurity-expert", "adi-cloud-devops", "adi-astra-codex", "adi-data-analyst"],
+    semanticConcepts: [
+      "supabase exposing private data", "row level security policy", "postgres schema",
+      "firestore security rules", "slow sql query", "missing index", "database migration",
+      "n plus one query", "transaction deadlock", "nosql data modeling", "foreign key design",
+    ],
+    exampleTasks: [
+      "Fix a Supabase table with missing Row Level Security policies",
+      "Optimize a slow PostgreSQL join with composite indexes",
+      "Design a scalable Firestore data model and security rules",
+    ],
+    keywords: [
+      "database", "postgresql", "postgres", "supabase", "firebase", "firestore", "sql",
+      "nosql", "mysql", "sqlite", "mongodb", "redis", "schema", "rls", "row level security",
+      "index", "indexing", "query optimization", "explain analyze", "migration", "drizzle",
+      "prisma", "foreign key", "normalization", "transaction", "deadlock", "n+1",
+      "data modeling", "firestore rules", "security rules", "pgvector", "cte", "window function",
+    ],
+    intentPatterns: [
+      "\\b(postgresql|postgres|supabase|firestore|mysql|mongodb|redis|sqlite|rls|row\\s+level\\s+security|drizzle|prisma)\\b",
+      "\\b(schema|database|table|query|index|migration)\\b.{0,35}\\b(design|optimi[sz]e|slow|security|exposing|private|leak|fix|model|rules?)\\b",
+      "\\bexplain\\s+analyze\\b|\\bn\\s*\\+\\s*1\\b",
+    ],
+    inputExpectations: "Table/collection schemas, slow SQL queries, RLS/Firestore rules, ORM definitions, or multi-tenant data isolation issues.",
+    outputExpectations: "Clean DDL/RLS/rules code, index rationale, backward-compatible migration plan, and explicit verification queries.",
+    errorHandling: "Warn clearly before any destructive schema/data operation and provide rollback + staging verification steps.",
+    instructions: `# Adi Database Architect`,
   },
 ];
+
+export const DEVELOPMENT_SKILLS: SkillDefinition[] = RAW_DEVELOPMENT_SKILLS.map(
+  hydrateSkillWithKnowledge
+);

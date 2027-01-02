@@ -222,6 +222,7 @@ export async function saveSessionToSupabase(session: ChatSession, userId: string
           content: m.content || '',
           metadata: {
             attachments: m.attachments || [],
+            mediaItems: m.mediaItems || [],
             generatedImages: m.generatedImages || [],
             generatedVideos: m.generatedVideos || [],
             generatedAudios: m.generatedAudios || [],
@@ -634,6 +635,17 @@ export async function uploadMediaToSupabaseStorage(
 
     // 1. Preferred: Direct authenticated presigned binary upload (bypasses Vercel 4.5 MB JSON limit!)
     if (blobPayload && blobPayload.size > 0) {
+      let computedSha256 = typeof metadata?.contentHash === 'string' && /^[a-f0-9]{64}$/i.test(metadata.contentHash)
+        ? metadata.contentHash.toLowerCase()
+        : undefined;
+      if (!computedSha256 && typeof crypto !== 'undefined' && crypto.subtle?.digest) {
+        try {
+          const buf = await blobPayload.arrayBuffer();
+          const digest = await crypto.subtle.digest('SHA-256', buf);
+          computedSha256 = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+        } catch {}
+      }
+
       try {
         const urlRes = await apiFetch('/api/supabase/bridge/media/upload-url', {
           method: 'POST',
@@ -641,9 +653,18 @@ export async function uploadMediaToSupabaseStorage(
           body: JSON.stringify({
             fileName,
             mimeType,
-            contentHash: metadata?.contentHash,
+            fileSize: blobPayload.size,
+            contentHash: computedSha256 || metadata?.contentHash,
           }),
         });
+        if (!urlRes.ok && [400, 403, 413, 422, 429].includes(urlRes.status)) {
+          let errMsg = `Upload rejected (${urlRes.status}).`;
+          try {
+            const ej = await urlRes.json();
+            if (ej?.error) errMsg = ej.error;
+          } catch {}
+          throw Object.assign(new Error(errMsg), { __uploadRejected: true });
+        }
         if (urlRes.ok) {
           const urlJson = await urlRes.json();
           if (urlJson?.signedUrl && urlJson?.storagePath) {
@@ -664,10 +685,20 @@ export async function uploadMediaToSupabaseStorage(
                   fileName,
                   mimeType: urlJson.mimeType || mimeType,
                   fileSize: blobPayload.size,
+                  expectedSha256: computedSha256,
+                  contentHash: computedSha256 || metadata?.contentHash,
                   sessionId: metadata?.conversationId || metadata?.sessionId,
                   metadata,
                 }),
               });
+              if (!confirmRes.ok && [400, 403, 413, 422, 429].includes(confirmRes.status)) {
+                let errMsg = `Upload verification failed (${confirmRes.status}).`;
+                try {
+                  const ej = await confirmRes.json();
+                  if (ej?.error) errMsg = ej.error;
+                } catch {}
+                throw Object.assign(new Error(errMsg), { __uploadRejected: true });
+              }
               if (confirmRes.ok) {
                 const confirmJson = await confirmRes.json();
                 if (confirmJson?.success && confirmJson?.downloadURL) {
@@ -680,7 +711,8 @@ export async function uploadMediaToSupabaseStorage(
             }
           }
         }
-      } catch (directErr) {
+      } catch (directErr: any) {
+        if (directErr?.__uploadRejected) throw directErr;
         console.warn('[Supabase Media Direct Upload] Fallback notice:', directErr);
       }
     }
@@ -777,6 +809,7 @@ export async function uploadMediaToSupabaseStorage(
       storagePath,
     };
   } catch (err: any) {
+    if (err?.__uploadRejected) throw err;
     return null;
   }
 }
